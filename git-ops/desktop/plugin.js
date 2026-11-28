@@ -213,7 +213,8 @@ const MESSAGES = {
     toast: {
       generated: (header, truncated) => `生成 ${header}${truncated ? '（diff 已截断）' : ''}`,
       committed: (short, header) => `已提交 ${short} ${header}`,
-      submoduleWork: (n) => `${n} 个子模块内有未提交改动，未纳入本次提交`,
+      submoduleCommitted: (path, short, n) => `子模块 ${path} 已提交 ${short}（${n} 个文件）`,
+      submoduleNotPushed: (path) => `子模块 ${path} 推送失败，父仓库未推送`,
       pushed: (short) => `已推送 ${short} (verified)`,
       pushUnverified: (short, ahead) => `推送未确认 ${short} ahead=${ahead}`,
       committedNotPushed: '提交已保存，但推送失败',
@@ -287,7 +288,8 @@ const MESSAGES = {
     toast: {
       generated: (header, truncated) => `Generated ${header}${truncated ? ' (diff truncated)' : ''}`,
       committed: (short, header) => `Committed ${short} ${header}`,
-      submoduleWork: (n) => `${n} submodule(s) have uncommitted work, left out of this commit`,
+      submoduleCommitted: (path, short, n) => `Submodule ${path} committed ${short} (${n} file(s))`,
+      submoduleNotPushed: (path) => `Submodule ${path} push failed, parent not pushed`,
       pushed: (short) => `Pushed ${short} (verified)`,
       pushUnverified: (short, ahead) => `Push unconfirmed ${short} ahead=${ahead}`,
       committedNotPushed: 'Commit saved, but the push failed',
@@ -436,7 +438,7 @@ function FileList({ files, picked, onPick, onOpen }) {
     const stColor = codeColor(f.code)
     const stStyle = stColor ? { color: stColor } : undefined
     return jsxs('div', {
-      className: 'flex items-center gap-2 px-1 text-xs',
+      className: 'group flex items-center gap-2 rounded px-1 text-xs hover:bg-(--ui-row-hover-background)',
       style: { height: ROW },
       children: [
         jsx('input', {
@@ -453,6 +455,16 @@ function FileList({ files, picked, onPick, onOpen }) {
             jsx('span', { style: { ...MONO, ...(stColor ? { color: stColor } : MUTED) }, children: f.code }),
             jsx('span', { className: 'truncate font-medium', style: stStyle, children: f.path.split('/').pop() })
           ]
+        }),
+        // Same door as a tree row: the row body opens the diff, so copying the repo-relative
+        // path needs its own button. Hidden by opacity only, so the path column never shifts.
+        jsx('button', {
+          type: 'button',
+          className: 'ml-1 shrink-0 cursor-pointer rounded px-1 py-0.5 opacity-0 transition-opacity pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto hover:bg-(--ui-bg-tertiary)',
+          title: t('tip.copyPath'),
+          'aria-label': t('tip.copyPath'),
+          onClick: (e) => { e.stopPropagation(); copyPath(f.path) },
+          children: jsx(CopyIcon, {})
         })
       ]
     }, f.path + f.code)
@@ -573,10 +585,11 @@ function SearchList({ all, files, filterActive, onOpen }) {
           style: it.isDir ? undefined : MUTED,
           children: it.name
         }),
-        // The row opens the file, so copying its repo-relative path needs its own door.
-        // group-hover (a real emitted rule) fades it in over the row's 24px box; the hit
-        // area follows the fade, so a click on the invisible corner still opens the file.
-        it.isDir ? null : jsx('button', {
+        // The row opens the file (or toggles the folder), so copying its repo-relative path
+        // needs its own door. group-hover (a real emitted rule) fades it in over the row's
+        // 24px box; the hit area follows the fade, so a click on the invisible corner still
+        // opens the file.
+        jsx('button', {
           type: 'button',
           className: 'ml-1 shrink-0 cursor-pointer rounded px-1 py-0.5 opacity-0 transition-opacity pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto hover:bg-(--ui-bg-tertiary)',
           title: t('tip.copyPath'),
@@ -943,10 +956,10 @@ function GitPane() {
       (d) => t('toast.committed', d.short, d.header), true, poke)
     if (!committed) return null
     setMessage('')
-    // A selected submodule whose work is dirty inside cannot be committed from here; say so
-    // instead of leaving the checked row looking included.
-    if (committed.submodules?.length) {
-      toast(t('toast.submoduleWork', committed.submodules.length), 'warning')
+    // A selected submodule's work is committed inside itself first, then the parent records its
+    // HEAD; report each inner commit so the two-step is visible instead of implied.
+    for (const sub of committed.submodules || []) {
+      toast(t('toast.submoduleCommitted', sub.path, sub.short, (sub.files || []).length), 'success')
     }
     await refresh(repo, base)
     return committed
@@ -955,6 +968,17 @@ function GitPane() {
   const commitAndPush = useCallback(async () => {
     const committed = await doCommit(false)
     if (!committed) return
+    // The submodule's commit goes to its own remote first: the parent's gitlink only means
+    // something once the commit it records can be fetched by whoever clones the parent.
+    for (const sub of committed.submodules || []) {
+      const pushed = await run('push', '/push', { repo: sub.repo, cwd: base },
+        (d) => (d.verified ? t('toast.pushed', d.short) : t('toast.pushUnverified', d.short, d.ahead_after)), true)
+      if (!pushed) {
+        await refresh(repo, base)
+        toast(t('toast.submoduleNotPushed', sub.path), 'warning')
+        return
+      }
+    }
     const pushed = await run('push', '/push', { repo, cwd: base },
       (d) => (d.verified ? t('toast.pushed', d.short) : t('toast.pushUnverified', d.short, d.ahead_after)), true)
     await refresh(repo, base)

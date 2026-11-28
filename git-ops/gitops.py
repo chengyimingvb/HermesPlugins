@@ -406,23 +406,22 @@ def _guard_paths(paths: list[str]) -> None:
         raise GitOpsError("refusing sweeping pathspecs; pass explicit file paths")
 
 
-def _known_paths(top: str) -> tuple[set[str], list[dict]]:
+def _known_paths(top: str) -> set[str]:
     """Every path status mentions (both sides of a rename), from ONE status call.
 
     An `ls-files` index dump is not needed: status already reports every staged, unstaged and
     deleted path, and a tracked-but-unchanged path is never a commit target — `git add` on it
     stages nothing, so it can only end in "nothing staged". One process instead of two.
     """
-    files = _dirty(top)
-    known = {p for entry in files for p in (entry["path"], entry.get("from", "")) if p}
-    return known, files
+    return {p for entry in _dirty(top)
+            for p in (entry["path"], entry.get("from", "")) if p}
 
 
 def check_paths(top: str, paths: list[str]) -> None:
     """Every selected path must exist on disk or be named by status — directly, or as the
     directory a deleted file used to live in (``deep`` for a removed ``deep/a.txt``)."""
     _guard_paths(paths)
-    known, _files = _known_paths(top)
+    known = _known_paths(top)
     missing = [p for p in paths
                if not os.path.exists(os.path.join(top, p))
                and not any(_in_scope(k, [p]) for k in known)]
@@ -440,66 +439,84 @@ def _staged_paths(top: str) -> list[str]:
                             cwd=top).stdout.split("\0") if p]
 
 
-def _stage(top: str, paths: list[str]) -> tuple[list[str], list[str]]:
+def _stage_gaps(top: str, paths: list[str], files: list[dict]) -> tuple[list[str], set[str]]:
+    """(paths absent from the work tree, the ones whose removal the index still holds).
+
+    A path missing from disk can still be stageable: an unstaged deletion (`rm file`) is in the
+    index, and so is every file under a removed directory, so ``git add`` records the removal.
+    A deletion already staged (`git rm`) is in neither place and needs no add. Anything left is a
+    typo or an ignored path, and it is refused HERE so a caller can run this before writing.
+    Read-only: one ``ls-files`` probe, and only when a selected path is gone.
+    """
+    missing = [p for p in paths if not os.path.exists(os.path.join(top, p))]
+    if not missing:
+        return [], set()
+    # `ls-files` matches a path and everything under it, so it answers both "an unstaged
+    # deletion" (the blob is still indexed) and "a deleted directory" (its files are).
+    indexed = {p for p in _run(["ls-files", "-z", "--", *missing], cwd=top).stdout.split("\0") if p}
+    gone = {p for p in missing if any(_in_scope(entry, [p]) for entry in indexed)}
+    known = {p for entry in files for p in (entry["path"], entry.get("from", "")) if p}
+    unknown = [p for p in missing if p not in known and p not in gone]
+    if unknown:
+        raise GitOpsError(f"path not present in work tree: {', '.join(unknown)}")
+    return missing, gone
+
+
+def _refuse_index_extras(top: str, paths: list[str], files: list[dict],
+                         staged: Optional[list[str]] = None) -> None:
+    """Refuse when the index holds a change outside ``paths`` — never fold it into this commit."""
+    renamed = {entry["from"]: entry["path"] for entry in files if entry.get("from")}
+    extras = sorted(p for p in (staged if staged is not None else _staged_paths(top))
+                    if not _in_scope(p, paths)
+                    and not (p in renamed and _in_scope(renamed[p], paths)))
+    if extras:
+        raise GitOpsError(
+            "index already holds changes outside the selected paths: "
+            + ", ".join(extras)
+            + " — unstage them (git restore --staged <path>) or add them to paths")
+
+
+def _stage(top: str, paths: list[str], files: Optional[list[dict]] = None) -> list[str]:
     """Add the named paths and prove the index holds the changes asked for and nothing else.
 
     A path missing from the work tree can still be tracked: an unstaged deletion (`rm file`)
     is in the index and ``git add`` stages the removal, and a removed directory is known by
     the files the index still holds under it. A deletion that is ALREADY staged (`git rm`)
-    is in neither the work tree nor the index and ``git add`` fatals on that pathspec — it
-    needs no add. Any change staged by the user outside ``paths`` is an error, never folded
-    into this commit; a selected path that carries a change the index did not take is also
-    an error, never a silent half-commit.
+    is in neither place and ``git add`` fatals on that pathspec — it needs no add. Any change
+    staged by the user outside ``paths`` is an error, never folded into this commit; a selected
+    path that carries a change the index did not take is also an error, never a silent
+    half-commit. ``_stage_gaps`` and ``_refuse_index_extras`` are separate because a commit
+    that writes into submodules first runs them before its first write.
 
     A submodule is the exception: its edits and untracked files live in its own work tree,
-    so ``git add <gitlink>`` stages nothing unless the submodule's HEAD moved. That state
-    cannot be committed from here, so it is left alone and returned second — an error would
-    block every commit in the parent until the submodule happened to be clean.
+    so ``git add <gitlink>`` stages nothing unless the submodule's HEAD moved. Its own commit
+    is the caller's job (`_submodule_plan` + `_commit_submodules`, which run first); a gitlink
+    still dirty here is named in the "nothing staged" error instead of failing silently.
     """
     _guard_paths(paths)
-    known, files = _known_paths(top)
-    missing = [p for p in paths if not os.path.exists(os.path.join(top, p))]
-    # One index probe, and only when a selected path is gone: `ls-files` matches a path and
-    # everything under it, so it answers both "an unstaged deletion" (the blob is still
-    # indexed) and "a deleted directory" (its files are). Files whose deletion is already
-    # staged are in neither place and need no add.
-    indexed = ({p for p in _run(["ls-files", "-z", "--", *missing], cwd=top).stdout.split("\0")
-                if p} if missing else set())
-    gone = {p for p in missing if any(_in_scope(entry, [p]) for entry in indexed)}
-    unknown = [p for p in missing if p not in known and p not in gone]
-    if unknown:
-        raise GitOpsError(f"path not present in work tree: {', '.join(unknown)}")
+    files = _dirty(top) if files is None else files
+    missing, gone = _stage_gaps(top, paths, files)
     addable = [p for p in paths if p not in missing or p in gone]
     if addable:
         _ok(top, "add", "--", *addable)
     staged = _staged_paths(top)
-    # Gitlinks whose dirty work tree the index cannot hold: left for the submodule's own
-    # commit, reported back instead of failing (or silently landing in this one).
-    dirty_subs = sorted({entry["path"] for entry in files
-                         if entry.get("submodule")
-                         and any(_in_scope(entry["path"], [p]) for p in paths)
-                         and not _in_scope(entry["path"], staged)})
     if not staged:
+        dirty_subs = sorted({entry["path"] for entry in files
+                             if entry.get("submodule")
+                             and _in_scope(entry["path"], paths)
+                             and not _in_scope(entry["path"], staged)})
         if dirty_subs:
             raise GitOpsError(
-                "nothing to stage here: the only change is uncommitted work inside submodule "
-                + ", ".join(dirty_subs) + " — commit it there first, then its gitlink here")
+                "nothing staged in the parent: the selected change lives inside submodule "
+                + ", ".join(dirty_subs) + " and did not commit there")
         raise GitOpsError("nothing staged after 'git add' — paths matched no change")
-    renamed = {entry["from"]: entry["path"] for entry in files if entry.get("from")}
-    extras = [p for p in staged
-              if not _in_scope(p, paths)
-              and not (p in renamed and _in_scope(renamed[p], paths))]
-    if extras:
-        raise GitOpsError(
-            "index already holds changes outside the selected paths: "
-            + ", ".join(sorted(extras))
-            + " — unstage them (git restore --staged <path>) or add them to paths")
+    _refuse_index_extras(top, paths, files, staged)
     # The mirror of ``extras``: every change a selected path carries (the target of a
     # rename, never its source) must be in the index, so a selection can never be dropped
     # from the commit without an error. Scope test, not equality: a selected directory —
     # ``dir`` or git's own ``dir/`` spelling — carries every change under it. Gitlinks are
-    # out: a moved submodule commit is in ``staged`` above, its dirty work tree in
-    # ``dirty_subs`` — neither is a change this index lost.
+    # out: a moved submodule commit is in ``staged`` above, its dirty work tree is refused
+    # before any write by ``_submodule_plan`` — neither is a change this index lost.
     carrying = {entry["path"] for entry in files if not entry.get("submodule")}
     unstaged = sorted({c for p in paths for c in carrying
                        if _in_scope(c, [p]) and not _in_scope(c, staged)})
@@ -507,29 +524,127 @@ def _stage(top: str, paths: list[str]) -> tuple[list[str], list[str]]:
         raise GitOpsError(
             "selected paths carry a change the index does not hold: "
             + ", ".join(unstaged))
-    return staged, dirty_subs
+    return staged
+
+
+def _gitlink_header(paths: list[str]) -> str:
+    """The formulaic header for a commit that only bumps gitlinks — the work is elsewhere."""
+    if len(paths) == 1:
+        return f"chore(submodule): 更新 {paths[0].rstrip('/').rsplit('/', 1)[-1]} 子模块指针"
+    return f"chore(submodule): 更新 {len(paths)} 个子模块指针"
+
+
+def _paths_of(files: list[dict]) -> list[str]:
+    """Every path a status entry carries (a rename's both sides); ignored entries dropped — an
+    ignored file cannot be staged without ``-f``, so it is never a commit target."""
+    return [p for entry in files if entry["code"] != "!!"
+            for p in (entry["path"], entry.get("from", "")) if p]
+
+
+def _submodule_plan(top: str, paths: list[str], files: list[dict]) -> list[tuple[str, str, list[str]]]:
+    """Selected gitlinks that need their own commit first, as (path, work tree, inner paths).
+
+    Every refusal a submodule commit can run into is raised HERE, for all of them, before the
+    first write lands: an inner commit cannot be undone, so one module found detached halfway
+    would leave the modules before it committed and the parent unchanged. A gitlink whose work
+    tree is already clean is on the list with no paths (only its pointer moved); a detached
+    submodule with work inside is refused because its commit would be reachable from no branch.
+    A module's own index needs no extra check: ``inner`` is every path its status mentions, so
+    nothing staged there can fall outside the selection the inner commit makes.
+    """
+    plan: list[tuple[str, str, list[str]]] = []
+    for entry in files:
+        if not entry.get("submodule") or not _in_scope(entry["path"], paths):
+            continue
+        path, sub = entry["path"], os.path.join(top, entry["path"])
+        if not os.path.isdir(sub):
+            raise GitOpsError(f"submodule {path} is not checked out — "
+                              "run 'git submodule update --init' first")
+        state = _porcelain(sub)  # one read: inner paths, its index, its HEAD
+        inner = _paths_of(state["files"])
+        if not inner:  # the commit already exists inside; nothing to write there
+            plan.append((path, sub, []))
+            continue
+        if os.path.normcase(toplevel(sub)) != os.path.normcase(sub):
+            raise GitOpsError(f"submodule {path} is not its own repository — its .git is "
+                              "missing or broken; run 'git submodule update --init'")
+        if not state["branch"]:
+            raise GitOpsError(f"submodule {path} is on a detached HEAD — "
+                              f"check out a branch in it first (git -C {path} switch <branch>)")
+        plan.append((path, sub, inner))
+    return plan
+
+
+def _commit_submodules(plan: list[tuple[str, str, list[str]]], message: str) -> list[dict]:
+    """Commit each planned submodule's work in its own work tree, before the parent's gitlink.
+
+    A gitlink records a submodule commit and nothing else, so the work itself has to land in the
+    submodule's own index first. Its paths come from its own status (one entry per file, renames
+    included — never ``add -A``) and a nested gitlink recurses through the same rule.
+    Refusals are all checked by ``_submodule_plan`` first; a git failure here (a lock, a hook)
+    cannot roll back the inner commits already made, so their SHAs ride in the error.
+    """
+    done: list[dict] = []
+    for path, sub, inner in plan:
+        if not inner:
+            continue
+        try:
+            result = commit(sub, inner, message, sub)
+        except GitOpsError as err:
+            made = ", ".join(f"{d['path']} {d['short']}" for d in done)
+            raise GitOpsError(f"{err} (already committed inside: {made})" if made else str(err))
+        done.append({"path": path, "repo": result["path"], "sha": result["sha"],
+                     "short": result["short"], "files": result["files"]})
+    return done
 
 
 def commit(repo: str, paths: list[str], message: str, cwd: str) -> dict:
+    """Commit the selected paths, stepping into a selected submodule first.
+
+    A selected submodule whose work tree is dirty is committed inside itself, then the parent
+    records its new HEAD — a gitlink cannot hold that work. Every refusal that can be read up
+    front (a missing path, an index holding changes outside the selection, a submodule that is
+    detached or not its own repository) fires BEFORE the first inner commit, because that write
+    cannot be taken back. The parent keeps the caller's message unless every staged path is a
+    gitlink: bumping a pointer to work committed and described elsewhere gets the formulaic
+    header instead of a message about other files.
+    """
     top = resolve_repo(repo, cwd)
     if not message or not message.strip():
         raise GitOpsError("message is empty; call git_commit_info to generate one")
     problem = validate_message(message)
     if problem:
         raise GitOpsError(f"invalid commit message: {problem}")
-    staged, submodules = _stage(top, paths)
+    _guard_paths(paths)
+    # One status for the planning below; a two-step commit re-reads it after the inner commits,
+    # because those move gitlink HEADs and `_stage` must prove the index against the new truth.
+    files = _dirty(top)
+    plan = _submodule_plan(top, paths, files)
+    if plan:
+        # Writing into a submodule cannot be undone, so every parent-side refusal that can be
+        # read up front fires here — before the first inner commit, not after it.
+        _stage_gaps(top, paths, files)
+        _refuse_index_extras(top, paths, files)
+    submodules = _commit_submodules(plan, message)
+    if plan:
+        files = _dirty(top)
+    staged = _stage(top, paths, files)
+    gitlinks = {path for path, _sub, _inner in plan}
+    header = message
+    if staged and all(p in gitlinks for p in staged):
+        header = _gitlink_header(sorted(gitlinks))
     handle = tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8")
     try:
-        handle.write(message.rstrip() + "\n")
+        handle.write(header.rstrip() + "\n")
         handle.close()
         _ok(top, "commit", "-F", handle.name, timeout=GIT_TIMEOUT["commit"])
     finally:
         os.unlink(handle.name)
     # One call for short+subject instead of rev-parse + log.
     meta = _ok(top, "log", "-1", "--format=%H%x1f%s").strip()
-    sha, _, header = meta.partition("\x1f")
-    result = {"path": top, "sha": sha, "short": sha[:8], "header": header, "files": staged}
-    if submodules:  # selected, but dirty inside: only their own commit can carry that work
+    sha, _, landed = meta.partition("\x1f")
+    result = {"path": top, "sha": sha, "short": sha[:8], "header": landed, "files": staged}
+    if submodules:  # committed inside first; this commit records their new HEADs
         result["submodules"] = submodules
     return result
 
@@ -657,9 +772,26 @@ def commit_info(repo: str, paths: list[str], cwd: str, llm) -> dict:
 
 
 def auto_commit(repo: str, paths: list[str], message: str, cwd: str, llm) -> dict:
-    """Commit with the given message, or with one generated from the selected diff."""
+    """Commit with the given message, or with one generated from the selected diff.
+
+    A selection made of gitlinks alone has no parent-side diff worth describing (a gitlink's
+    diff is two SHAs), so the message comes from the first submodule that still has work inside
+    — what the two-step commit is about to land. One generated message serves every inner commit
+    of that call, so a multi-submodule selection is described from the first one. When every
+    selected submodule is already committed inside (a pointer-only bump), nothing needs asking:
+    the formulaic gitlink header IS the message, and commit() keeps it.
+    """
     if not (message or "").strip():
-        message = commit_info(repo, paths, cwd, llm)["message"]
+        top = resolve_repo(repo, cwd)
+        files = _dirty(top)
+        plan = _submodule_plan(top, paths, files)  # same refusals commit() would raise
+        scopes = [path for path, _sub, _inner in plan]
+        if plan and all(_in_scope(p, scopes) for p in paths):
+            work = [(sub, inner) for _path, sub, inner in plan if inner]
+            message = (commit_info(work[0][0], work[0][1], work[0][0], llm)["message"]
+                       if work else _gitlink_header(sorted(scopes)))
+        else:
+            message = commit_info(repo, paths, cwd, llm)["message"]
     return commit(repo, paths, message, cwd)
 
 

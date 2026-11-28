@@ -493,33 +493,120 @@ class GitOpsTests(unittest.TestCase):
         result = gitops.commit(".", picked, "feat: 增加 pick-dir 目录", str(self.fx.work))
         self.assertEqual(sorted(result["files"]), ["pick-dir/a.txt", "pick-dir/nested/b.txt"])
 
-    def test_commit_leaves_a_dirty_submodule_to_its_own_commit(self):
-        """子模块里有未提交改动时，父仓库提交不能被它挡住：跳过并在 submodules 里说明。"""
-        sub = self.fx.work / "subs/lib"
-        self.fx.write(sub, "sub.txt", "edited in the submodule\n")
-        try:
-            self.fx.write(self.fx.work, "with-sub.txt", "w\n")
-            result = gitops.commit(".", ["with-sub.txt", "subs/lib"],
-                                   "feat: 增加 with-sub 文件", str(self.fx.work))
-            self.assertEqual(result["files"], ["with-sub.txt"], result)
-            self.assertEqual(result["submodules"], ["subs/lib"], result)
-            # 子模块里的改动仍在工作区，成功提交不能把它当成已带走
-            self.assertIn("M", run("status", "--porcelain", cwd=sub, env=self.fx.env).stdout)
-        finally:
-            run("checkout", "--", "sub.txt", cwd=sub, env=self.fx.env,
-                check=False)
+    def test_commit_steps_into_a_dirty_submodule_first(self):
+        """只选中脏子模块：先在子模块内提交其改动，父仓库再记录新指针。"""
+        probe = self.fx._clone(self.fx.origin, "two-step-only")
+        run("submodule", "update", "--init", "--recursive", cwd=probe, env=self.fx.env)
+        sub = probe / "subs/lib"
+        run("checkout", "-B", "main", cwd=sub, env=self.fx.env)  # 子模块在分支上才可提交
+        self.fx.write(sub, "sub.txt", "two-step\n")
+        result = gitops.commit(".", ["subs/lib"], "fix(ui): 修正子模块内的文本", str(probe))
+        # 子模块内落了一个带该消息的提交，工作区干净
+        self.assertEqual(run("log", "-1", "--format=%s", cwd=sub, env=self.fx.env).stdout.strip(),
+                         "fix(ui): 修正子模块内的文本")
+        self.assertEqual(run("status", "--porcelain", cwd=sub, env=self.fx.env).stdout.strip(), "")
+        # 父仓库只有 gitlink：header 用指针消息，inner 提交随结果返回
+        self.assertEqual(result["header"], "chore(submodule): 更新 lib 子模块指针", result)
+        self.assertEqual(len(result["submodules"]), 1, result)
+        inner = result["submodules"][0]
+        self.assertEqual(inner["path"], "subs/lib", result)
+        self.assertEqual(inner["files"], ["sub.txt"], result)
+        self.assertEqual(inner["sha"],
+                         run("rev-parse", "HEAD", cwd=sub, env=self.fx.env).stdout.strip())
+        self.assertEqual(run("status", "--porcelain", cwd=probe, env=self.fx.env).stdout.strip(), "")
 
-    def test_commit_refuses_a_submodule_only_selection_with_a_reason(self):
-        """只选了脏子模块时不是沉默的 nothing staged：说明要去子模块里提交。"""
-        sub = self.fx.work / "subs/lib"
-        self.fx.write(sub, "sub.txt", "edited again\n")
-        try:
-            with self.assertRaises(gitops.GitOpsError) as ctx:
-                gitops.commit(".", ["subs/lib"], "feat: 子模块", str(self.fx.work))
-            self.assertIn("submodule", str(ctx.exception))
-            self.assertIn("subs/lib", str(ctx.exception))
-        finally:
-            run("checkout", "--", "sub.txt", cwd=sub, env=self.fx.env, check=False)
+    def test_commit_keeps_the_message_when_parent_files_ride_along(self):
+        """父仓库自己的文件与脏子模块同一次选中：两个提交都用调用方的消息。"""
+        probe = self.fx._clone(self.fx.origin, "two-step-mixed")
+        run("submodule", "update", "--init", "--recursive", cwd=probe, env=self.fx.env)
+        sub = probe / "subs/lib"
+        run("checkout", "-B", "main", cwd=sub, env=self.fx.env)
+        self.fx.write(sub, "sub.txt", "mixed\n")
+        self.fx.write(probe, "with-sub.txt", "w\n")
+        message = "feat(app): 增加 with-sub 文件并同步子模块"
+        result = gitops.commit(".", ["with-sub.txt", "subs/lib"], message, str(probe))
+        self.assertEqual(result["header"], message, result)
+        self.assertEqual(sorted(result["files"]), ["subs/lib", "with-sub.txt"], result)
+        self.assertEqual(result["submodules"][0]["files"], ["sub.txt"], result)
+        self.assertEqual(run("log", "-1", "--format=%s", cwd=sub, env=self.fx.env).stdout.strip(),
+                         message)
+
+    def test_commit_refuses_a_detached_submodule_with_work_inside(self):
+        """子模块 detached 时提交出来任何分支都到不了：先 checkout 分支，拒绝且不留半成品。"""
+        probe = self.fx._clone(self.fx.origin, "two-step-detached")
+        run("submodule", "update", "--init", "--recursive", cwd=probe, env=self.fx.env)
+        sub = probe / "subs/lib"
+        self.assertEqual(gitops._light_state(str(sub))["branch"], "DETACHED")
+        self.fx.write(sub, "sub.txt", "detached\n")
+        before = run("rev-parse", "HEAD", cwd=probe, env=self.fx.env).stdout.strip()
+        with self.assertRaises(gitops.GitOpsError) as ctx:
+            gitops.commit(".", ["subs/lib"], "feat(ui): 子模块内的改动", str(probe))
+        self.assertIn("detached", str(ctx.exception))
+        self.assertIn("M", run("status", "--porcelain", cwd=sub, env=self.fx.env).stdout)
+        self.assertEqual(run("rev-parse", "HEAD", cwd=probe, env=self.fx.env).stdout.strip(), before)
+
+    def test_commit_refuses_before_writing_into_a_submodule(self):
+        """父仓库索引有选择外的改动时先拒绝：不能留下父仓库不记录的子模块提交。"""
+        probe = self.fx._clone(self.fx.origin, "two-step-early-refusal")
+        run("submodule", "update", "--init", "--recursive", cwd=probe, env=self.fx.env)
+        sub = probe / "subs/lib"
+        run("checkout", "-B", "main", cwd=sub, env=self.fx.env)
+        self.fx.write(sub, "sub.txt", "refused\n")
+        self.fx.write(probe, "other.txt", "o\n")
+        run("add", "other.txt", cwd=probe, env=self.fx.env)  # 选择外的改动已在索引里
+        sub_before = run("rev-parse", "HEAD", cwd=sub, env=self.fx.env).stdout.strip()
+        with self.assertRaises(gitops.GitOpsError) as ctx:
+            gitops.commit(".", ["subs/lib"], "feat(ui): 子模块内的改动", str(probe))
+        self.assertIn("index already holds changes outside", str(ctx.exception))
+        # 拒绝发生在任何写入之前：子模块没有多出提交，改动还在
+        self.assertEqual(run("rev-parse", "HEAD", cwd=sub, env=self.fx.env).stdout.strip(),
+                         sub_before)
+        self.assertIn("M", run("status", "--porcelain", cwd=sub, env=self.fx.env).stdout)
+
+    def test_pointer_only_gitlink_gets_the_formulaic_header(self):
+        """子模块已自己提交、只剩指针时同样用指针消息：文档说的「全是 gitlink 就用公式头」。"""
+        probe = self.fx._clone(self.fx.origin, "two-step-pointer")
+        run("submodule", "update", "--init", "--recursive", cwd=probe, env=self.fx.env)
+        sub = probe / "subs/lib"
+        run("checkout", "-B", "main", cwd=sub, env=self.fx.env)
+        self.fx.write(sub, "sub.txt", "already committed\n")
+        run("commit", "-am", "feat(ui): 子模块内已提交", cwd=sub, env=self.fx.env)
+        result = gitops.commit(".", ["subs/lib"], "feat(app): 同步子模块指针", str(probe))
+        self.assertEqual(result["header"], "chore(submodule): 更新 lib 子模块指针", result)
+        self.assertNotIn("submodules", result, result)
+
+    def test_gitlink_header_names_one_submodule_and_counts_many(self):
+        """指针消息：单个用名字，多个只报数量，不能出现「个子模块 子模块指针」。"""
+        self.assertEqual(gitops._gitlink_header(["subs/lib"]),
+                         "chore(submodule): 更新 lib 子模块指针")
+        self.assertEqual(gitops._gitlink_header(["subs/a", "subs/b"]),
+                         "chore(submodule): 更新 2 个子模块指针")
+
+    def test_commit_refuses_a_missing_path_before_writing_into_a_submodule(self):
+        """选择里带不存在的路径时同样要先拒绝：不能先落一个父仓库不记录的子模块提交。"""
+        probe = self.fx._clone(self.fx.origin, "two-step-missing")
+        run("submodule", "update", "--init", "--recursive", cwd=probe, env=self.fx.env)
+        sub = probe / "subs/lib"
+        run("checkout", "-B", "main", cwd=sub, env=self.fx.env)
+        self.fx.write(sub, "sub.txt", "missing path\n")
+        before = run("rev-parse", "HEAD", cwd=sub, env=self.fx.env).stdout.strip()
+        with self.assertRaises(gitops.GitOpsError) as ctx:
+            gitops.commit(".", ["subs/lib", "nope.txt"], "feat(ui): 子模块内的改动", str(probe))
+        self.assertIn("not present in work tree", str(ctx.exception))
+        self.assertEqual(run("rev-parse", "HEAD", cwd=sub, env=self.fx.env).stdout.strip(), before)
+
+    def test_auto_commit_uses_the_header_for_a_pointer_only_gitlink(self):
+        """指针已提交过时 generate 无 diff 可描述：直接用指针消息，不调模型、不报错。"""
+        probe = self.fx._clone(self.fx.origin, "two-step-auto")
+        run("submodule", "update", "--init", "--recursive", cwd=probe, env=self.fx.env)
+        sub = probe / "subs/lib"
+        run("checkout", "-B", "main", cwd=sub, env=self.fx.env)
+        self.fx.write(sub, "sub.txt", "auto pointer\n")
+        run("commit", "-am", "feat(ui): 子模块内已提交", cwd=sub, env=self.fx.env)
+        llm = FakeLlm()
+        result = gitops.auto_commit(".", ["subs/lib"], "", str(probe), llm)
+        self.assertEqual(result["header"], "chore(submodule): 更新 lib 子模块指针", result)
+        self.assertEqual(llm.prompt, "", "指针提交不该再问模型")
 
     def test_commit_records_a_moved_submodule_gitlink(self):
         """子模块自己提交后，父仓库仍要能提交这条 gitlink（跳过逻辑不能连它一起丢）。"""
