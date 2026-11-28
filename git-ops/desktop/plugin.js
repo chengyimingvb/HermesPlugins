@@ -178,8 +178,8 @@ const MESSAGES = {
     },
     git: { noRepo: '未找到仓库', clean: '工作区干净', noGit: '无 Git 仓库', unreadable: '无法读取仓库状态' },
     tip: {
-      row: '点击打开 diff（TortoiseGit / VS Code）',
-      openFile: '点击用 VS Code 打开',
+      row: '点击打开 diff（TortoiseGit / Winc / VS Code）',
+      openFile: '点击用编辑器打开（Winc / VS Code）',
       copyPath: '复制工程内路径',
       untracked: '新文件：放弃修改不会删除它'
     },
@@ -224,7 +224,7 @@ const MESSAGES = {
         + (fresh ? `，${fresh} 个新文件未删除` : ''),
       failed: (m) => `失败: ${m}`,
       filesFailed: (m) => `加载文件列表失败: ${m}`,
-      openFailed: (m) => `无法用 VS Code 打开: ${m}`,
+      openFailed: (m) => `无法用编辑器打开: ${m}`,
       prefsSaved: '设置已保存'
     },
     settings: {
@@ -253,8 +253,8 @@ const MESSAGES = {
     git: { noRepo: 'No repository found', clean: 'Working tree clean', noGit: 'No git repository',
            unreadable: 'Cannot read the repo status' },
     tip: {
-      row: 'Click to open the diff (TortoiseGit / VS Code)',
-      openFile: 'Click to open in VS Code',
+      row: 'Click to open the diff (TortoiseGit / Winc / VS Code)',
+      openFile: 'Click to open in the editor (Winc / VS Code)',
       copyPath: 'Copy the repo-relative path',
       untracked: 'New file: discarding never deletes it'
     },
@@ -299,7 +299,7 @@ const MESSAGES = {
         + (fresh ? `, kept ${fresh} new file(s)` : ''),
       failed: (m) => `Failed: ${m}`,
       filesFailed: (m) => `Cannot load the file list: ${m}`,
-      openFailed: (m) => `Cannot open it in VS Code: ${m}`,
+      openFailed: (m) => `Cannot open it in the editor: ${m}`,
       prefsSaved: 'Settings saved'
     },
     settings: {
@@ -493,10 +493,10 @@ function FileList({ files, picked, onPick, onOpen }) {
 // Two render modes, switched by whether a filter is active:
 //   * filterActive (关键词/后缀非空) → flat filtered list (existing behaviour).
 //   * otherwise → repo file tree; all dirs start collapsed, a click expands
-//     that level one step, while a file row opens the file in VS Code and its
-//     hover-only button copies the repo-relative path.
+//     that level one step, while a file row opens the file in the editor (Winc,
+//     else VS Code) and its hover-only button copies the repo-relative path.
 //
-// File rows share one click/hover contract in both modes: click = open in VS Code,
+// File rows share one click/hover contract in both modes: click = open in the editor,
 // hover = reveal the copy button.
 function SearchList({ all, files, filterActive, onOpen }) {
   const t = usePluginI18n(ID)
@@ -880,25 +880,25 @@ function GitPane() {
     }
   }, [repo, base, t])
 
-  // File-tree row click: VS Code only. The tree navigates the work tree (no diff to
-  // show for a clean file), and /vscode takes every path that exists on disk — a tracked
+  // File-tree row click: the editor only. The tree navigates the work tree (no diff to
+  // show for a clean file), and /open takes every path that exists on disk — a tracked
   // file deleted from the work tree is the one failure, and its reason is reported.
-  const openInCode = useCallback(async (path) => {
+  const openInEditor = useCallback(async (path) => {
     if (!repo) return
     try {
-      await api('/vscode', { repo, path, cwd: base || repo })
+      await api('/open', { repo, path, cwd: base || repo })
     } catch (err) {
       toast(t('toast.openFailed', err.message), 'error')
     }
   }, [repo, base, t, toast])
 
-  // Row click: TortoiseGit's own window → the file in VS Code → the in-pane dialog.
-  // Any /tgit failure falls through (not installed, a path it refuses, a transient
-  // backend error), and a binary has no text diff at all, so the editor is the door
-  // that always has the file itself to show.
+  // Row click: TortoiseGit's own window → the file in the editor (Winc, else VS Code)
+  // → the in-pane dialog. Any /tgit failure falls through (not installed, a path it
+  // refuses, a transient backend error), and a binary has no text diff at all, so the
+  // editor is the door that always has the file itself to show.
   const openItem = useCallback(async (path, code) => {
     if (!repo) return
-    for (const route of ['/tgit', '/vscode']) {
+    for (const route of ['/tgit', '/open']) {
       try {
         await api(route, { repo, path, cwd: base || repo })
         return
@@ -1084,7 +1084,7 @@ function GitPane() {
               all: fileList,
               files: visibleFiles,
               filterActive: Boolean(debTerm || debSuffix),
-              onOpen: openInCode
+              onOpen: openInEditor
             })
           ] })
         : null,

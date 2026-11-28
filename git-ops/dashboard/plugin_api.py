@@ -172,7 +172,7 @@ def discard(payload: dict = Body(...)) -> dict[str, Any]:
     return _envelope(gitops.discard, payload.get("repo") or ".", payload.get("paths") or [],
                      _base(payload.get("cwd")))
 
-# ── external GUI bridge (TortoiseGit / VS Code) ──────────────────────────
+# ── external GUI bridge (TortoiseGit / editor) ───────────────────────────
 # The desktop half can only hand the OS a URL (``ctx.os.openExternal`` admits web
 # schemes), so opening TortoiseGit's own diff window — or an editor — has to happen
 # here: this backend runs in the plugin-host process and can spawn a GUI child.
@@ -300,6 +300,73 @@ def tgit(payload: dict = Body(...)) -> dict[str, Any]:
                      _base(payload.get("cwd")))
 
 
+_UNINSTALL = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"
+_UNINSTALL_WOW = r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"
+
+
+def _winc_install_dirs():
+    """Directories Winc's uninstall registration points at (Windows only)."""
+    import winreg
+    for hive, sub in ((winreg.HKEY_CURRENT_USER, _UNINSTALL),
+                      (winreg.HKEY_LOCAL_MACHINE, _UNINSTALL),
+                      (winreg.HKEY_LOCAL_MACHINE, _UNINSTALL_WOW)):
+        try:
+            with winreg.OpenKey(hive, sub) as root:
+                index = 0
+                while True:
+                    try:
+                        name = winreg.EnumKey(root, index)
+                    except OSError:
+                        break
+                    index += 1
+                    if "winc" not in name.lower():
+                        continue
+                    try:
+                        with winreg.OpenKey(hive, f"{sub}\\{name}") as entry:
+                            for field in ("UninstallString", "DisplayIcon"):
+                                try:
+                                    value = winreg.QueryValueEx(entry, field)[0]
+                                except OSError:
+                                    continue
+                                # A REG_MULTI_SZ/REG_BINARY value is no path at all, and a bare
+                                # command (MsiExec.exe /X{...}) has no directory: neither may
+                                # fall through to a cwd-relative probe, and a TypeError here
+                                # would take the VS Code fallback down with it.
+                                if not isinstance(value, str):
+                                    continue
+                                path = os.path.expandvars(value.strip().strip('"'))
+                                # Both fields name a file in practice, but a registration that
+                                # points straight at the install directory loses a level to
+                                # dirname and dead-ends, so take an existing dir as it is.
+                                folder = path if os.path.isdir(path) else os.path.dirname(path)
+                                if os.path.isabs(folder):
+                                    yield folder
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+
+
+def _winc_exe() -> str | None:
+    """Winc's binary, or ``None`` so the caller opens VS Code instead.
+
+    Winc writes no App Paths entry and may be installed on any drive (``D:\\Program
+    Files\\winc`` here), so its uninstall registration is the only reliable anchor; PATH
+    is not consulted, where a ``winc`` shell shim would be unusable to Popen.
+    """
+    if os.name != "nt":
+        return None  # Winc ships for Windows only
+    roots = list(_winc_install_dirs()) + [
+        os.path.join(os.environ.get("ProgramFiles") or r"C:\Program Files", "winc"),
+        os.path.join(os.environ.get("ProgramFiles(x86)") or r"C:\Program Files (x86)", "winc"),
+        os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "Programs", "winc")]
+    for root in roots:
+        candidate = os.path.join(root, "winc.exe")
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
 def _code_exe() -> str:
     """VS Code's binary on Windows, where a bare ``code`` must not be trusted.
 
@@ -334,21 +401,22 @@ def _code_exe() -> str:
     raise gitops.GitOpsError("VS Code not installed (Code.exe not found)")
 
 
-def _spawn_code(exe: str, target: str, cwd: str) -> None:
-    """``-g`` opens the file itself; the editor's own gutter shows what changed."""
+def _spawn_editor(exe: str, args: list[str], cwd: str, front: bool) -> None:
+    """Fire and forget: the editor owns its window; the caller waits at most the bounded
+    raise window below, and Winc's ``--launcher`` returns before any GUI exists."""
     flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-    proc = subprocess.Popen([exe, "-g", target], cwd=cwd, close_fds=True, creationflags=flags)
-    # A cold start builds its window behind Hermes; an already running VS Code is
-    # reused and raises itself, so the poll below just finds no window and returns.
-    # Windows-only: this helper imports pywin32, and the posix branch of _code_exe
-    # must still report the launch it actually performed.
+    proc = subprocess.Popen([exe, *args], cwd=cwd, close_fds=True, creationflags=flags)
+    # A cold start builds its window behind Hermes; an already running editor is reused
+    # and raises itself, so the poll below just finds no window and returns. Windows-only:
+    # this helper imports pywin32, and the posix branch must still report the launch it
+    # actually performed.
     pid = getattr(proc, "pid", None)
-    if pid and os.name == "nt":
+    if front and pid and os.name == "nt":
         _raise_window_to_front(pid)
 
 
-def launch_vscode(repo: str, path: str, cwd: str) -> dict[str, Any]:
-    """Open one work-tree file in VS Code — the fallback when there is no diff to show.
+def launch_editor(repo: str, path: str, cwd: str) -> dict[str, Any]:
+    """Open one work-tree file: Winc when it is installed, else VS Code.
 
     No tracking check: this door exists for the paths TortoiseGit refuses (untracked,
     binary) and for files whose diff is empty. A deleted file has nothing on disk to
@@ -358,13 +426,25 @@ def launch_vscode(repo: str, path: str, cwd: str) -> dict[str, Any]:
     target = _inside(top, path)
     if not os.path.isfile(target):
         raise gitops.GitOpsError(f"no such file on disk: {path}")
+    winc = _winc_exe()
+    # Winc's --launcher returns once its window is up, so the pid here is not the GUI's
+    # and only VS Code (``-g``, its gutter shows what changed) can be raised by pid.
+    # A registered Winc that cannot start (corrupt, blocked by AV) is still no editor,
+    # so this door hands the file to VS Code rather than reporting a failure.
+    if winc:
+        try:
+            _spawn_editor(winc, ["--launcher", target], top, front=False)
+            return {"launched": True, "editor": "winc", "exe": winc, "path": target}
+        except OSError:
+            pass
     exe = _code_exe()
-    _spawn_code(exe, target, top)
-    return {"launched": True, "exe": exe, "path": target}
+    _spawn_editor(exe, ["-g", target], top, front=True)
+    return {"launched": True, "editor": "vscode", "exe": exe, "path": target}
 
 
-@router.post("/vscode")
-def vscode(payload: dict = Body(...)) -> dict[str, Any]:
-    """Open the path in VS Code. Any error here means the UI falls back to ``/diff``."""
-    return _envelope(launch_vscode, payload.get("repo") or ".", payload.get("path") or "",
+@router.post("/open")
+def open_file(payload: dict = Body(...)) -> dict[str, Any]:
+    """Open the path in Winc, or VS Code when Winc is absent. Any error here means the
+    UI falls back to ``/diff``."""
+    return _envelope(launch_editor, payload.get("repo") or ".", payload.get("path") or "",
                      _base(payload.get("cwd")))
