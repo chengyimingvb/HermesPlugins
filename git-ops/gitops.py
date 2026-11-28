@@ -31,6 +31,9 @@ DIFF_BUDGET = 12000
 VALID_TYPES = ("feat", "fix", "docs", "style", "refactor", "perf", "test",
                "build", "ci", "chore", "revert")
 HEADER_RE = re.compile(r"^(%s)(\([^)]+\))?!?: \S" % "|".join(VALID_TYPES))
+# Han/Kana/Hangul: a subject carrying these is a translated sentence, not an English one, so
+# the "lowercase first letter" rule (which targets English verbs) does not apply to it.
+CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]")
 SECRET_PATTERNS = (
     re.compile(r"sk-[A-Za-z0-9_\-]{16,}"),
     re.compile(r"ghp_[A-Za-z0-9]{20,}"),
@@ -375,7 +378,10 @@ def validate_message(message: str) -> Optional[str]:
     if len(header) > 72:
         return f"header longer than 72 chars ({len(header)})"
     subject = header.split(": ", 1)[1]
-    if subject[:1].isupper():
+    # The lowercase rule targets English sentences. A Chinese subject legitimately starts with
+    # the identifier or proper noun it changes ("UTextVal 新增…"), which is not a capitalised
+    # verb — rejecting it failed every commit whose diff was code in that module.
+    if subject[:1].isupper() and not CJK_RE.search(subject):
         return "subject must start lowercase (lead with the native verb for non-Latin text)"
     if header.endswith("."):
         return "header must not end with a period"
@@ -627,7 +633,9 @@ def commit_info(repo: str, paths: list[str], cwd: str, llm) -> dict:
         "Write one Git commit message for the diff below.\n"
         "Format: '<type>(<scope>): <subject>' then a blank line then an optional body wrapped at 72 chars.\n"
         f"type is one of: {', '.join(VALID_TYPES)}.\n"
-        "subject: imperative, lowercase first letter, no trailing period, <= 72 chars total header.\n"
+        "subject: imperative, no trailing period, <= 72 chars total header. "
+        "English subject starts lowercase; a Chinese subject starts with the verb "
+        "('新增 X', '修复 Y'), not with the identifier X. "
         "Match the language of the recent commit history (Chinese history -> Chinese subject).\n"
         "Output only the message, no code fences, no commentary."
     )

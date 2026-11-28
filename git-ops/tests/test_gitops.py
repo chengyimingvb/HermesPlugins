@@ -140,6 +140,15 @@ class GitOpsTests(unittest.TestCase):
         self.assertIn("72", gitops.validate_message("feat: " + "x" * 80))
         self.assertIn("blank line", gitops.validate_message("feat: x\nbody right after"))
 
+    def test_validator_accepts_a_chinese_subject_starting_with_an_identifier(self):
+        """中文 subject 以被改动的标识符开头是正常写法，不能按英文首字母大写拒绝。"""
+        self.assertIsNone(gitops.validate_message(
+            "feat(ui): UTextVal 新增 Adt2 附加文本并支持刷新显示"))
+        self.assertIsNone(gitops.validate_message("fix: UI 按钮在窄屏错位"))
+        # 纯英文 subject 仍要求小写开头：放宽只针对非拉丁文本
+        self.assertIn("lowercase",
+                      str(gitops.validate_message("feat: UI button misaligned on narrow screen")))
+
     def test_status(self):
         st = gitops.status(".", str(self.fx.work))
         self.assertEqual(st["branch"], "main")
