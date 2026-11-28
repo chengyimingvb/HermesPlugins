@@ -213,6 +213,7 @@ const MESSAGES = {
     toast: {
       generated: (header, truncated) => `生成 ${header}${truncated ? '（diff 已截断）' : ''}`,
       committed: (short, header) => `已提交 ${short} ${header}`,
+      submoduleWork: (n) => `${n} 个子模块内有未提交改动，未纳入本次提交`,
       pushed: (short) => `已推送 ${short} (verified)`,
       pushUnverified: (short, ahead) => `推送未确认 ${short} ahead=${ahead}`,
       committedNotPushed: '提交已保存，但推送失败',
@@ -286,6 +287,7 @@ const MESSAGES = {
     toast: {
       generated: (header, truncated) => `Generated ${header}${truncated ? ' (diff truncated)' : ''}`,
       committed: (short, header) => `Committed ${short} ${header}`,
+      submoduleWork: (n) => `${n} submodule(s) have uncommitted work, left out of this commit`,
       pushed: (short) => `Pushed ${short} (verified)`,
       pushUnverified: (short, ahead) => `Push unconfirmed ${short} ahead=${ahead}`,
       committedNotPushed: 'Commit saved, but the push failed',
@@ -941,9 +943,14 @@ function GitPane() {
       (d) => t('toast.committed', d.short, d.header), true, poke)
     if (!committed) return null
     setMessage('')
+    // A selected submodule whose work is dirty inside cannot be committed from here; say so
+    // instead of leaving the checked row looking included.
+    if (committed.submodules?.length) {
+      toast(t('toast.submoduleWork', committed.submodules.length), 'warning')
+    }
     await refresh(repo, base)
     return committed
-  }, [repo, picked, message, base, run, t, refresh])
+  }, [repo, picked, message, base, run, t, refresh, toast])
 
   const commitAndPush = useCallback(async () => {
     const committed = await doCommit(false)

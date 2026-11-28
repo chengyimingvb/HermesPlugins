@@ -291,13 +291,13 @@ def _porcelain(top: str, untracked: bool = True) -> dict:
         elif kind == "1":
             fields = token.split(" ", 8)
             if len(fields) > 8:
-                out["files"].append({"code": fields[1], "path": fields[8]})
+                out["files"].append(_change(fields[1], fields[3], fields[8]))
         elif kind == "2":
             fields = token.split(" ", 9)
             origin = tokens[i] if i < len(tokens) else ""
             i += 1
             if len(fields) > 9:
-                out["files"].append({"code": fields[1], "path": fields[9], "from": origin})
+                out["files"].append(_change(fields[1], fields[3], fields[9], origin))
         elif kind == "u":
             fields = token.split(" ", 10)
             if len(fields) > 10:
@@ -305,6 +305,18 @@ def _porcelain(top: str, untracked: bool = True) -> dict:
         elif kind in ("?", "!"):
             out["files"].append({"code": "??" if kind == "?" else "!!", "path": token[2:]})
     return out
+
+
+def _change(code: str, mode: str, path: str, origin: str = "") -> dict:
+    """One status entry. ``submodule`` marks a gitlink: its uncommitted work lives in the
+    submodule's own work tree, so ``git add`` here stages only a moved commit, never an edit
+    — the flag lets staging leave that state alone instead of failing the commit."""
+    entry: dict[str, Any] = {"code": code, "path": path}
+    if origin:
+        entry["from"] = origin
+    if mode == "160000":
+        entry["submodule"] = True
+    return entry
 
 
 def _dirty(top: str) -> list[dict]:
@@ -422,7 +434,7 @@ def _staged_paths(top: str) -> list[str]:
                             cwd=top).stdout.split("\0") if p]
 
 
-def _stage(top: str, paths: list[str]) -> list[str]:
+def _stage(top: str, paths: list[str]) -> tuple[list[str], list[str]]:
     """Add the named paths and prove the index holds the changes asked for and nothing else.
 
     A path missing from the work tree can still be tracked: an unstaged deletion (`rm file`)
@@ -432,6 +444,11 @@ def _stage(top: str, paths: list[str]) -> list[str]:
     needs no add. Any change staged by the user outside ``paths`` is an error, never folded
     into this commit; a selected path that carries a change the index did not take is also
     an error, never a silent half-commit.
+
+    A submodule is the exception: its edits and untracked files live in its own work tree,
+    so ``git add <gitlink>`` stages nothing unless the submodule's HEAD moved. That state
+    cannot be committed from here, so it is left alone and returned second — an error would
+    block every commit in the parent until the submodule happened to be clean.
     """
     _guard_paths(paths)
     known, files = _known_paths(top)
@@ -450,7 +467,17 @@ def _stage(top: str, paths: list[str]) -> list[str]:
     if addable:
         _ok(top, "add", "--", *addable)
     staged = _staged_paths(top)
+    # Gitlinks whose dirty work tree the index cannot hold: left for the submodule's own
+    # commit, reported back instead of failing (or silently landing in this one).
+    dirty_subs = sorted({entry["path"] for entry in files
+                         if entry.get("submodule")
+                         and any(_in_scope(entry["path"], [p]) for p in paths)
+                         and not _in_scope(entry["path"], staged)})
     if not staged:
+        if dirty_subs:
+            raise GitOpsError(
+                "nothing to stage here: the only change is uncommitted work inside submodule "
+                + ", ".join(dirty_subs) + " — commit it there first, then its gitlink here")
         raise GitOpsError("nothing staged after 'git add' — paths matched no change")
     renamed = {entry["from"]: entry["path"] for entry in files if entry.get("from")}
     extras = [p for p in staged
@@ -464,15 +491,17 @@ def _stage(top: str, paths: list[str]) -> list[str]:
     # The mirror of ``extras``: every change a selected path carries (the target of a
     # rename, never its source) must be in the index, so a selection can never be dropped
     # from the commit without an error. Scope test, not equality: a selected directory —
-    # ``dir`` or git's own ``dir/`` spelling — carries every change under it.
-    carrying = {entry["path"] for entry in files}
+    # ``dir`` or git's own ``dir/`` spelling — carries every change under it. Gitlinks are
+    # out: a moved submodule commit is in ``staged`` above, its dirty work tree in
+    # ``dirty_subs`` — neither is a change this index lost.
+    carrying = {entry["path"] for entry in files if not entry.get("submodule")}
     unstaged = sorted({c for p in paths for c in carrying
                        if _in_scope(c, [p]) and not _in_scope(c, staged)})
     if unstaged:
         raise GitOpsError(
             "selected paths carry a change the index does not hold: "
             + ", ".join(unstaged))
-    return staged
+    return staged, dirty_subs
 
 
 def commit(repo: str, paths: list[str], message: str, cwd: str) -> dict:
@@ -482,7 +511,7 @@ def commit(repo: str, paths: list[str], message: str, cwd: str) -> dict:
     problem = validate_message(message)
     if problem:
         raise GitOpsError(f"invalid commit message: {problem}")
-    staged = _stage(top, paths)
+    staged, submodules = _stage(top, paths)
     handle = tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8")
     try:
         handle.write(message.rstrip() + "\n")
@@ -493,7 +522,10 @@ def commit(repo: str, paths: list[str], message: str, cwd: str) -> dict:
     # One call for short+subject instead of rev-parse + log.
     meta = _ok(top, "log", "-1", "--format=%H%x1f%s").strip()
     sha, _, header = meta.partition("\x1f")
-    return {"path": top, "sha": sha, "short": sha[:8], "header": header, "files": staged}
+    result = {"path": top, "sha": sha, "short": sha[:8], "header": header, "files": staged}
+    if submodules:  # selected, but dirty inside: only their own commit can carry that work
+        result["submodules"] = submodules
+    return result
 
 
 # ── commit message generation ────────────────────────────────────────────

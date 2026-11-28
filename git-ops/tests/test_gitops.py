@@ -484,6 +484,47 @@ class GitOpsTests(unittest.TestCase):
         result = gitops.commit(".", picked, "feat: 增加 pick-dir 目录", str(self.fx.work))
         self.assertEqual(sorted(result["files"]), ["pick-dir/a.txt", "pick-dir/nested/b.txt"])
 
+    def test_commit_leaves_a_dirty_submodule_to_its_own_commit(self):
+        """子模块里有未提交改动时，父仓库提交不能被它挡住：跳过并在 submodules 里说明。"""
+        sub = self.fx.work / "subs/lib"
+        self.fx.write(sub, "sub.txt", "edited in the submodule\n")
+        try:
+            self.fx.write(self.fx.work, "with-sub.txt", "w\n")
+            result = gitops.commit(".", ["with-sub.txt", "subs/lib"],
+                                   "feat: 增加 with-sub 文件", str(self.fx.work))
+            self.assertEqual(result["files"], ["with-sub.txt"], result)
+            self.assertEqual(result["submodules"], ["subs/lib"], result)
+            # 子模块里的改动仍在工作区，成功提交不能把它当成已带走
+            self.assertIn("M", run("status", "--porcelain", cwd=sub, env=self.fx.env).stdout)
+        finally:
+            run("checkout", "--", "sub.txt", cwd=sub, env=self.fx.env,
+                check=False)
+
+    def test_commit_refuses_a_submodule_only_selection_with_a_reason(self):
+        """只选了脏子模块时不是沉默的 nothing staged：说明要去子模块里提交。"""
+        sub = self.fx.work / "subs/lib"
+        self.fx.write(sub, "sub.txt", "edited again\n")
+        try:
+            with self.assertRaises(gitops.GitOpsError) as ctx:
+                gitops.commit(".", ["subs/lib"], "feat: 子模块", str(self.fx.work))
+            self.assertIn("submodule", str(ctx.exception))
+            self.assertIn("subs/lib", str(ctx.exception))
+        finally:
+            run("checkout", "--", "sub.txt", cwd=sub, env=self.fx.env, check=False)
+
+    def test_commit_records_a_moved_submodule_gitlink(self):
+        """子模块自己提交后，父仓库仍要能提交这条 gitlink（跳过逻辑不能连它一起丢）。"""
+        probe = self.fx._clone(self.fx.origin, "gitlink-probe")
+        run("submodule", "update", "--init", "--recursive", cwd=probe, env=self.fx.env)
+        sub = probe / "subs/lib"
+        self.fx.write(sub, "sub.txt", "moved\n")
+        run("commit", "-am", "feat: 子模块内提交", cwd=sub, env=self.fx.env)
+        result = gitops.commit(".", ["subs/lib"], "feat: 更新子模块指针", str(probe))
+        self.assertEqual(result["files"], ["subs/lib"], result)
+        self.assertNotIn("submodules", result, result)
+        landed = run("show", "--name-status", "--format=", "HEAD", cwd=probe, env=self.fx.env).stdout
+        self.assertIn("M\tsubs/lib", landed)
+
     def test_commit_accepts_a_directory_pathspec_with_a_trailing_slash(self):
         """``dir/``（git 自己的写法）与 ``dir`` 等价：整目录提交两种写法都要能过。"""
         for spelling, name in (("spell-a", "spell-a"), ("spell-b/", "spell-b")):

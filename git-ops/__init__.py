@@ -136,7 +136,9 @@ _TOOLS = [
         "description": "Stage explicit paths and commit. Omit 'message' to generate one automatically "
                        "(one extra model call). Message is validated before committing. Refuses when "
                        "the index already holds changes outside those paths. For a submodule change, "
-                       "commit the submodule first, then the parent gitlink.",
+                       "commit the submodule first, then the parent gitlink: a submodule's "
+                       "uncommitted work cannot be staged from here, so it is left alone and "
+                       "returned in 'submodules'.",
         "parameters": {"type": "object", "properties": {
             "repo": _REPO,
             "paths": _PATHS,
