@@ -242,3 +242,13 @@ def open_file(payload: dict = Body(...)) -> dict[str, Any]:
     UI falls back to ``/diff``."""
     return _envelope(launch_editor, payload.get("repo") or ".", payload.get("path") or "",
                      _base(payload.get("cwd")))
+
+
+@router.post("/vscode")
+def vscode_alias(payload: dict = Body(...)) -> dict[str, Any]:
+    """Deprecated alias of ``/open``: a pane shipped before the rename still calls it.
+
+    Routes mount once per plugin name, so the two revisions of this file and of the desktop
+    half can meet; both names reach the same editor door, Winc first.
+    """
+    return open_file(payload)

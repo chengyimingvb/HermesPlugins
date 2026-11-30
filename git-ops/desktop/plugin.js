@@ -886,13 +886,22 @@ function GitPane() {
   // File-tree row click: the editor only. The tree navigates the work tree (no diff to
   // show for a clean file), and /open takes every path that exists on disk — a tracked
   // file deleted from the work tree is the one failure, and its reason is reported.
+  // `/open` is the current editor door (Winc when installed, VS Code otherwise). A backend
+  // that has not been restarted since the route rename still serves only `/vscode`, so a 404
+  // retries there instead of failing the click; any other error is the real answer.
   const openInEditor = useCallback(async (path) => {
     if (!repo) return
-    try {
-      await api('/open', { repo, path, cwd: base || repo })
-    } catch (err) {
-      toast(t('toast.openFailed', err.message), 'error')
+    let lastError = null
+    for (const route of ['/open', '/vscode']) {
+      try {
+        await api(route, { repo, path, cwd: base || repo })
+        return
+      } catch (err) {
+        lastError = err
+        if (!/^404/.test(err.message || '')) break
+      }
     }
+    toast(t('toast.openFailed', lastError ? lastError.message : 'unknown'), 'error')
   }, [repo, base, t, toast])
 
   // Row click: TortoiseGit's own window → the file in the editor (Winc, else VS Code)
@@ -901,7 +910,7 @@ function GitPane() {
   // editor is the door that always has the file itself to show.
   const openItem = useCallback(async (path, code) => {
     if (!repo) return
-    for (const route of ['/tgit', '/open']) {
+    for (const route of ['/tgit', '/open', '/vscode']) {
       try {
         await api(route, { repo, path, cwd: base || repo })
         return
