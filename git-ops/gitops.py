@@ -666,69 +666,101 @@ def _submodule_plan(top: str, paths: list[str], files: list[dict]) -> list[tuple
     return plan
 
 
-def _commit_submodules(plan: list[tuple[str, str, list[str]]], message: str) -> list[dict]:
+def _submodule_message(path: str, sub: str, inner: list[str], llm) -> dict:
+    """The message an inner commit carries: the submodule's OWN diff, never the parent's.
+
+    A parent message describes the parent's selection — for a pure-gitlink bump it describes
+    nothing at all — so reusing it made the submodule's history claim work it never did. With a
+    model the message comes from the submodule's own diff and its own recent history; the
+    mechanical fallback covers a caller with no model and a change nothing can describe (a
+    binary-only edit), so a description problem never blocks the commit it belongs to.
+    """
+    mechanical = "chore(submodule): 同步 " + path.rstrip("/").rsplit("/", 1)[-1] + " 改动"
+    if llm is None:
+        return {"message": mechanical, "generated": False}
+    try:
+        return {"message": commit_info(sub, inner, sub, llm)["message"], "generated": True}
+    except GitOpsError as err:
+        return {"message": mechanical, "generated": False, "description_error": str(err)}
+
+
+def _commit_submodules(plan: list[tuple[str, str, list[str]]], llm) -> list[dict]:
     """Commit each planned submodule's work in its own work tree, before the parent's gitlink.
 
     A gitlink records a submodule commit and nothing else, so the work itself has to land in the
     submodule's own index first. Its paths come from its own status (one entry per file, renames
     included — never ``add -A``) and a nested gitlink recurses through the same rule.
+    Every message is built BEFORE the first write: describing a module is a read, and a failure
+    halfway through would leave the modules before it committed with the parent unchanged.
     Refusals are all checked by ``_submodule_plan`` first; a git failure here (a lock, a hook)
     cannot roll back the inner commits already made, so their SHAs ride in the error.
     """
+    described = [(path, sub, inner, _submodule_message(path, sub, inner, llm))
+                 for path, sub, inner in plan if inner]
     done: list[dict] = []
-    for path, sub, inner in plan:
-        if not inner:
-            continue
+    for path, sub, inner, described_message in described:
         try:
-            result = commit(sub, inner, message, sub)
+            result = commit(sub, inner, described_message["message"], sub, llm)
         except GitOpsError as err:
             made = ", ".join(f"{d['path']} {d['short']}" for d in done)
             raise GitOpsError(f"{err} (already committed inside: {made})" if made else str(err))
-        done.append({"path": path, "repo": result["path"], "sha": result["sha"],
-                     "short": result["short"], "files": result["files"]})
+        entry = {"path": path, "repo": result["path"], "sha": result["sha"],
+                 "short": result["short"], "files": result["files"]}
+        entry.update(described_message)
+        done.append(entry)
     return done
 
 
-def commit(repo: str, paths: list[str], message: str, cwd: str) -> dict:
+def commit(repo: str, paths: list[str], message: str, cwd: str, llm=None) -> dict:
     """Commit the selected paths, stepping into a selected submodule first.
 
     A selected submodule whose work tree is dirty is committed inside itself, then the parent
     records its new HEAD — a gitlink cannot hold that work. Every refusal that can be read up
     front (a missing path, an index holding changes outside the selection, a submodule that is
     detached or not its own repository) fires BEFORE the first inner commit, because that write
-    cannot be taken back. The parent keeps the caller's message unless every staged path is a
-    gitlink: bumping a pointer to work committed and described elsewhere gets the formulaic
-    header instead of a message about other files.
+    cannot be taken back. Each commit is described by its own diff: an inner commit carries the
+    submodule's generated message (``_submodule_message``), never the caller's. ``message`` may
+    be empty when ``llm`` can describe the selection; a selection made of gitlinks alone needs
+    no description at all, because the formulaic pointer header IS the parent's message.
     """
     top = resolve_repo(repo, cwd)
-    if not message or not message.strip():
-        raise GitOpsError("message is empty; call git_commit_info to generate one")
-    message = wrap_body(message)  # an over-long generated line is repaired, never fatal
-    problem = validate_message(message)
-    if problem:
-        raise GitOpsError(f"invalid commit message: {problem}")
+    message = wrap_body(message or "")  # an over-long line is repaired, never fatal
+    if message:
+        problem = validate_message(message)
+        if problem:
+            raise GitOpsError(f"invalid commit message: {problem}")
     with _repo_lock(top):
-        return _commit_locked(top, paths, message)
+        return _commit_locked(top, paths, message, llm)
 
 
-def _commit_locked(top: str, paths: list[str], message: str) -> dict:
+def _commit_locked(top: str, paths: list[str], message: str, llm) -> dict:
     _guard_paths(paths)
     # One status for the planning below; a two-step commit re-reads it after the inner commits,
     # because those move gitlink HEADs and `_stage` must prove the index against the new truth.
     files = _dirty(top)
     plan = _submodule_plan(top, paths, files)
+    gitlinks = {path for path, _sub, _inner in plan}
+    if not message:
+        # A selection that is nothing but gitlinks has no parent-side change to describe, so a
+        # model call there would be spent on two SHAs. Anything else is described from the
+        # parent's own diff — before the first write, not after it.
+        if paths and all(p.rstrip("/") in gitlinks for p in paths):
+            message = _gitlink_header(sorted(gitlinks))
+        elif llm is None:
+            raise GitOpsError("message is empty; call git_commit_info to generate one")
+        else:
+            message = wrap_body(commit_info(top, paths, top, llm)["message"])
     if plan:
         # Writing into a submodule cannot be undone, so every parent-side refusal that can be
         # read up front fires here — before the first inner commit, not after it.
         _stage_gaps(top, paths, files)
         _refuse_index_extras(top, paths, files)
-    submodules = _commit_submodules(plan, message)
+    submodules = _commit_submodules(plan, llm)
     if plan:
         files = _dirty(top)
     staged = _stage(top, paths, files)
-    gitlinks = {path for path, _sub, _inner in plan}
     header = message
-    if staged and all(p in gitlinks for p in staged):
+    if all(p in gitlinks for p in staged):
         header = _gitlink_header(sorted(gitlinks))
     handle = tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8")
     try:
@@ -872,27 +904,13 @@ def commit_info(repo: str, paths: list[str], cwd: str, llm) -> dict:
 
 
 def auto_commit(repo: str, paths: list[str], message: str, cwd: str, llm) -> dict:
-    """Commit with the given message, or with one generated from the selected diff.
+    """Commit with the given message, or with one generated from each selection's own diff.
 
-    A selection made of gitlinks alone has no parent-side diff worth describing (a gitlink's
-    diff is two SHAs), so the message comes from the first submodule that still has work inside
-    — what the two-step commit is about to land. One generated message serves every inner commit
-    of that call, so a multi-submodule selection is described from the first one. When every
-    selected submodule is already committed inside (a pointer-only bump), nothing needs asking:
-    the formulaic gitlink header IS the message, and commit() keeps it.
+    The generation lives in ``commit``: a selection made of gitlinks alone needs none (the
+    formulaic pointer header is the parent's message), and an inner submodule commit is always
+    described from the submodule's own diff — never from the parent's message.
     """
-    if not (message or "").strip():
-        top = resolve_repo(repo, cwd)
-        files = _dirty(top)
-        plan = _submodule_plan(top, paths, files)  # same refusals commit() would raise
-        scopes = [path for path, _sub, _inner in plan]
-        if plan and all(_in_scope(p, scopes) for p in paths):
-            work = [(sub, inner) for _path, sub, inner in plan if inner]
-            message = (commit_info(work[0][0], work[0][1], work[0][0], llm)["message"]
-                       if work else _gitlink_header(sorted(scopes)))
-        else:
-            message = commit_info(repo, paths, cwd, llm)["message"]
-    return commit(repo, paths, message, cwd)
+    return commit(repo, paths, message, cwd, llm)
 
 
 # ── read-only helpers ────────────────────────────────────────────────────

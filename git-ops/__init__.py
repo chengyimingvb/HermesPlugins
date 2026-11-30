@@ -139,8 +139,10 @@ _TOOLS = [
                        "the index already holds changes outside those paths. A selected submodule "
                        "whose work tree is dirty is committed inside itself first, then the parent "
                        "gitlink is committed (auto header 'chore(submodule): 更新 … 子模块指针' when "
-                       "nothing but gitlinks staged); each inner commit is returned in 'submodules' "
-                       "as {path, repo, sha, short, files}. A detached submodule is refused.",
+                       "nothing but gitlinks staged); each inner commit is described from the "
+                       "submodule's OWN diff, never from the parent's message, and is returned in "
+                       "'submodules' as {path, repo, sha, short, files, message, generated}. "
+                       "A detached submodule is refused.",
         "parameters": {"type": "object", "properties": {
             "repo": _REPO,
             "paths": _PATHS,
