@@ -183,7 +183,7 @@ def main() -> int:
         bridge = api._bridge()
         calls = []
         real_subprocess, real_exe, real_code = bridge.subprocess, bridge.tgit_exe, bridge.code_exe
-        real_winc = getattr(api, "_winc_exe")
+        real_winc = bridge.winc_exe
 
         class FakePopen:
             def __init__(self, args, **kwargs):
