@@ -66,7 +66,7 @@ gitops = _Core()
 
 
 def _bridge():
-    """The GUI half (TortoiseGit / VS Code) — its own module, reloaded the same way."""
+    """The GUI half (TortoiseGit / editor) — its own module, reloaded the same way."""
     return _load_module("hermes_gitops_bridge", PLUGIN_ROOT / "dashboard" / "desktop_bridge.py")
 
 
@@ -179,7 +179,7 @@ def discard(payload: dict = Body(...)) -> dict[str, Any]:
                      _base(payload.get("cwd")))
 
 
-# ── external GUI bridge (TortoiseGit / VS Code) ──────────────────────────
+# ── external GUI bridge (TortoiseGit / editor) ───────────────────────────
 # Path policy (resolve, escape guard, existence, trackedness) lives here; finding the
 # executable, spawning it detached and raising its window is ``desktop_bridge.py``. The
 # split is what lets a posix host answer these routes without importing pywin32.
@@ -208,8 +208,8 @@ def tgit(payload: dict = Body(...)) -> dict[str, Any]:
                      _base(payload.get("cwd")))
 
 
-def launch_vscode(repo: str, path: str, cwd: str) -> dict[str, Any]:
-    """Open one work-tree file in VS Code — the fallback when there is no diff to show.
+def launch_editor(repo: str, path: str, cwd: str) -> dict[str, Any]:
+    """Open one work-tree file: Winc when it is installed, else VS Code.
 
     No tracking check: this door exists for the paths TortoiseGit refuses (untracked,
     binary) and for files whose diff is empty. A deleted file has nothing on disk to
@@ -220,13 +220,25 @@ def launch_vscode(repo: str, path: str, cwd: str) -> dict[str, Any]:
     if not os.path.isfile(target):
         raise gitops.GitOpsError(f"no such file on disk: {path}")
     bridge = _bridge()
+    winc = bridge.winc_exe()
+    # Winc's --launcher returns once its window is up, so the pid here is not the GUI's
+    # and only VS Code (``-g``, its gutter shows what changed) can be raised by pid.
+    # A registered Winc that cannot start (corrupt, blocked by AV) is still no editor,
+    # so this door hands the file to VS Code rather than reporting a failure.
+    if winc:
+        try:
+            bridge.spawn_editor(winc, ["--launcher", target], top, front=False)
+            return {"launched": True, "editor": "winc", "exe": winc, "path": target}
+        except OSError:
+            pass
     exe = bridge.code_exe()
-    bridge.spawn_file(exe, target, top)
-    return {"launched": True, "exe": exe, "path": target}
+    bridge.spawn_editor(exe, ["-g", target], top, front=True)
+    return {"launched": True, "editor": "vscode", "exe": exe, "path": target}
 
 
-@router.post("/vscode")
-def vscode(payload: dict = Body(...)) -> dict[str, Any]:
-    """Open the path in VS Code. Any error here means the UI falls back to ``/diff``."""
-    return _envelope(launch_vscode, payload.get("repo") or ".", payload.get("path") or "",
+@router.post("/open")
+def open_file(payload: dict = Body(...)) -> dict[str, Any]:
+    """Open the path in Winc, or VS Code when Winc is absent. Any error here means the
+    UI falls back to ``/diff``."""
+    return _envelope(launch_editor, payload.get("repo") or ".", payload.get("path") or "",
                      _base(payload.get("cwd")))

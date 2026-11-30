@@ -179,10 +179,11 @@ def main() -> int:
         finally:
             (fx.work / "api-staged-new.txt").unlink()
 
-        # GUI bridges (TortoiseGit + VS Code): stub the process so no window opens.
+        # GUI bridges (TortoiseGit + editor): stub the process so no window opens.
         bridge = api._bridge()
         calls = []
         real_subprocess, real_exe, real_code = bridge.subprocess, bridge.tgit_exe, bridge.code_exe
+        real_winc = getattr(api, "_winc_exe")
 
         class FakePopen:
             def __init__(self, args, **kwargs):
@@ -233,47 +234,92 @@ def main() -> int:
             check("POST /tgit reports a missing TortoiseGit",
                   r.get("ok") is False and "not installed" in r["error"], r)
 
-            # VS Code door: same stub, so no editor window opens either. This is the
-            # fallback for the paths TortoiseGit refuses and for a file with no diff.
+            # Editor door: Winc first, VS Code as the fallback. Same stub, so no editor
+            # window opens. This is the door for the paths TortoiseGit refuses and for a
+            # file with no diff.
             calls.clear()
-            bridge.code_exe = lambda: r"C:\Program Files\Microsoft VS Code\Code.exe"
-            r = client.post(f"{BASE}/vscode",
+            raised.clear()
+            bridge.winc_exe = lambda: r"D:\Program Files\winc\winc.exe"
+            # Asked for VS Code at all on the Winc path -> the request fails the checks below.
+            bridge.code_exe = lambda: (_ for _ in ()).throw(AssertionError("VS Code must not be asked"))
+            r = client.post(f"{BASE}/open",
                             json={"repo": ".", "path": "readme.txt", "cwd": work}).json()
-            check("POST /vscode launches", r.get("ok") and r["data"]["launched"], r)
+            check("POST /open prefers Winc when it is installed",
+                  r.get("ok") and r["data"]["launched"] and r["data"]["editor"] == "winc", r)
             args = calls[0] if calls else []
-            check("POST /vscode asks for -g with an absolute path",
-                  len(args) == 3 and args[1] == "-g"
+            check("POST /open hands Winc --launcher and an absolute path",
+                  len(args) == 3 and args[1] == "--launcher"
+                  and os.path.isabs(args[2])
                   and args[2].lower().replace("\\", "/").endswith("readme.txt"), args)
-            check("GET /vscode is gone (no side effect on prefetch)",
-                  client.get(f"{BASE}/vscode",
+            check("POST /open spawns exactly one editor and does not raise Winc's pid",
+                  len(calls) == 1 and raised == [], f"calls={calls} raised={raised}")
+
+            calls.clear()
+            bridge.winc_exe = lambda: None
+            bridge.code_exe = lambda: r"C:\Program Files\Microsoft VS Code\Code.exe"
+            r = client.post(f"{BASE}/open",
+                            json={"repo": ".", "path": "readme.txt", "cwd": work}).json()
+            check("POST /open falls back to VS Code when Winc is absent",
+                  r.get("ok") and r["data"]["editor"] == "vscode", r)
+            args = calls[0] if calls else []
+            check("POST /open asks VS Code for -g with an absolute path",
+                  len(args) == 3 and args[1] == "-g"
+                  and os.path.isabs(args[2])
+                  and args[2].lower().replace("\\", "/").endswith("readme.txt"), args)
+            check("POST /open raises the VS Code window it opened", raised == [4242], raised)
+
+            # A Winc that is installed but cannot start (corrupt, blocked by AV) is still
+            # no editor: the same door must hand the file to VS Code, not report a failure.
+            class _BrokenWinc(FakePopen):
+                def __init__(self, args, **kwargs):
+                    if args and str(args[0]).lower().endswith("winc.exe"):
+                        raise OSError(193, "%1 is not a valid Win32 application")
+                    super().__init__(args, **kwargs)
+
+            class _BrokenWincSubprocess(FakeSubprocess):
+                Popen = _BrokenWinc
+
+            calls.clear()
+            bridge.subprocess = _BrokenWincSubprocess
+            bridge.winc_exe = lambda: r"D:\Program Files\winc\winc.exe"
+            r = client.post(f"{BASE}/open",
+                            json={"repo": ".", "path": "readme.txt", "cwd": work}).json()
+            bridge.subprocess = FakeSubprocess
+            check("POST /open falls back to VS Code when Winc cannot start",
+                  r.get("ok") and r["data"]["editor"] == "vscode", r)
+            args = calls[0] if calls else []
+            check("the failed Winc launch still opens the file with -g", args[1:2] == ["-g"], args)
+            check("GET /open is gone (no side effect on prefetch)",
+                  client.get(f"{BASE}/open",
                              params={"repo": ".", "path": "readme.txt"}).status_code == 405)
 
-            fx.write(fx.work, "vscode-untracked.txt", "x\n")
-            r = client.post(f"{BASE}/vscode",
-                            json={"repo": ".", "path": "vscode-untracked.txt",
+            fx.write(fx.work, "open-untracked.txt", "x\n")
+            r = client.post(f"{BASE}/open",
+                            json={"repo": ".", "path": "open-untracked.txt",
                                    "cwd": work}).json()
-            check("POST /vscode opens an untracked file (no tracking check)",
+            check("POST /open opens an untracked file (no tracking check)",
                   r.get("ok") and r["data"]["launched"], r)
-            (fx.work / "vscode-untracked.txt").unlink()
+            (fx.work / "open-untracked.txt").unlink()
 
             # A tracked file that is gone from disk: there is nothing to open, so the
             # UI must stay able to show the deletion diff instead.
             (fx.work / "readme.txt").unlink()
-            r = client.post(f"{BASE}/vscode",
+            r = client.post(f"{BASE}/open",
                             json={"repo": ".", "path": "readme.txt", "cwd": work}).json()
-            check("POST /vscode refuses a deleted tracked file",
+            check("POST /open refuses a deleted tracked file",
                   r.get("ok") is False and "no such file" in r["error"], r)
             fx.write(fx.work, "readme.txt", "hello\n")
 
-            r = client.post(f"{BASE}/vscode",
+            r = client.post(f"{BASE}/open",
                             json={"repo": ".", "path": "../escape.txt", "cwd": work}).json()
-            check("POST /vscode refuses a path outside the repo",
+            check("POST /open refuses a path outside the repo",
                   r.get("ok") is False and "escapes" in r["error"], r)
 
+            bridge.winc_exe = lambda: None
             bridge.code_exe = lambda: (_ for _ in ()).throw(api.gitops.GitOpsError("VS Code not installed"))
-            r = client.post(f"{BASE}/vscode",
+            r = client.post(f"{BASE}/open",
                             json={"repo": ".", "path": "readme.txt", "cwd": work}).json()
-            check("POST /vscode reports a missing editor",
+            check("POST /open reports a missing editor when neither editor exists",
                   r.get("ok") is False and "not installed" in r["error"], r)
 
             # The window-raise is the Windows half of the bridge: a posix spawn must
@@ -287,16 +333,17 @@ def main() -> int:
 
             calls.clear()
             bridge.os = _PosixOs()
+            bridge.winc_exe = lambda: None
             bridge.code_exe = lambda: "/usr/bin/code"
             bridge.raise_window_to_front = lambda pid: (
                 _ for _ in ()).throw(ModuleNotFoundError("No module named win32gui"))
             r = {}
             try:
-                r = client.post(f"{BASE}/vscode",
+                r = client.post(f"{BASE}/open",
                                 json={"repo": ".", "path": "readme.txt", "cwd": work}).json()
             finally:
                 bridge.os, bridge.raise_window_to_front = real_os, record
-            check("POST /vscode on posix reports the launch without the win32 helper",
+            check("POST /open on posix reports the launch without the win32 helper",
                   r.get("ok") and r["data"]["launched"] and len(calls) == 1, r)
 
             # The resolver must take the installer's own registration, never a `code`
@@ -320,11 +367,94 @@ def main() -> int:
                 finally:
                     winreg.OpenKey, winreg.QueryValueEx = real_open, real_query
                     os.environ.pop("GITOPS_TEST_CODE", None)
-                check("code_exe expands the registered path and prefers it over PATH's code",
+                check("_code_exe expands the registered path and prefers it over PATH's code",
                       os.path.normcase(registered) == os.path.normcase(str(fx.work / "readme.txt")),
                       registered)
+
+            # The Winc resolver answers with a path or None, never raise: an uninstall walk
+            # meets non-string values, bare commands and denied keys on real machines, and
+            # an exception there would cost the user the VS Code fallback too.
+            if os.name == "nt":
+                import types as _types
+
+                def fake_winreg(values, subkeys=("winc",), deny=False):
+                    class _Fake:
+                        def __init__(self, sub):
+                            self.sub = sub
+
+                        def __enter__(self):
+                            return self
+
+                        def __exit__(self, *exc):
+                            return False
+
+                    def _open(hive, sub):
+                        if deny or "Uninstall" not in sub:
+                            raise OSError(2, "key not found")
+                        return _Fake(sub)
+
+                    def _enum(key, index):
+                        if index < len(subkeys) and key.sub.lower().endswith("uninstall"):
+                            return subkeys[index]
+                        raise OSError(259, "no more data")
+
+                    def _query(key, name):
+                        if name in values:
+                            return values[name], 1
+                        raise OSError(2, "value not found")
+
+                    mod = _types.ModuleType("winreg")
+                    mod.__dict__.update(HKEY_CURRENT_USER=1, HKEY_LOCAL_MACHINE=2,
+                                        OpenKey=_open, EnumKey=_enum, QueryValueEx=_query)
+                    return mod
+                real_winreg, real_env = sys.modules.get("winreg"), {}
+                for key in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
+                    real_env[key] = os.environ.get(key)
+                    os.environ[key] = str(fx.root / "no-editors-here")
+                try:
+                    def resolve(values, **kwargs):
+                        sys.modules["winreg"] = fake_winreg(values, **kwargs)
+                        return real_winc()
+
+                    check("_winc_exe returns None when nothing is installed", resolve({}) is None)
+                    check("_winc_exe survives a non-string uninstall value",
+                          resolve({"UninstallString": ["D:\\bogus\\uninstall.exe"]}) is None)
+                    check("_winc_exe ignores a bare command",
+                          resolve({"DisplayIcon": "winc.ico"}) is None)
+                    check("_winc_exe survives a denied uninstall key",
+                          resolve({}, deny=True) is None)
+                    fx.write(fx.work, "winc.exe", "stub\n")
+                    found = resolve({"DisplayIcon": str(fx.work / "winc.ico")})
+                    (fx.work / "winc.exe").unlink()
+                    check("_winc_exe resolves the directory its uninstall entry names",
+                          found is not None
+                          and os.path.normcase(found) == os.path.normcase(str(fx.work / "winc.exe")),
+                          found or "")
+                    # A registration that names the install directory itself must not lose a
+                    # level to dirname and dead-end in the parent.
+                    nested = fx.work / "winc-dir"
+                    nested.mkdir()
+                    fx.write(nested, "winc.exe", "stub\n")
+                    by_dir = resolve({"DisplayIcon": str(nested)})
+                    (nested / "winc.exe").unlink()
+                    nested.rmdir()
+                    check("_winc_exe takes a directory-valued registration as it is",
+                          by_dir is not None
+                          and os.path.normcase(by_dir) == os.path.normcase(str(nested / "winc.exe")),
+                          by_dir or "")
+                finally:
+                    for key, value in real_env.items():
+                        if value is None:
+                            os.environ.pop(key, None)
+                        else:
+                            os.environ[key] = value
+                    if real_winreg is None:
+                        sys.modules.pop("winreg", None)
+                    else:
+                        sys.modules["winreg"] = real_winreg
         finally:
             bridge.subprocess, bridge.tgit_exe, bridge.code_exe = real_subprocess, real_exe, real_code
+            bridge.winc_exe = real_winc
             bridge.raise_window_to_front, bridge.os = real_raise, real_os
     finally:
         fx.close()

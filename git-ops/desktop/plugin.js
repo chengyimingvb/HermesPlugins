@@ -181,8 +181,8 @@ const MESSAGES = {
     },
     git: { noRepo: '未找到仓库', clean: '工作区干净', noGit: '无 Git 仓库', unreadable: '无法读取仓库状态' },
     tip: {
-      row: '点击打开 diff（TortoiseGit / VS Code）',
-      openFile: '点击用 VS Code 打开',
+      row: '点击打开 diff（TortoiseGit / Winc / VS Code）',
+      openFile: '点击用编辑器打开（Winc / VS Code）',
       copyPath: '复制工程内路径',
       untracked: '新文件：放弃修改不会删除它'
     },
@@ -216,6 +216,8 @@ const MESSAGES = {
     toast: {
       generated: (header, truncated) => `生成 ${header}${truncated ? '（diff 已截断）' : ''}`,
       committed: (short, header) => `已提交 ${short} ${header}`,
+      submoduleCommitted: (path, short, n) => `子模块 ${path} 已提交 ${short}（${n} 个文件）`,
+      submoduleNotPushed: (path) => `子模块 ${path} 推送失败，父仓库未推送`,
       pushed: (short) => `已推送 ${short} (verified)`,
       pushUnverified: (short, ahead) => `推送未确认 ${short} ahead=${ahead}`,
       committedNotPushed: '提交已保存，但推送失败',
@@ -225,7 +227,7 @@ const MESSAGES = {
         + (fresh ? `，${fresh} 个新文件未删除` : ''),
       failed: (m) => `失败: ${m}`,
       filesFailed: (m) => `加载文件列表失败: ${m}`,
-      openFailed: (m) => `无法用 VS Code 打开: ${m}`,
+      openFailed: (m) => `无法用编辑器打开: ${m}`,
       prefsSaved: '设置已保存'
     },
     settings: {
@@ -254,8 +256,8 @@ const MESSAGES = {
     git: { noRepo: 'No repository found', clean: 'Working tree clean', noGit: 'No git repository',
            unreadable: 'Cannot read the repo status' },
     tip: {
-      row: 'Click to open the diff (TortoiseGit / VS Code)',
-      openFile: 'Click to open in VS Code',
+      row: 'Click to open the diff (TortoiseGit / Winc / VS Code)',
+      openFile: 'Click to open in the editor (Winc / VS Code)',
       copyPath: 'Copy the repo-relative path',
       untracked: 'New file: discarding never deletes it'
     },
@@ -289,6 +291,8 @@ const MESSAGES = {
     toast: {
       generated: (header, truncated) => `Generated ${header}${truncated ? ' (diff truncated)' : ''}`,
       committed: (short, header) => `Committed ${short} ${header}`,
+      submoduleCommitted: (path, short, n) => `Submodule ${path} committed ${short} (${n} file(s))`,
+      submoduleNotPushed: (path) => `Submodule ${path} push failed, parent not pushed`,
       pushed: (short) => `Pushed ${short} (verified)`,
       pushUnverified: (short, ahead) => `Push unconfirmed ${short} ahead=${ahead}`,
       committedNotPushed: 'Commit saved, but the push failed',
@@ -298,7 +302,7 @@ const MESSAGES = {
         + (fresh ? `, kept ${fresh} new file(s)` : ''),
       failed: (m) => `Failed: ${m}`,
       filesFailed: (m) => `Cannot load the file list: ${m}`,
-      openFailed: (m) => `Cannot open it in VS Code: ${m}`,
+      openFailed: (m) => `Cannot open it in the editor: ${m}`,
       prefsSaved: 'Settings saved'
     },
     settings: {
@@ -334,13 +338,14 @@ function copyPath(path) {
 }
 
 // Workspace rows get a status-driven text color from the porcelain-v2 XY code
-// backend sends (X=index, Y=worktree; the whole token ?? means untracked).
+// backend sends (X=index, Y=worktree; whole tokens ?? untracked, !! ignored).
 // Checked by severity so a rename-with-edit or staged-delete reads as the more
 // destructive status, not the more recent edit.
 function codeColor(code) {
   const c = code || ''
   if (c[0] === 'U' || c[1] === 'U') return 'var(--ui-danger)'    // conflict / unmerged
   if (c === '??') return 'var(--ui-cyan)'                          // untracked
+  if (c === '!!') return undefined                                 // ignored → default muted
   if (c[0] === 'D' || c[1] === 'D') return 'var(--ui-red)'         // deleted
   if (c[0] === 'R' || c[1] === 'R') return 'var(--ui-blue)'        // renamed
   if (c[0] === 'C' || c[1] === 'C') return 'var(--ui-blue)'        // copied
@@ -436,7 +441,7 @@ function FileList({ files, picked, onPick, onOpen }) {
     const stColor = codeColor(f.code)
     const stStyle = stColor ? { color: stColor } : undefined
     return jsxs('div', {
-      className: 'flex items-center gap-2 px-1 text-xs',
+      className: 'group flex items-center gap-2 rounded px-1 text-xs hover:bg-(--ui-row-hover-background)',
       style: { height: ROW },
       children: [
         jsx('input', {
@@ -453,6 +458,16 @@ function FileList({ files, picked, onPick, onOpen }) {
             jsx('span', { style: { ...MONO, ...(stColor ? { color: stColor } : MUTED) }, children: f.code }),
             jsx('span', { className: 'truncate font-medium', style: stStyle, children: f.path.split('/').pop() })
           ]
+        }),
+        // Same door as a tree row: the row body opens the diff, so copying the repo-relative
+        // path needs its own button. Hidden by opacity only, so the path column never shifts.
+        jsx('button', {
+          type: 'button',
+          className: 'ml-1 shrink-0 cursor-pointer rounded px-1 py-0.5 opacity-0 transition-opacity pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto hover:bg-(--ui-bg-tertiary)',
+          title: t('tip.copyPath'),
+          'aria-label': t('tip.copyPath'),
+          onClick: (e) => { e.stopPropagation(); copyPath(f.path) },
+          children: jsx(CopyIcon, {})
         })
       ]
     }, f.path + f.code)
@@ -481,10 +496,10 @@ function FileList({ files, picked, onPick, onOpen }) {
 // Two render modes, switched by whether a filter is active:
 //   * filterActive (关键词/后缀非空) → flat filtered list (existing behaviour).
 //   * otherwise → repo file tree; all dirs start collapsed, a click expands
-//     that level one step, while a file row opens the file in VS Code and its
-//     hover-only button copies the repo-relative path.
+//     that level one step, while a file row opens the file in the editor (Winc,
+//     else VS Code) and its hover-only button copies the repo-relative path.
 //
-// File rows share one click/hover contract in both modes: click = open in VS Code,
+// File rows share one click/hover contract in both modes: click = open in the editor,
 // hover = reveal the copy button.
 function SearchList({ all, files, filterActive, onOpen }) {
   const t = usePluginI18n(ID)
@@ -573,10 +588,11 @@ function SearchList({ all, files, filterActive, onOpen }) {
           style: it.isDir ? undefined : MUTED,
           children: it.name
         }),
-        // The row opens the file, so copying its repo-relative path needs its own door.
-        // group-hover (a real emitted rule) fades it in over the row's 24px box; the hit
-        // area follows the fade, so a click on the invisible corner still opens the file.
-        it.isDir ? null : jsx('button', {
+        // The row opens the file (or toggles the folder), so copying its repo-relative path
+        // needs its own door. group-hover (a real emitted rule) fades it in over the row's
+        // 24px box; the hit area follows the fade, so a click on the invisible corner still
+        // opens the file.
+        jsx('button', {
           type: 'button',
           className: 'ml-1 shrink-0 cursor-pointer rounded px-1 py-0.5 opacity-0 transition-opacity pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto hover:bg-(--ui-bg-tertiary)',
           title: t('tip.copyPath'),
@@ -867,25 +883,25 @@ function GitPane() {
     }
   }, [repo, base, t])
 
-  // File-tree row click: VS Code only. The tree navigates the work tree (no diff to
-  // show for a clean file), and /vscode takes every path that exists on disk — a tracked
+  // File-tree row click: the editor only. The tree navigates the work tree (no diff to
+  // show for a clean file), and /open takes every path that exists on disk — a tracked
   // file deleted from the work tree is the one failure, and its reason is reported.
-  const openInCode = useCallback(async (path) => {
+  const openInEditor = useCallback(async (path) => {
     if (!repo) return
     try {
-      await api('/vscode', { repo, path, cwd: base || repo })
+      await api('/open', { repo, path, cwd: base || repo })
     } catch (err) {
       toast(t('toast.openFailed', err.message), 'error')
     }
   }, [repo, base, t, toast])
 
-  // Row click: TortoiseGit's own window → the file in VS Code → the in-pane dialog.
-  // Any /tgit failure falls through (not installed, a path it refuses, a transient
-  // backend error), and a binary has no text diff at all, so the editor is the door
-  // that always has the file itself to show.
+  // Row click: TortoiseGit's own window → the file in the editor (Winc, else VS Code)
+  // → the in-pane dialog. Any /tgit failure falls through (not installed, a path it
+  // refuses, a transient backend error), and a binary has no text diff at all, so the
+  // editor is the door that always has the file itself to show.
   const openItem = useCallback(async (path, code) => {
     if (!repo) return
-    for (const route of ['/tgit', '/vscode']) {
+    for (const route of ['/tgit', '/open']) {
       try {
         await api(route, { repo, path, cwd: base || repo })
         return
@@ -943,13 +959,29 @@ function GitPane() {
       (d) => t('toast.committed', d.short, d.header), true, poke)
     if (!committed) return null
     setMessage('')
+    // A selected submodule's work is committed inside itself first, then the parent records its
+    // HEAD; report each inner commit so the two-step is visible instead of implied.
+    for (const sub of committed.submodules || []) {
+      toast(t('toast.submoduleCommitted', sub.path, sub.short, (sub.files || []).length), 'success')
+    }
     await refresh(repo, base)
     return committed
-  }, [repo, picked, message, base, run, t, refresh])
+  }, [repo, picked, message, base, run, t, refresh, toast])
 
   const commitAndPush = useCallback(async () => {
     const committed = await doCommit(false)
     if (!committed) return
+    // The submodule's commit goes to its own remote first: the parent's gitlink only means
+    // something once the commit it records can be fetched by whoever clones the parent.
+    for (const sub of committed.submodules || []) {
+      const pushed = await run('push', '/push', { repo: sub.repo, cwd: base },
+        (d) => (d.verified ? t('toast.pushed', d.short) : t('toast.pushUnverified', d.short, d.ahead_after)), true)
+      if (!pushed) {
+        await refresh(repo, base)
+        toast(t('toast.submoduleNotPushed', sub.path), 'warning')
+        return
+      }
+    }
     const pushed = await run('push', '/push', { repo, cwd: base },
       (d) => (d.verified ? t('toast.pushed', d.short) : t('toast.pushUnverified', d.short, d.ahead_after)), true)
     await refresh(repo, base)
@@ -1055,7 +1087,7 @@ function GitPane() {
               all: fileList,
               files: visibleFiles,
               filterActive: Boolean(debTerm || debSuffix),
-              onOpen: openInCode
+              onOpen: openInEditor
             })
           ] })
         : null,

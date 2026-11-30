@@ -1,13 +1,13 @@
-"""GUI launch bridge for the git-ops dashboard: TortoiseGit's diff window and VS Code.
+"""GUI launch bridge for the git-ops dashboard: TortoiseGit's diff window and the editor.
 
 The desktop half of the plugin can only hand the OS a URL (``ctx.os.openExternal`` admits
 web schemes), so opening a GUI has to happen in the plugin-host process. This module owns
 exactly that: find the executable, spawn it detached, raise its window. Path policy
-(resolve, escape guard, existence) stays in ``plugin_api`` so these helpers never decide
-what may be opened.
+(resolve, escape guard, existence, trackedness) stays in ``plugin_api`` so these helpers
+never decide what may be opened.
 
-Every function raises ``RuntimeError`` on failure; the route layer turns it into the
-``{"ok": false, "error": ...}`` envelope the pane falls back from.
+Failures raise ``RuntimeError``; the route layer turns that into the ``{"ok": false,
+"error": ...}`` envelope the pane falls back from.
 """
 
 from __future__ import annotations
@@ -35,40 +35,6 @@ def tgit_exe() -> str:
         if os.path.isfile(candidate):
             return candidate
     raise RuntimeError("TortoiseGit not installed (TortoiseGitProc.exe not found)")
-
-
-def code_exe() -> str:
-    """VS Code's binary on Windows, where a bare ``code`` must not be trusted.
-
-    A VS Code fork (Qoder, Cursor) usually owns the ``code`` name, so PATH would launch
-    the wrong editor: the Microsoft installer's per-user registration is authoritative,
-    and its default install dirs are the fallback.
-    """
-    if os.name != "nt":
-        found = shutil.which("code") or shutil.which("code-insiders")
-        if found:
-            return found
-        raise RuntimeError("VS Code CLI (code) not found on PATH")
-    import winreg
-    try:
-        with winreg.OpenKey(
-                winreg.HKEY_CURRENT_USER,
-                r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\Code.exe") as key:
-            candidate = winreg.QueryValueEx(key, "")[0]
-        # The installer writes REG_SZ, but a REG_EXPAND_SZ value comes back unexpanded,
-        # and CreateProcess would receive a literal %VAR%: hand back the expanded path.
-        provider = os.path.expandvars(candidate)
-        if os.path.isfile(provider):
-            return provider
-    except OSError:
-        pass
-    for root in (os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "Programs"),
-                 os.environ.get("ProgramFiles") or r"C:\Program Files",
-                 os.environ.get("ProgramFiles(x86)") or r"C:\Program Files (x86)"):
-        candidate = os.path.join(root, "Microsoft VS Code", "Code.exe")
-        if os.path.isfile(candidate):
-            return candidate
-    raise RuntimeError("VS Code not installed (Code.exe not found)")
 
 
 def raise_window_to_front(pid: int, timeout: float = 2.0) -> None:
@@ -155,14 +121,115 @@ def spawn_diff(exe: str, target: str) -> None:
         raise_window_to_front(pid)
 
 
-def spawn_file(exe: str, target: str, cwd: str) -> None:
-    """``-g`` opens the file itself; the editor's own gutter shows what changed."""
-    proc = subprocess.Popen([exe, "-g", target], cwd=cwd, close_fds=True,
-                            creationflags=DETACHED)
-    # A cold start builds its window behind Hermes; an already running VS Code is reused
+_UNINSTALL = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"
+_UNINSTALL_WOW = r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"
+
+
+def winc_install_dirs():
+    """Directories Winc's uninstall registration points at (Windows only)."""
+    import winreg
+    for hive, sub in ((winreg.HKEY_CURRENT_USER, _UNINSTALL),
+                      (winreg.HKEY_LOCAL_MACHINE, _UNINSTALL),
+                      (winreg.HKEY_LOCAL_MACHINE, _UNINSTALL_WOW)):
+        try:
+            with winreg.OpenKey(hive, sub) as root:
+                index = 0
+                while True:
+                    try:
+                        name = winreg.EnumKey(root, index)
+                    except OSError:
+                        break
+                    index += 1
+                    if "winc" not in name.lower():
+                        continue
+                    try:
+                        with winreg.OpenKey(hive, f"{sub}\\{name}") as entry:
+                            for field in ("UninstallString", "DisplayIcon"):
+                                try:
+                                    value = winreg.QueryValueEx(entry, field)[0]
+                                except OSError:
+                                    continue
+                                # A REG_MULTI_SZ/REG_BINARY value is no path at all, and a bare
+                                # command (MsiExec.exe /X{...}) has no directory: neither may
+                                # fall through to a cwd-relative probe, and a TypeError here
+                                # would take the VS Code fallback down with it.
+                                if not isinstance(value, str):
+                                    continue
+                                path = os.path.expandvars(value.strip().strip('"'))
+                                # Both fields name a file in practice, but a registration that
+                                # points straight at the install directory loses a level to
+                                # dirname and dead-ends, so take an existing dir as it is.
+                                folder = path if os.path.isdir(path) else os.path.dirname(path)
+                                if os.path.isabs(folder):
+                                    yield folder
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+
+
+def winc_exe() -> str | None:
+    """Winc's binary, or ``None`` so the caller opens VS Code instead.
+
+    Winc writes no App Paths entry and may be installed on any drive (``D:\\Program
+    Files\\winc`` here), so its uninstall registration is the only reliable anchor; PATH
+    is not consulted, where a ``winc`` shell shim would be unusable to Popen.
+    """
+    if os.name != "nt":
+        return None  # Winc ships for Windows only
+    roots = list(winc_install_dirs()) + [
+        os.path.join(os.environ.get("ProgramFiles") or r"C:\Program Files", "winc"),
+        os.path.join(os.environ.get("ProgramFiles(x86)") or r"C:\Program Files (x86)", "winc"),
+        os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "Programs", "winc")]
+    for root in roots:
+        candidate = os.path.join(root, "winc.exe")
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+def code_exe() -> str:
+    """VS Code's binary on Windows, where a bare ``code`` must not be trusted.
+
+    A VS Code fork (Qoder, Cursor) usually owns the ``code`` name, so PATH would launch
+    the wrong editor: the Microsoft installer's per-user registration is authoritative,
+    and its default install dirs are the fallback.
+    """
+    if os.name != "nt":
+        found = shutil.which("code") or shutil.which("code-insiders")
+        if found:
+            return found
+        raise RuntimeError("VS Code CLI (code) not found on PATH")
+    import winreg
+    try:
+        with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\Code.exe") as key:
+            candidate = winreg.QueryValueEx(key, "")[0]
+        # The installer writes REG_SZ, but a REG_EXPAND_SZ value comes back unexpanded,
+        # and CreateProcess would receive a literal %VAR%: hand back the expanded path.
+        provider = os.path.expandvars(candidate)
+        if os.path.isfile(provider):
+            return provider
+    except OSError:
+        pass
+    for root in (os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "Programs"),
+                 os.environ.get("ProgramFiles") or r"C:\Program Files",
+                 os.environ.get("ProgramFiles(x86)") or r"C:\Program Files (x86)"):
+        candidate = os.path.join(root, "Microsoft VS Code", "Code.exe")
+        if os.path.isfile(candidate):
+            return candidate
+    raise RuntimeError("VS Code not installed (Code.exe not found)")
+
+
+def spawn_editor(exe: str, args: list[str], cwd: str, front: bool) -> None:
+    """Fire and forget: the editor owns its window; the caller waits at most the bounded
+    raise window below, and Winc's ``--launcher`` returns before any GUI exists."""
+    proc = subprocess.Popen([exe, *args], cwd=cwd, close_fds=True, creationflags=DETACHED)
+    # A cold start builds its window behind Hermes; an already running editor is reused
     # and raises itself, so the poll below just finds no window and returns. Windows-only:
-    # this helper imports pywin32, and the posix branch of code_exe must still report the
-    # launch it actually performed.
+    # this helper imports pywin32, and the posix branch must still report the launch it
+    # actually performed.
     pid = getattr(proc, "pid", None)
-    if pid and os.name == "nt":
+    if front and pid and os.name == "nt":
         raise_window_to_front(pid)

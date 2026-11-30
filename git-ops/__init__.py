@@ -1,7 +1,8 @@
 """git-ops — deterministic git tools for Hermes.
 
 Nine tools, one repo per call. Discovery (`git_repos`) lists every work tree under a
-root including submodules; commit/push/pull/discard act on exactly the repo you name.
+root including submodules; commit/push/pull/discard act on the repo you name — a commit
+also steps into a selected submodule to commit its work before recording the gitlink.
 """
 
 from __future__ import annotations
@@ -135,8 +136,11 @@ _TOOLS = [
         "name": "git_commit",
         "description": "Stage explicit paths and commit. Omit 'message' to generate one automatically "
                        "(one extra model call). Message is validated before committing. Refuses when "
-                       "the index already holds changes outside those paths. For a submodule change, "
-                       "commit the submodule first, then the parent gitlink.",
+                       "the index already holds changes outside those paths. A selected submodule "
+                       "whose work tree is dirty is committed inside itself first, then the parent "
+                       "gitlink is committed (auto header 'chore(submodule): 更新 … 子模块指针' when "
+                       "nothing but gitlinks staged); each inner commit is returned in 'submodules' "
+                       "as {path, repo, sha, short, files}. A detached submodule is refused.",
         "parameters": {"type": "object", "properties": {
             "repo": _REPO,
             "paths": _PATHS,
