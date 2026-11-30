@@ -167,6 +167,8 @@ _TOOLS = [
             "submodules": {"type": "boolean",
                                      "description": "Sync submodule URLs and init missing/detached ones; "
                                                     "on-branch submodules are left alone (default true)."},
+            "depth": {"type": "integer",
+                      "description": "Batch mode: how deep below each root to look (default 6, max 8)."},
         }},
     }, "⬇️"),
     ("git_discard", {
@@ -223,7 +225,8 @@ def register(ctx) -> None:
         mode = args.get("mode") or "ff"
         submodules = bool(args.get("submodules", True))
         if args.get("roots"):
-            return _notifying(ctx, "pull", gitops.pull_many, args["roots"], cwd(), mode, submodules)
+            return _notifying(ctx, "pull", gitops.pull_many, args["roots"], cwd(), mode,
+                              submodules, int(args.get("depth") or 6))
         return _notifying(ctx, "pull", gitops.pull, args.get("repo") or ".", cwd(), mode, submodules)
 
     def h_discard(args, **_kw):

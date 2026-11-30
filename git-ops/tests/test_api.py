@@ -180,8 +180,9 @@ def main() -> int:
             (fx.work / "api-staged-new.txt").unlink()
 
         # GUI bridges (TortoiseGit + VS Code): stub the process so no window opens.
+        bridge = api._bridge()
         calls = []
-        real_subprocess, real_exe, real_code = api.subprocess, api._tgit_exe, api._code_exe
+        real_subprocess, real_exe, real_code = bridge.subprocess, bridge.tgit_exe, bridge.code_exe
 
         class FakePopen:
             def __init__(self, args, **kwargs):
@@ -189,7 +190,7 @@ def main() -> int:
                 self.pid = 4242  # a real Popen has one; the window-raise reads it
 
         class FakeSubprocess:
-            # Only the api module's binding is shadowed: gitops keeps the real
+            # Only the bridge module's binding is shadowed: gitops keeps the real
             # module, so its own git subprocesses still run.
             Popen = FakePopen
             DETACHED_PROCESS = getattr(real_subprocess, "DETACHED_PROCESS", 0)
@@ -200,10 +201,10 @@ def main() -> int:
         def record(pid):
             raised.append(pid)
 
-        real_raise, real_os = api._raise_window_to_front, api.os
-        api._raise_window_to_front = record
-        api.subprocess = FakeSubprocess
-        api._tgit_exe = lambda: r"C:\Program Files\TortoiseGit\bin\TortoiseGitProc.exe"
+        real_raise, real_os = bridge.raise_window_to_front, bridge.os
+        bridge.raise_window_to_front = record
+        bridge.subprocess = FakeSubprocess
+        bridge.tgit_exe = lambda: r"C:\Program Files\TortoiseGit\bin\TortoiseGitProc.exe"
         try:
             r = client.post(f"{BASE}/tgit",
                             json={"repo": ".", "path": "readme.txt", "cwd": work}).json()
@@ -226,7 +227,7 @@ def main() -> int:
             check("POST /tgit refuses a path outside the repo",
                   r.get("ok") is False and "escapes" in r["error"], r)
 
-            api._tgit_exe = lambda: (_ for _ in ()).throw(api.gitops.GitOpsError("not installed"))
+            bridge.tgit_exe = lambda: (_ for _ in ()).throw(api.gitops.GitOpsError("not installed"))
             r = client.post(f"{BASE}/tgit",
                             json={"repo": ".", "path": "readme.txt", "cwd": work}).json()
             check("POST /tgit reports a missing TortoiseGit",
@@ -235,7 +236,7 @@ def main() -> int:
             # VS Code door: same stub, so no editor window opens either. This is the
             # fallback for the paths TortoiseGit refuses and for a file with no diff.
             calls.clear()
-            api._code_exe = lambda: r"C:\Program Files\Microsoft VS Code\Code.exe"
+            bridge.code_exe = lambda: r"C:\Program Files\Microsoft VS Code\Code.exe"
             r = client.post(f"{BASE}/vscode",
                             json={"repo": ".", "path": "readme.txt", "cwd": work}).json()
             check("POST /vscode launches", r.get("ok") and r["data"]["launched"], r)
@@ -269,7 +270,7 @@ def main() -> int:
             check("POST /vscode refuses a path outside the repo",
                   r.get("ok") is False and "escapes" in r["error"], r)
 
-            api._code_exe = lambda: (_ for _ in ()).throw(api.gitops.GitOpsError("VS Code not installed"))
+            bridge.code_exe = lambda: (_ for _ in ()).throw(api.gitops.GitOpsError("VS Code not installed"))
             r = client.post(f"{BASE}/vscode",
                             json={"repo": ".", "path": "readme.txt", "cwd": work}).json()
             check("POST /vscode reports a missing editor",
@@ -285,16 +286,16 @@ def main() -> int:
                     return getattr(os, item)
 
             calls.clear()
-            api.os = _PosixOs()
-            api._code_exe = lambda: "/usr/bin/code"
-            api._raise_window_to_front = lambda pid: (
+            bridge.os = _PosixOs()
+            bridge.code_exe = lambda: "/usr/bin/code"
+            bridge.raise_window_to_front = lambda pid: (
                 _ for _ in ()).throw(ModuleNotFoundError("No module named win32gui"))
             r = {}
             try:
                 r = client.post(f"{BASE}/vscode",
                                 json={"repo": ".", "path": "readme.txt", "cwd": work}).json()
             finally:
-                api.os, api._raise_window_to_front = real_os, record
+                bridge.os, bridge.raise_window_to_front = real_os, record
             check("POST /vscode on posix reports the launch without the win32 helper",
                   r.get("ok") and r["data"]["launched"] and len(calls) == 1, r)
 
@@ -319,12 +320,12 @@ def main() -> int:
                 finally:
                     winreg.OpenKey, winreg.QueryValueEx = real_open, real_query
                     os.environ.pop("GITOPS_TEST_CODE", None)
-                check("_code_exe expands the registered path and prefers it over PATH's code",
+                check("code_exe expands the registered path and prefers it over PATH's code",
                       os.path.normcase(registered) == os.path.normcase(str(fx.work / "readme.txt")),
                       registered)
         finally:
-            api.subprocess, api._tgit_exe, api._code_exe = real_subprocess, real_exe, real_code
-            api._raise_window_to_front, api.os = real_raise, real_os
+            bridge.subprocess, bridge.tgit_exe, bridge.code_exe = real_subprocess, real_exe, real_code
+            bridge.raise_window_to_front, bridge.os = real_raise, real_os
     finally:
         fx.close()
     print(f"\nSUMMARY: {len(failures)} failed")

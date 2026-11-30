@@ -42,8 +42,11 @@ const pokeCodingBar = () => {
 
 const normPath = (p) => String(p || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
 
-const GET_TIMEOUT = 120000
-const POST_TIMEOUT = 180000
+const GET_TIMEOUT = 150000
+// POST /push and /pull may hold the repo for 300s server-side (GIT_TIMEOUT in gitops.py);
+// a shorter client timeout aborted a slow push while git kept running, so the pane
+// reported a failure for an operation that had in fact landed.
+const POST_TIMEOUT = 330000
 const SEARCH_DEBOUNCE_MS = 150
 // A mutation's own /status lands within milliseconds of the event it fires; anything that
 // asks for the same repo inside this window is answering the same question twice.
@@ -331,14 +334,13 @@ function copyPath(path) {
 }
 
 // Workspace rows get a status-driven text color from the porcelain-v2 XY code
-// backend sends (X=index, Y=worktree; whole tokens ?? untracked, !! ignored).
+// backend sends (X=index, Y=worktree; the whole token ?? means untracked).
 // Checked by severity so a rename-with-edit or staged-delete reads as the more
 // destructive status, not the more recent edit.
 function codeColor(code) {
   const c = code || ''
   if (c[0] === 'U' || c[1] === 'U') return 'var(--ui-danger)'    // conflict / unmerged
   if (c === '??') return 'var(--ui-cyan)'                          // untracked
-  if (c === '!!') return undefined                                 // ignored → default muted
   if (c[0] === 'D' || c[1] === 'D') return 'var(--ui-red)'         // deleted
   if (c[0] === 'R' || c[1] === 'R') return 'var(--ui-blue)'        // renamed
   if (c[0] === 'C' || c[1] === 'C') return 'var(--ui-blue)'        // copied

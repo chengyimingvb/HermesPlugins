@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -918,6 +919,144 @@ class GitOpsTests(unittest.TestCase):
         self.assertEqual(result["discarded"], ["keep.txt"], result)
         self.assertEqual((self.fx.work / "keep.txt").read_text(encoding="utf-8"), "v1\n")
         os.remove(self.fx.work / "fresh.txt")
+
+    def test_scan_depth_is_inclusive(self):
+        """恰在 depth 层的仓库必须在结果里：剪枝测试原本跑在 .git 检查之前，漏掉了这一层。"""
+        root = Path(tempfile.mkdtemp(prefix="gitops-depth-"))
+        try:
+            for name in ("one/repo", "two/x/repo", "three/x/y/repo"):
+                target = root / name
+                target.mkdir(parents=True)
+                run("init", "-b", "main", str(target), env=self.fx.env)
+            names = lambda depth: sorted(  # noqa: E731 - one-line helper for the assertion
+                Path(r["path"]).relative_to(root).as_posix()
+                for r in gitops.scan([str(root)], depth, True)["repos"])
+            # `depth` counts directory levels below the root, inclusive: one/repo sits at 2.
+            self.assertEqual(names(1), [])
+            self.assertEqual(names(2), ["one/repo"])
+            self.assertEqual(names(3), ["one/repo", "two/x/repo"])
+            self.assertEqual(names(4), ["one/repo", "three/x/y/repo", "two/x/repo"])
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_is_tracked_helper(self):
+        """GUI 桥只该问 git 一个问题：这个路径在索引里吗。"""
+        self.fx.write(self.fx.work, "tracked-probe.txt", "t\n")
+        gitops.commit(".", ["tracked-probe.txt"], "feat: 增加 tracked 探针", str(self.fx.work))
+        self.fx.write(self.fx.work, "untracked-probe.txt", "u\n")
+        top = gitops.toplevel(str(self.fx.work))
+        self.assertTrue(gitops.is_tracked(top, "tracked-probe.txt"))
+        self.assertFalse(gitops.is_tracked(top, "untracked-probe.txt"))
+        os.remove(self.fx.work / "untracked-probe.txt")
+
+    def test_redact_masks_values_not_code(self):
+        """脱敏只动值：`const token = getToken()` 是代码，不能被当成密钥整行吃掉。"""
+        text, hits = gitops._redact(
+            '+  const token = getToken()\n'
+            '+  password: "hunter2"\n'
+            '+  api_key=abcdefgh12345678')
+        self.assertIn("const token = getToken()", text)
+        self.assertNotIn("hunter2", text)
+        self.assertNotIn("abcdefgh12345678", text)
+        self.assertEqual(hits, 2)
+
+    def test_commit_wraps_a_long_body_line(self):
+        """生成信息里超长的一行只该被折行，不该让整次提交失败。"""
+        self.fx.write(self.fx.work, "wrap.txt", "w\n")
+        message = "feat(core): 折行提交\n\n" + "word " * 40
+        result = gitops.commit(".", ["wrap.txt"], message, str(self.fx.work))
+        self.assertTrue(result["sha"])
+        body = run("log", "-1", "--format=%B", cwd=self.fx.work, env=self.fx.env).stdout
+        over = [line for line in body.splitlines() if len(line) > 72]
+        self.assertEqual(over, [], body)
+        self.assertIn("feat(core): 折行提交", body)
+
+    def test_commit_refuses_a_path_inside_a_submodule(self):
+        """子模块内部的路径不是父仓库的提交目标：报出选择 gitlink，而不是 git 的原文。"""
+        with self.assertRaises(gitops.GitOpsError) as ctx:
+            gitops.commit(".", ["subs/lib/sub.txt"], "feat: 子模块内部路径", str(self.fx.work))
+        self.assertIn("inside submodule", str(ctx.exception))
+        self.assertIn("subs/lib", str(ctx.exception))
+
+    def test_commit_names_a_dirty_submodule(self):
+        """父仓库选中一个「只是内部脏」的子模块时，报出真正原因而不是 nothing staged。"""
+        sub = self.fx.work / "subs" / "lib"
+        (sub / "sub.txt").write_text("dirty inside\n", encoding="utf-8")
+        try:
+            with self.assertRaises(gitops.GitOpsError) as ctx:
+                gitops.commit(".", ["subs/lib"], "feat: 提升子模块", str(self.fx.work))
+            self.assertIn("uncommitted changes", str(ctx.exception))
+            self.assertIn("subs/lib", str(ctx.exception))
+        finally:
+            run("checkout", "--", "sub.txt", cwd=sub, env=self.fx.env)
+
+    def test_commit_reports_a_busy_repo_lock(self):
+        """同一仓库正被别的 git 操作占着时，报错而不是撞 index.lock。"""
+        self.fx.write(self.fx.work, "busy.txt", "b\n")
+        top = gitops.toplevel(str(self.fx.work))
+        key = os.path.normcase(os.path.normpath(top))
+        lock = gitops._REPO_LOCKS.setdefault(key, threading.Lock())
+        lock.acquire()
+        saved = gitops.LOCK_WAIT
+        gitops.LOCK_WAIT = 0.2
+        try:
+            with self.assertRaises(gitops.GitOpsError) as ctx:
+                gitops.commit(".", ["busy.txt"], "feat: 撞锁", str(self.fx.work))
+            self.assertIn("still running", str(ctx.exception))
+        finally:
+            gitops.LOCK_WAIT = saved
+            lock.release()
+        self.assertFalse((self.fx.work / "busy.txt").name in
+                         run("show", "--name-only", "--format=", "HEAD",
+                             cwd=self.fx.work, env=self.fx.env).stdout)
+        result = gitops.commit(".", ["busy.txt"], "feat: 释放后提交", str(self.fx.work))
+        self.assertTrue(result["sha"])
+
+    def test_pull_refuses_a_deleted_upstream(self):
+        """上游分支被删后 pull 必须报错：曾经把 behind=None 当成 0，回了「已是最新」。"""
+        root = Path(tempfile.mkdtemp(prefix="gitops-pull-gone-"))
+        try:
+            env = self.fx.env
+            bare, work = root / "o.git", root / "w"
+            run("init", "--bare", "-b", "main", str(bare), env=env)
+            run("clone", str(bare), str(work), env=env)
+            (work / "a.txt").write_text("a\n", encoding="utf-8")
+            run("add", "a.txt", cwd=work, env=env)
+            run("commit", "-m", "feat: a", cwd=work, env=env)
+            run("push", "-u", "origin", "main", cwd=work, env=env)
+            run("checkout", "-b", "side", cwd=work, env=env)
+            run("push", "-u", "origin", "side", cwd=work, env=env)
+            run("push", "origin", "--delete", "side", cwd=work, env=env)
+            with self.assertRaises(gitops.GitOpsError) as ctx:
+                gitops.pull(".", str(work))
+            self.assertIn("no longer exists", str(ctx.exception))
+            self.assertIn("origin/side", str(ctx.exception))
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_pull_rebase_fast_forwards_when_no_local_commits(self):
+        """没有本地提交时 mode='rebase' 也只是快进，不该真的开一次 rebase。"""
+        root = Path(tempfile.mkdtemp(prefix="gitops-ff-"))
+        try:
+            env = self.fx.env
+            bare, work, other = root / "o.git", root / "w", root / "other"
+            run("init", "--bare", "-b", "main", str(bare), env=env)
+            run("clone", str(bare), str(work), env=env)
+            (work / "a.txt").write_text("a\n", encoding="utf-8")
+            run("add", "a.txt", cwd=work, env=env)
+            run("commit", "-m", "feat: a", cwd=work, env=env)
+            run("push", "-u", "origin", "main", cwd=work, env=env)
+            # A second clone, taken AFTER the first push: its history must share the base.
+            run("clone", str(bare), str(other), env=env)
+            (other / "b.txt").write_text("b\n", encoding="utf-8")
+            run("add", "b.txt", cwd=other, env=env)
+            run("commit", "-m", "feat: b", cwd=other, env=env)
+            run("push", cwd=other, env=env)
+            result = gitops.pull(".", str(work), "rebase")
+            self.assertEqual(result["pulled"], 1, result)
+            self.assertEqual(result["ahead"], 0, result)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
 
 
 if __name__ == "__main__":

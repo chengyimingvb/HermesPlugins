@@ -9,12 +9,14 @@ probes repositories through a thread pool (DgitWork, 48 repos: 19.2s -> ~1s of g
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
 import shutil
 import subprocess
 import tempfile
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Iterable, Optional
@@ -37,13 +39,21 @@ SECRET_PATTERNS = (
     re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
     re.compile(r"AKIA[0-9A-Z]{16}"),
     re.compile(r"xox[baprs]-[A-Za-z0-9\-]{10,}"),
-    re.compile(r"(?i)\b(password|passwd|secret|api[_-]?key|token)\b\s*[=:]\s*\S+"),
 )
+# An assignment whose RIGHT side looks like a credential VALUE: a quoted literal or a long
+# opaque token. The key and the '=' stay, so `const token = getToken()` survives — the old
+# `\S+` rule ate that whole line and hid ordinary code from the message model.
+SECRET_ASSIGNMENT = re.compile(
+    r"(?i)(\b(?:password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|token)"
+    r"\b\s*[=:]\s*)"
+    r"(\"[^\"]{4,}\"|'[^']{4,}'|[A-Za-z0-9+/_\-]{16,})")
 # Tests and embedders point git at a sandboxed config without touching os.environ.
 ENV_OVERRIDES: dict[str, str] = {}
 # Absolute path -> toplevel cache. Keyed by normcase so drive-letter case drift folds back
 # to one spelling; a live .git check keeps a re-created repo from serving a stale answer.
+# Bounded: a long-lived gateway asks about every repo it ever sees, one key each.
 _TOPLEVEL_CACHE: dict[str, str] = {}
+_TOPLEVEL_CACHE_MAX = 256
 
 
 class GitOpsError(Exception):
@@ -114,6 +124,8 @@ def toplevel(path: str) -> str:
     if proc.returncode != 0:
         raise GitOpsError(f"not a git work tree: {path}")
     top = proc.stdout.strip().replace("\\", "/")
+    if len(_TOPLEVEL_CACHE) >= _TOPLEVEL_CACHE_MAX:
+        _TOPLEVEL_CACHE.pop(next(iter(_TOPLEVEL_CACHE)))  # dicts keep insertion order
     _TOPLEVEL_CACHE[key] = top
     return top
 
@@ -149,11 +161,13 @@ def _scan_roots(roots: Iterable[str], depth: int = 6) -> list[str]:
             continue
         base_depth = root.rstrip("/\\").count(os.sep)
         for dirpath, dirnames, filenames in os.walk(root, topdown=True):
+            # The repo check runs BEFORE the depth prune: a work tree sitting exactly `depth`
+            # levels below the root is in range, and used to be pruned before it was seen.
+            if ".git" in dirnames or ".git" in filenames:
+                hits.append(dirpath)
             if dirpath.count(os.sep) - base_depth >= depth:
                 dirnames[:] = []
                 continue
-            if ".git" in dirnames or ".git" in filenames:
-                hits.append(dirpath)
             dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
     return hits
 
@@ -235,12 +249,39 @@ def resolve_repo(repo: Optional[str], cwd: str) -> str:
     wanted = repo.replace("\\", "/").strip("/")
     matches = [p for p in _scan_roots([cwd], MAX_SCAN_DEPTH)
                if p.replace("\\", "/").endswith("/" + wanted) or os.path.basename(p) == wanted]
-    tops = sorted({toplevel(m) for m in matches})
+    if len(matches) <= 1:
+        tops = sorted({toplevel(m) for m in matches})
+    else:
+        with ThreadPoolExecutor(max_workers=min(SCAN_WORKERS, len(matches))) as pool:
+            tops = sorted(set(pool.map(toplevel, matches)))
     if not tops:
         raise GitOpsError(f"repo not found: {repo} (tried path under {cwd} and a scan of it)")
     if len(tops) > 1:
         raise GitOpsError(f"repo name {repo!r} is ambiguous: {', '.join(tops)}")
     return tops[0]
+
+
+# ── concurrency ──────────────────────────────────────────────────────────
+# The pane and the agent can reach one repo in the same second; a second `git commit` (or a
+# rebase during a pull) then dies on index.lock. One lock per work tree serialises the
+# mutating verbs instead of failing them.
+
+_LOCKS_GUARD = threading.Lock()
+_REPO_LOCKS: dict[str, threading.Lock] = {}
+LOCK_WAIT = 300  # a running push/pull may hold the repo this long
+
+
+@contextlib.contextmanager
+def _repo_lock(top: str):
+    key = os.path.normcase(os.path.normpath(top))
+    with _LOCKS_GUARD:
+        lock = _REPO_LOCKS.setdefault(key, threading.Lock())
+    if not lock.acquire(timeout=LOCK_WAIT):
+        raise GitOpsError(f"another git operation is still running on {top} after {LOCK_WAIT}s")
+    try:
+        yield
+    finally:
+        lock.release()
 
 
 # ── state ────────────────────────────────────────────────────────────────
@@ -252,7 +293,7 @@ def _porcelain(top: str, untracked: bool = True) -> dict:
       1 <XY> ... <path>              ordinary change
       2 <XY> ... <path> NUL <origin> rename/copy: the original path is its own token
       u <XY> ... <path>              unmerged
-      ? <path> / ! <path>            untracked / ignored
+      ? <path>                       untracked (``--ignored`` is never passed, so no ``!``)
 
     Untracked entries are always listed per FILE (``-uall``): git's normal walk collapses a
     new directory into one ``dir/`` entry, which no caller can act on — the pane drew it as a
@@ -302,8 +343,8 @@ def _porcelain(top: str, untracked: bool = True) -> dict:
             fields = token.split(" ", 10)
             if len(fields) > 10:
                 out["files"].append({"code": fields[1], "path": fields[10]})
-        elif kind in ("?", "!"):
-            out["files"].append({"code": "??" if kind == "?" else "!!", "path": token[2:]})
+        elif kind == "?":
+            out["files"].append({"code": "??", "path": token[2:]})
     return out
 
 
@@ -370,10 +411,43 @@ def validate_message(message: str) -> Optional[str]:
     body = lines[1:]
     if body and body[0].strip():
         return "body must be separated from the header by a blank line"
-    for line in body:
-        if len(line) > 72:
-            return f"body line longer than 72 chars: {line[:40]}…"
+    # Body line length is not validated: `wrap_body` repairs a long line before the message
+    # is written, so an over-long generated line can never turn into a failed commit.
     return None
+
+
+def wrap_body(message: str, width: int = 72) -> str:
+    """Re-wrap the body at ``width``; the header and its blank separator stay untouched.
+
+    Indented lines and fenced code are left alone — re-flowing a code sample would corrupt
+    it, and a code block is the one place a long line is legitimate.
+    """
+    header, sep, body = message.strip("\n").partition("\n\n")
+    if not sep or not body.strip():
+        return header.strip()
+    lines: list[str] = []
+    for line in body.split("\n"):
+        if len(line) <= width or line.startswith((" ", "\t", "```")):
+            lines.append(line.rstrip())
+            continue
+        current = ""
+        for word in line.split(" "):
+            while len(word) > width:  # one unbreakable token: split it, keep the rest
+                if current:
+                    lines.append(current)
+                    current = ""
+                lines.append(word[:width])
+                word = word[width:]
+            if not current:
+                current = word
+            elif len(current) + 1 + len(word) <= width:
+                current += " " + word
+            else:
+                lines.append(current)
+                current = word
+        if current:
+            lines.append(current)
+    return header.strip() + "\n\n" + "\n".join(lines).strip("\n")
 
 
 # ── paths / staging ──────────────────────────────────────────────────────
@@ -422,6 +496,27 @@ def _staged_paths(top: str) -> list[str]:
                             cwd=top).stdout.split("\0") if p]
 
 
+def _submodule_dirty(top: str, path: str) -> bool:
+    """True when ``path`` is a submodule work tree with changes of its own.
+
+    A moved gitlink IS staged by `git add` (the parent commits the pointer). A submodule
+    whose HEAD is unchanged but whose work tree is dirty stages nothing, and the generic
+    "nothing staged" error then blamed the path instead of naming the real cause.
+    """
+    work = os.path.join(top, path)
+    if not (os.path.isfile(os.path.join(work, ".git"))
+            or os.path.isdir(os.path.join(work, ".git"))):
+        return False
+    proc = _run(["status", "--porcelain", "-uno"], cwd=work, timeout=GIT_TIMEOUT["status"])
+    return proc.returncode == 0 and bool(proc.stdout.strip())
+
+
+def _inside_submodule(top: str, path: str) -> bool:
+    """True when ``path`` lies inside a submodule work tree — not at its gitlink root."""
+    normalised = path.replace("\\", "/").rstrip("/")
+    return any(normalised.startswith(sub.rstrip("/") + "/") for sub in _submodule_paths(top))
+
+
 def _stage(top: str, paths: list[str]) -> list[str]:
     """Add the named paths and prove the index holds the changes asked for and nothing else.
 
@@ -448,9 +543,24 @@ def _stage(top: str, paths: list[str]) -> list[str]:
         raise GitOpsError(f"path not present in work tree: {', '.join(unknown)}")
     addable = [p for p in paths if p not in missing or p in gone]
     if addable:
-        _ok(top, "add", "--", *addable)
+        try:
+            _ok(top, "add", "--", *addable)
+        except GitOpsError:
+            # git's own "Pathspec ... is in submodule 'x'" names no way out. Every path the
+            # caller can act on here is the gitlink itself, so say that instead.
+            nested = [p for p in addable if _inside_submodule(top, p)]
+            if not nested:
+                raise
+            raise GitOpsError(
+                "path is inside submodule " + ", ".join(nested) + ": select the submodule "
+                "directory itself (its gitlink), or commit inside the submodule first")
     staged = _staged_paths(top)
     if not staged:
+        dirty = [p for p in paths if _submodule_dirty(top, p)]
+        if dirty:
+            raise GitOpsError(
+                "submodule " + ", ".join(dirty) + " has uncommitted changes: commit inside it "
+                "first, then stage the new gitlink here")
         raise GitOpsError("nothing staged after 'git add' — paths matched no change")
     renamed = {entry["from"]: entry["path"] for entry in files if entry.get("from")}
     extras = [p for p in staged
@@ -479,19 +589,21 @@ def commit(repo: str, paths: list[str], message: str, cwd: str) -> dict:
     top = resolve_repo(repo, cwd)
     if not message or not message.strip():
         raise GitOpsError("message is empty; call git_commit_info to generate one")
+    message = wrap_body(message)  # an over-long generated line is repaired, never fatal
     problem = validate_message(message)
     if problem:
         raise GitOpsError(f"invalid commit message: {problem}")
-    staged = _stage(top, paths)
-    handle = tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8")
-    try:
-        handle.write(message.rstrip() + "\n")
-        handle.close()
-        _ok(top, "commit", "-F", handle.name, timeout=GIT_TIMEOUT["commit"])
-    finally:
-        os.unlink(handle.name)
-    # One call for short+subject instead of rev-parse + log.
-    meta = _ok(top, "log", "-1", "--format=%H%x1f%s").strip()
+    with _repo_lock(top):
+        staged = _stage(top, paths)
+        handle = tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8")
+        try:
+            handle.write(message.rstrip() + "\n")
+            handle.close()
+            _ok(top, "commit", "-F", handle.name, timeout=GIT_TIMEOUT["commit"])
+        finally:
+            os.unlink(handle.name)
+        # One call for short+subject instead of rev-parse + log.
+        meta = _ok(top, "log", "-1", "--format=%H%x1f%s").strip()
     sha, _, header = meta.partition("\x1f")
     return {"path": top, "sha": sha, "short": sha[:8], "header": header, "files": staged}
 
@@ -499,11 +611,13 @@ def commit(repo: str, paths: list[str], message: str, cwd: str) -> dict:
 # ── commit message generation ────────────────────────────────────────────
 
 def _redact(text: str) -> tuple[str, int]:
+    """Mask credential VALUES and leave the surrounding code readable for the model."""
     hits = 0
     for pattern in SECRET_PATTERNS:
         text, n = pattern.subn("***REDACTED***", text)
         hits += n
-    return text, hits
+    text, n = SECRET_ASSIGNMENT.subn(lambda m: m.group(1) + "***REDACTED***", text)
+    return text, hits + n
 
 
 def _diff(repo: str, paths: list[str]) -> tuple[str, list[str], bool]:
@@ -610,6 +724,7 @@ def commit_info(repo: str, paths: list[str], cwd: str, llm) -> dict:
     problem = validate_message(message)
     if problem:
         raise GitOpsError(f"generated message is invalid ({problem}); raw: {message[:200]}")
+    message = wrap_body(message)
     header, _, body = message.partition("\n")
     return {"path": top, "header": header.strip(), "body": body.strip(), "message": message,
             "files": files, "truncated": truncated, "redactions": redactions,
@@ -624,6 +739,12 @@ def auto_commit(repo: str, paths: list[str], message: str, cwd: str, llm) -> dic
 
 
 # ── read-only helpers ────────────────────────────────────────────────────
+
+def is_tracked(top: str, path: str) -> bool:
+    """True when ``path`` is in the index — the one question the GUI bridge asks git."""
+    return _run(["ls-files", "--error-unmatch", "--", path], cwd=top,
+                timeout=20).returncode == 0
+
 
 def text_diff(repo: str, paths: Optional[list[str]] = None, cwd: str = ".",
               staged: bool = False) -> dict:
@@ -690,6 +811,11 @@ def discard(repo: str, paths: list[str], cwd: str) -> dict:
     ``still_dirty`` instead of claiming work it never performed.
     """
     top = resolve_repo(repo, cwd)
+    with _repo_lock(top):
+        return _discard(top, paths)
+
+
+def _discard(top: str, paths: list[str]) -> dict:
     _guard_paths(paths)
     entries = _dirty(top)
     known = {p for entry in entries for p in (entry["path"], entry.get("from", "")) if p}
@@ -743,6 +869,11 @@ def _remote_for(top: str, branch: str) -> str:
 
 def push(repo: str, cwd: str) -> dict:
     top = resolve_repo(repo, cwd)
+    with _repo_lock(top):
+        return _push(top)
+
+
+def _push(top: str) -> dict:
     state = _light_state(top)
     if state["branch"] == "DETACHED":
         raise GitOpsError("detached HEAD: check out a branch before pushing")
@@ -823,6 +954,11 @@ def pull(repo: str, cwd: str, mode: str = "ff", submodules: bool = True) -> dict
     top = resolve_repo(repo, cwd)
     if mode not in ("ff", "rebase"):
         raise GitOpsError("mode must be 'ff' or 'rebase'")
+    with _repo_lock(top):
+        return _pull(top, mode, submodules)
+
+
+def _pull(top: str, mode: str, submodules: bool) -> dict:
     state = _light_state(top)
     if state["branch"] == "DETACHED":
         raise GitOpsError("detached HEAD: refuse to pull")
@@ -838,7 +974,13 @@ def pull(repo: str, cwd: str, mode: str = "ff", submodules: bool = True) -> dict
     if fetch.returncode != 0:
         raise GitOpsError((fetch.stderr or fetch.stdout).strip() or "git fetch failed")
     counts = _porcelain(top, untracked=False)  # ahead/behind/oid only: skip the untracked walk
-    ahead, behind = counts["ahead"] or 0, counts["behind"] or 0
+    if counts["behind"] is None:
+        # A fresh fetch left no branch.ab: @{u} is gone, i.e. the remote branch was deleted.
+        # Reporting "already up to date" here hid a broken upstream.
+        raise GitOpsError(
+            f"upstream {state['upstream']} no longer exists on the remote; "
+            f"set a new one with 'git branch -u <remote>/<branch>'")
+    ahead, behind = counts["ahead"] or 0, counts["behind"]
     old = (counts["oid"] or _ok(top, "rev-parse", "HEAD").strip())[:7]
     if behind == 0:
         return {"path": top, "branch": state["branch"], "pulled": 0, "old": old, "new": old,
@@ -851,7 +993,8 @@ def pull(repo: str, cwd: str, mode: str = "ff", submodules: bool = True) -> dict
                           "replay the local commits, or resolve by hand")
     # The fetch above already moved @{u}, so merge/rebase it directly: a second `git pull`
     # would repeat the network round trip and widen the race window for nothing.
-    command = ["rebase", "@{u}"] if mode == "rebase" else ["merge", "--ff-only", "@{u}"]
+    # No local commits: a plain fast-forward, even when the caller asked for rebase.
+    command = ["rebase", "@{u}"] if mode == "rebase" and ahead else ["merge", "--ff-only", "@{u}"]
     proc = _run(command, cwd=top, timeout=GIT_TIMEOUT["pull"])
     if proc.returncode != 0:
         advice = (" — resolve by hand (git rebase --continue / --abort)"
@@ -865,9 +1008,10 @@ def pull(repo: str, cwd: str, mode: str = "ff", submodules: bool = True) -> dict
             "submodules": _sync_submodules(top) if submodules else None}
 
 
-def pull_many(roots: list[str], cwd: str, mode: str = "ff", submodules: bool = True) -> dict:
-    """Pull every repo under the roots, parents before their submodules."""
-    listing = scan(roots, 6, True)["repos"]
+def pull_many(roots: list[str], cwd: str, mode: str = "ff", submodules: bool = True,
+              depth: int = 6) -> dict:
+    """Pull every repo under the roots, parents before their submodules (``depth`` bounds it)."""
+    listing = scan(roots, max(1, min(int(depth or 6), MAX_SCAN_DEPTH)), True)["repos"]
     mains = {r["path"] for r in listing if r["kind"] == "main"}
     subs = {r["path"] for r in listing if r["kind"] == "submodule"}
     order = sorted(mains) + sorted(subs)  # a submodule pull can collide with its parent's update
