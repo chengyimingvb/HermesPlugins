@@ -502,7 +502,7 @@ class GitOpsTests(unittest.TestCase):
         run("checkout", "-B", "main", cwd=sub, env=self.fx.env)  # 子模块在分支上才可提交
         self.fx.write(sub, "sub.txt", "two-step\n")
         llm = FakeLlm()
-        result = gitops.commit(".", ["subs/lib"], "fix(ui): 修正子模块内的文本", str(probe), llm)
+        result = gitops.commit(".", ["subs/lib"], "", str(probe), llm)
         # 子模块的消息来自它自己的 diff：父消息不再外泄
         self.assertEqual(run("log", "-1", "--format=%s", cwd=sub, env=self.fx.env).stdout.strip(),
                          "fix(core): 修正空引用")
@@ -536,6 +536,23 @@ class GitOpsTests(unittest.TestCase):
         self.assertEqual(inner["files"], ["sub.txt"], result)
         self.assertNotEqual(inner["message"], message, result)
         self.assertTrue(inner["generated"], result)
+        self.assertEqual(run("log", "-1", "--format=%s", cwd=sub, env=self.fx.env).stdout.strip(),
+                         "fix(core): 修正空引用")
+
+    def test_commit_keeps_an_explicit_message_on_a_gitlink_only_commit(self):
+        """显式消息永不被公式化 header 替换：只有自动生成的那条才让位给指针消息。"""
+        probe = self.fx._clone(self.fx.origin, "explicit-gitlink")
+        run("submodule", "update", "--init", "--recursive", cwd=probe, env=self.fx.env)
+        sub = probe / "subs/lib"
+        run("checkout", "-B", "main", cwd=sub, env=self.fx.env)
+        self.fx.write(sub, "sub.txt", "explicit\n")
+        message = "chore(deps): 提升子模块到最新修复"
+        result = gitops.commit(".", ["subs/lib"], message, str(probe), FakeLlm())
+        self.assertEqual(result["header"], message, result)
+        self.assertEqual(run("status", "--porcelain", cwd=probe, env=self.fx.env).stdout.strip(), "")
+        # The inner commit still carries its own diff's message, never the parent's.
+        self.assertEqual(len(result["submodules"]), 1, result)
+        self.assertTrue(result["submodules"][0]["generated"], result)
         self.assertEqual(run("log", "-1", "--format=%s", cwd=sub, env=self.fx.env).stdout.strip(),
                          "fix(core): 修正空引用")
 
@@ -616,18 +633,6 @@ class GitOpsTests(unittest.TestCase):
         self.assertEqual(run("rev-parse", "HEAD", cwd=sub, env=self.fx.env).stdout.strip(),
                          sub_before)
         self.assertIn("M", run("status", "--porcelain", cwd=sub, env=self.fx.env).stdout)
-
-    def test_pointer_only_gitlink_gets_the_formulaic_header(self):
-        """子模块已自己提交、只剩指针时同样用指针消息：文档说的「全是 gitlink 就用公式头」。"""
-        probe = self.fx._clone(self.fx.origin, "two-step-pointer")
-        run("submodule", "update", "--init", "--recursive", cwd=probe, env=self.fx.env)
-        sub = probe / "subs/lib"
-        run("checkout", "-B", "main", cwd=sub, env=self.fx.env)
-        self.fx.write(sub, "sub.txt", "already committed\n")
-        run("commit", "-am", "feat(ui): 子模块内已提交", cwd=sub, env=self.fx.env)
-        result = gitops.commit(".", ["subs/lib"], "feat(app): 同步子模块指针", str(probe))
-        self.assertEqual(result["header"], "chore(submodule): 更新 lib 子模块指针", result)
-        self.assertNotIn("submodules", result, result)
 
     def test_gitlink_header_names_one_submodule_and_counts_many(self):
         """指针消息：单个用名字，多个只报数量，不能出现「个子模块 子模块指针」。"""
@@ -844,6 +849,42 @@ class GitOpsTests(unittest.TestCase):
         self.assertFalse((self.fx.work / "ren-dst.txt").exists())
         self.assertEqual(run("status", "--porcelain", "--", "ren-src.txt", "ren-dst.txt",
                              cwd=self.fx.work, env=self.fx.env).stdout.strip(), "")
+
+    def test_discard_accepts_a_directory_path(self):
+        """目录路径要展开成它下面的每个文件：#1 之前只比整条路径，目录变成静默空操作。"""
+        work = str(self.fx.work)
+        base = self.fx.work / "discard-dir"
+        self.fx.write(self.fx.work, "discard-dir/tracked.txt", "v1\n")
+        self.fx.write(self.fx.work, "discard-dir/gone.txt", "bye\n")
+        gitops.commit(".", ["discard-dir/tracked.txt", "discard-dir/gone.txt"],
+                      "feat: 增加 discard 目录", work)
+        try:
+            self.fx.write(self.fx.work, "discard-dir/tracked.txt", "v2\n")
+            os.remove(base / "gone.txt")
+            self.fx.write(self.fx.work, "discard-dir/fresh.txt", "new\n")
+            self.fx.write(self.fx.work, "discard-dir/staged-new.txt", "staged\n")
+            run("add", "discard-dir/staged-new.txt", cwd=self.fx.work, env=self.fx.env)
+            result = gitops.discard(".", ["discard-dir"], work)
+            self.assertEqual(sorted(result["discarded"]),
+                             ["discard-dir/gone.txt", "discard-dir/tracked.txt"], result)
+            self.assertEqual(sorted(result["skipped"]),
+                             ["discard-dir/fresh.txt", "discard-dir/staged-new.txt"], result)
+            self.assertEqual(result["still_dirty"], [], result)
+            self.assertEqual((base / "tracked.txt").read_text(encoding="utf-8"), "v1\n")
+            self.assertEqual((base / "gone.txt").read_text(encoding="utf-8"), "bye\n")
+            # New files under a selected directory are only unstaged, never deleted.
+            self.assertTrue((base / "fresh.txt").exists())
+            self.assertTrue((base / "staged-new.txt").exists())
+            self.assertEqual(run("status", "--porcelain", "--", "discard-dir/staged-new.txt",
+                                 cwd=self.fx.work, env=self.fx.env).stdout.strip(),
+                             "?? discard-dir/staged-new.txt")
+            # A trailing slash is the same selection.
+            self.fx.write(self.fx.work, "discard-dir/tracked.txt", "v3\n")
+            result = gitops.discard(".", ["discard-dir/"], work)
+            self.assertEqual(result["discarded"], ["discard-dir/tracked.txt"], result)
+            self.assertEqual((base / "tracked.txt").read_text(encoding="utf-8"), "v1\n")
+        finally:
+            shutil.rmtree(base, ignore_errors=True)
 
     def test_pull_rebase_replays_local_commits_when_diverged(self):
         """mode='rebase' 才是 diverge 的出口：ff 拒绝，rebase 把本地提交重放到上游之上。"""

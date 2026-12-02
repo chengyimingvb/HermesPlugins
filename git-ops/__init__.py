@@ -139,7 +139,8 @@ _TOOLS = [
                        "the index already holds changes outside those paths. A selected submodule "
                        "whose work tree is dirty is committed inside itself first, then the parent "
                        "gitlink is committed (auto header 'chore(submodule): 更新 … 子模块指针' when "
-                       "nothing but gitlinks staged); each inner commit is described from the "
+                       "nothing but gitlinks staged AND the message was generated — an explicit "
+                       "message is always the parent's); each inner commit is described from the "
                        "submodule's OWN diff, never from the parent's message, and is returned in "
                        "'submodules' as {path, repo, sha, short, files, message, generated}. "
                        "A detached submodule is refused.",
@@ -180,7 +181,8 @@ _TOOLS = [
     ("git_discard", {
         "name": "git_discard",
         "description": "Throw away work-tree changes for explicit tracked paths (index and work tree "
-                       "back to HEAD). Irreversible. A new file (untracked, or staged and never "
+                       "back to HEAD). Irreversible. A selected directory restores every tracked "
+                       "change under it. A new file (untracked, or staged and never "
                        "committed) is never deleted — it is only unstaged and reported in 'skipped'; "
                        "a selected rename restores both sides, and 'still_dirty' lists whatever "
                        "stayed dirty.",

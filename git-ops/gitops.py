@@ -472,6 +472,9 @@ def wrap_body(message: str, width: int = 72) -> str:
 # ── paths / staging ──────────────────────────────────────────────────────
 
 SWEEPING = {"-A", "--all", ".", "-u", "--update", ":/*"}
+# A selected directory expands to every file under it, and Windows refuses a command line
+# past ~32k: restore runs in batches so one big directory cannot fail the whole discard.
+RESTORE_BATCH = 200
 
 
 def _guard_paths(paths: list[str]) -> None:
@@ -507,6 +510,21 @@ def check_paths(top: str, paths: list[str]) -> None:
 def _in_scope(path: str, paths: list[str]) -> bool:
     """True when ``path`` is one of ``paths`` or lives under one of them (a listed directory)."""
     return any(path == p or path.startswith(p.rstrip("/") + "/") for p in paths)
+
+
+def _restore(top: str, args: list[str], paths: list[str], strict: bool = False) -> None:
+    """Run ``git restore <args> -- <paths>`` in bounded batches.
+
+    A selected directory expands to every file under it, and a Windows command line is
+    capped at ~32k characters, so one call for a thousand paths would fail outright.
+    ``strict`` raises the first failing batch (the caller falls back to an unstage-only
+    restore); a non-strict batch is best effort, like the calls it replaces.
+    """
+    for start in range(0, len(paths), RESTORE_BATCH):
+        proc = _run([*args, "--", *paths[start:start + RESTORE_BATCH]], cwd=top,
+                    timeout=GIT_TIMEOUT["commit"])
+        if strict and proc.returncode != 0:
+            raise GitOpsError((proc.stderr or proc.stdout or "").strip() or "git restore failed")
 
 
 def _staged_paths(top: str) -> list[str]:
@@ -721,7 +739,8 @@ def commit(repo: str, paths: list[str], message: str, cwd: str, llm=None) -> dic
     cannot be taken back. Each commit is described by its own diff: an inner commit carries the
     submodule's generated message (``_submodule_message``), never the caller's. ``message`` may
     be empty when ``llm`` can describe the selection; a selection made of gitlinks alone needs
-    no description at all, because the formulaic pointer header IS the parent's message.
+    no description at all, because the formulaic pointer header replaces a GENERATED message.
+    An explicit ``message`` is always the parent's message, gitlink-only selection included.
     """
     top = resolve_repo(repo, cwd)
     message = wrap_body(message or "")  # an over-long line is repaired, never fatal
@@ -735,6 +754,10 @@ def commit(repo: str, paths: list[str], message: str, cwd: str, llm=None) -> dic
 
 def _commit_locked(top: str, paths: list[str], message: str, llm) -> dict:
     _guard_paths(paths)
+    # A message the caller wrote is never replaced: only a generated one can be swapped for
+    # the formulaic gitlink header below. Silently rewriting an explicit message made a
+    # `git_commit` call commit text nobody chose.
+    explicit = bool(message)
     # One status for the planning below; a two-step commit re-reads it after the inner commits,
     # because those move gitlink HEADs and `_stage` must prove the index against the new truth.
     files = _dirty(top)
@@ -760,7 +783,9 @@ def _commit_locked(top: str, paths: list[str], message: str, llm) -> dict:
         files = _dirty(top)
     staged = _stage(top, paths, files)
     header = message
-    if all(p in gitlinks for p in staged):
+    if not explicit and all(p in gitlinks for p in staged):
+        # Auto-generated only: a pointer-only commit has no parent-side change to describe,
+        # but a caller's own words are its own decision.
         header = _gitlink_header(sorted(gitlinks))
     handle = tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8")
     try:
@@ -970,16 +995,17 @@ def list_files(repo: str, cwd: str, include_untracked: bool = True) -> dict:
 def discard(repo: str, paths: list[str], cwd: str) -> dict:
     """Throw work-tree changes away for tracked paths (index and work tree back to HEAD).
 
-    A path HEAD has never seen — untracked, staged but never committed ('A'), or a copy —
-    is a NEW file: discarding never deletes it. ``git restore --source=HEAD`` would, and
-    exits 0 while doing it, so those paths are filtered out before the call: they are only
-    unstaged (when they were staged) and come back in ``skipped``, so one new file picked
-    next to real edits cannot block the rest or disappear.
-    A selected rename row carries two paths, and both are restored: acting on the target
-    alone deletes it and leaves the source's staged deletion behind. A path counts as
-    discardable when git's own status names it — either column of a staged change: an index
-    dump would misread a staged deletion (gone from the index, still in HEAD) as untracked
-    and refuse a restore git handles fine.
+    A path may name a directory: every tracked change under it is restored, and a new file
+    under it is kept (only unstaged) like any other new file. A path HEAD has never seen —
+    untracked, staged but never committed ('A'), or a copy — is a NEW file: discarding never
+    deletes it. ``git restore --source=HEAD`` would, and exits 0 while doing it, so those
+    paths are filtered out before the call: they are only unstaged (when they were staged)
+    and come back in ``skipped``, so one new file picked next to real edits cannot block the
+    rest or disappear. A selected rename row carries two paths, and both are restored:
+    acting on the target alone deletes it and leaves the source's staged deletion behind.
+    A path counts as discardable when git's own status names it — either column of a staged
+    change: an index dump would misread a staged deletion (gone from the index, still in
+    HEAD) as untracked and refuse a restore git handles fine.
 
     ``discarded`` lists the paths that are clean once this returns, so a restore that did
     nothing (no commit yet to restore from) reports ``discarded: []`` with the path in
@@ -994,32 +1020,47 @@ def _discard(top: str, paths: list[str]) -> dict:
     _guard_paths(paths)
     entries = _dirty(top)
     known = {p for entry in entries for p in (entry["path"], entry.get("from", "")) if p}
-    untracked = {entry["path"] for entry in entries if entry["code"] == "??"}
+    # A selected path may name a directory (``git_commit`` takes one), so the status entries
+    # it covers are expanded first. Matching whole paths alone made a discarded directory a
+    # silent no-op: ``sub`` is never a file status names, so nothing was restored and the
+    # call still answered ok.
+    selected = [entry for entry in entries
+                if entry["code"] != "!!"
+                and any(_in_scope(entry["path"], [p]) for p in paths)]
+    untracked = {entry["path"] for entry in selected if entry["code"] == "??"}
     # 'A' in either column is an added path (staged, or intent-to-add), 'C' a copy: never
     # committed, so nothing to restore from and nothing that may be deleted.
-    fresh = {entry["path"] for entry in entries
+    fresh = {entry["path"] for entry in selected
              if "A" in entry["code"][:2] or entry["code"][:1] == "C"}
-    rename_from = {entry["path"]: entry["from"] for entry in entries if entry.get("from")}
-    wanted = list(dict.fromkeys(w for p in paths for w in (p, rename_from.get(p)) if w))
+    rename_from = {entry["path"]: entry["from"] for entry in selected if entry.get("from")}
+    # Both sides of a rename travel together: restoring the target alone deletes it and
+    # leaves the source's staged deletion behind.
+    wanted = list(dict.fromkeys(w for entry in selected
+                                for w in (entry["path"], entry.get("from")) if w))
     stale = [p for p in wanted if p in fresh]                    # staged, never committed
     new_files = {p for p in wanted if p in untracked} | set(stale)
     tracked = [p for p in wanted if p in known and p not in new_files]
     if stale:  # unstage only: the file itself stays on disk, like an untracked one
-        _run(["restore", "--staged", "--", *stale], cwd=top, timeout=GIT_TIMEOUT["commit"])
+        _restore(top, ["restore", "--staged"], stale)
     if tracked:
         try:
-            _ok(top, "restore", "--source=HEAD", "--staged", "--worktree", "--", *tracked,
-                timeout=GIT_TIMEOUT["commit"])
+            _restore(top, ["restore", "--source=HEAD", "--staged", "--worktree"], tracked,
+                     strict=True)
         except GitOpsError:
             # No HEAD yet (a fresh `git init`): there is nothing to restore from. Unstage
             # what can be unstaged and let ``still_dirty`` report the rest — `git checkout
             # --` cannot help here, an unstaged path is no longer in the index and checkout
             # refuses it with "did not match any file(s) known to git".
-            _run(["restore", "--staged", "--", *tracked], cwd=top, timeout=GIT_TIMEOUT["commit"])
+            _restore(top, ["restore", "--staged"], tracked)
     dirty_after = {f["path"] for f in _dirty(top)}
+    # What stayed untouched: an input nothing in the status matched (a clean or misspelt
+    # path), then every new file the selection covers — reported per file, so a discarded
+    # directory names the files it kept instead of the directory itself.
+    skipped = [p for p in paths if not any(_in_scope(w, [p]) for w in known)]
+    skipped += [w for w in wanted if w in new_files]
     return {"path": top,
             "discarded": [p for p in tracked if p not in dirty_after],
-            "skipped": [p for p in paths if p not in set(tracked)],
+            "skipped": list(dict.fromkeys(skipped)),
             "still_dirty": [p for p in tracked if p in dirty_after]}
 
 

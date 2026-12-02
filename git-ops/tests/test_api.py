@@ -165,6 +165,27 @@ def main() -> int:
               and (fx.work / "api-untracked.txt").exists(), r)
         (fx.work / "api-untracked.txt").unlink()
 
+        # A selected directory expands to the files under it: the tracked changes restore,
+        # the new files stay on disk and are reported one by one (never as the directory).
+        fx.write(fx.work, "api-dir/tracked.txt", "v1\n")
+        r = client.post(f"{BASE}/commit", json={"repo": ".", "paths": ["api-dir/tracked.txt"],
+                                                "message": "feat(api): 增加目录用例",
+                                                "cwd": work}).json()
+        check("POST /commit inside a new directory", r.get("ok"), r)
+        fx.write(fx.work, "api-dir/tracked.txt", "v2\n")
+        fx.write(fx.work, "api-dir/new.txt", "n\n")
+        run("add", "api-dir/new.txt", cwd=fx.work, env=fx.env)
+        r = client.post(f"{BASE}/discard", json={"repo": ".", "paths": ["api-dir"],
+                                                 "cwd": work}).json()
+        check("POST /discard accepts a directory and restores its tracked changes",
+              r.get("ok") and r["data"]["discarded"] == ["api-dir/tracked.txt"]
+              and (fx.work / "api-dir/tracked.txt").read_text(encoding="utf-8") == "v1\n"
+              and r["data"]["still_dirty"] == [], r)
+        check("POST /discard keeps the new files under that directory",
+              r.get("ok") and r["data"]["skipped"] == ["api-dir/new.txt"]
+              and (fx.work / "api-dir/new.txt").exists(), r)
+        (fx.work / "api-dir/new.txt").unlink()
+
         # A staged-but-never-committed file is a NEW file too: the same call must leave it
         # on disk (unstaged) instead of deleting it.
         fx.write(fx.work, "api-staged-new.txt", "n\n")
@@ -183,7 +204,7 @@ def main() -> int:
         bridge = api._bridge()
         calls = []
         real_subprocess, real_exe, real_code = bridge.subprocess, bridge.tgit_exe, bridge.code_exe
-        real_winc = getattr(api, "_winc_exe")
+        real_winc = bridge.winc_exe
 
         class FakePopen:
             def __init__(self, args, **kwargs):

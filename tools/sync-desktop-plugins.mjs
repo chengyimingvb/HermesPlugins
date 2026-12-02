@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 /**
- * Sync each plugin's `desktop/` tree from this repo into the desktop app's
- * standalone plugin root (`<HERMES_HOME>/desktop-plugins/<id>/`), so ONE command
- * makes a repo edit live in the running app — the app watches the copy and
- * re-runs `register()` on save, no reload, no restart.
+ * Sync each plugin from this repo into the app: its `desktop/` tree to the
+ * standalone plugin root (`<HERMES_HOME>/desktop-plugins/<id>/`) and its Python
+ * half to the installed package (`<HERMES_HOME>/plugins/<id>/`), so ONE command
+ * makes a repo edit live — the app watches the desktop copy and re-runs
+ * `register()` on save, no reload, no restart.
  *
  * A symlink cannot replace this: the loader reads `<root>/<id>/plugin.js` while
  * the repo keeps the file at `<id>/desktop/plugin.js`.
@@ -12,6 +13,10 @@
  *   node tools/sync-desktop-plugins.mjs git-ops        # named plugins only
  *   node tools/sync-desktop-plugins.mjs --watch        # re-sync on save
  *   node tools/sync-desktop-plugins.mjs --home PATH    # non-default HERMES_HOME
+ *
+ * The Python half is only written where a package is already installed; the app
+ * re-copies `desktop/` out of that same folder (`source` in the app root's
+ * `.hermes-package.json`), which is why a backend edit has to land there too.
  *
  * Named plugins are copied in whether or not the app root already has them; the
  * no-name batch only refreshes plugins it finds there, so a stray run never
@@ -28,6 +33,8 @@ import { fileURLToPath } from 'node:url'
 const MARKER = '.hermes-package.json'
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const DEBOUNCE_MS = 120
+/** Never deployed: test fixtures and byte-code caches are not part of a package. */
+const PACKAGE_SKIP = new Set(['tests', '__pycache__', 'node_modules', '.git'])
 
 function parseArgs(argv) {
   let home = null
@@ -129,6 +136,45 @@ function syncOne(root, id) {
   return { written }
 }
 
+/**
+ * Copy the plugin's Python half (`__init__.py`, `plugin.yaml`, `dashboard/`,
+ * `desktop/`) over the installed package at `<HERMES_HOME>/plugins/<id>/`.
+ *
+ * The app re-copies `desktop/` out of exactly this folder — `source` in the app
+ * root's `.hermes-package.json` points at `<home>/plugins/<id>/desktop` — so a
+ * backend or manifest edit that never lands here is invisible to the running
+ * plugin. Returns the rewritten files, or null when no package is installed
+ * (nothing to update without inventing an install).
+ */
+function syncPackage(id) {
+  const to = path.join(home, 'plugins', id)
+
+  if (!fs.existsSync(to)) {
+    return null
+  }
+
+  const written = []
+
+  for (const file of walk(path.join(REPO, id))) {
+    if (file.split('/').some(part => PACKAGE_SKIP.has(part))) {
+      continue
+    }
+
+    const bytes = fs.readFileSync(path.join(REPO, id, file))
+    const target = path.join(to, file)
+
+    if (isFile(target) && fs.readFileSync(target).equals(bytes)) {
+      continue
+    }
+
+    fs.mkdirSync(path.dirname(target), { recursive: true })
+    fs.writeFileSync(target, bytes)
+    written.push(file)
+  }
+
+  return written
+}
+
 const { home, names, watch } = parseArgs(process.argv.slice(2))
 const ROOT = path.join(home, 'desktop-plugins')
 const install = names.length > 0
@@ -170,6 +216,17 @@ function run(id, install) {
             : 'already current'
       }`
     )
+
+    // The Python half: only where a package is installed, so a JS-only plugin says nothing.
+    const packaged = syncPackage(id)
+
+    if (packaged) {
+      console.log(
+        `${stamp()} ${id}: ${
+          packaged.length > 0 ? `package synced ${packaged.join(', ')}` : 'package already current'
+        }`
+      )
+    }
   } catch (error) {
     process.exitCode = 1
     console.error(`${stamp()} ${id}: ${error instanceof Error ? error.message : String(error)}`)

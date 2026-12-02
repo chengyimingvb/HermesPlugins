@@ -33,7 +33,7 @@ hermes plugins install chengyimingvb/HermesPlugins/turn-indicator --ref <commit-
   desktop/plugin.js  # 全部逻辑（单文件 ESM，仅 import @hermes/plugin-sdk / react）
   README.md
 tools/
-  sync-desktop-plugins.mjs   # 开发同步：仓库 → 桌面端插件根目录（见下）
+  sync-desktop-plugins.mjs   # 开发同步：仓库 → 桌面端根目录 + 已装插件的 Python 半边（见下）
   test-plugins.mjs           # 测试门：静态检查 + 用假时钟直接驱动已发布的逻辑
 ```
 
@@ -46,8 +46,13 @@ node tools/sync-desktop-plugins.mjs --watch           # 保存即同步（Ctrl-C
 node tools/sync-desktop-plugins.mjs --home <PATH>     # 非默认 HERMES_HOME
 ```
 
-把 `<id>/desktop/` 整棵树同步到 `<HERMES_HOME>/desktop-plugins/<id>/`，只改写有差异的文件并打印结果。
+把插件同步到装好的位置并只改写有差异的文件，两条腿一次到位：
+
+- `desktop/` → `<HERMES_HOME>/desktop-plugins/<id>/`（应用监听那份拷贝，`register()` 随即重跑）
+- Python 半边（`__init__.py` / `plugin.yaml` / `dashboard/`）→ `<HERMES_HOME>/plugins/<id>/`，仅在该包已安装时写；`tests/`、`__pycache__` 不部署
+
 应用自己监听那份拷贝，`register()` 随即重跑 —— 不用 Reload，不用重启。
+`desktop-plugins/<id>/` 带 `.hermes-package.json` 时归应用管（应用按 marker 里的 `source` 自己重拷），脚本会跳过这条腿并在输出里说明。
 
 - 不点名时只刷新**已存在**于桌面端根目录的插件，缺的打 `not installed`；要点名才会拷入，免得顺手装上没打算装的插件。
 - 拒绝同步带 `.hermes-package.json` 的目录：那是 `hermes plugins install` 托管的半边，应用会自己覆盖。
