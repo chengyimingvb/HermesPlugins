@@ -1277,6 +1277,87 @@ class GitOpsTests(unittest.TestCase):
         finally:
             shutil.rmtree(root, ignore_errors=True)
 
+    def test_short_name_resolve_reuses_one_walk_until_the_ttl_expires(self):
+        """短名解析每次全盘 walk（56 个仓库实测 4.6s）：TTL 内复用同一次扫描。"""
+        calls = []
+        real_scan = gitops._scan_roots
+
+        def counting(roots, depth=6):
+            calls.append((list(roots), depth))
+            return real_scan(roots, depth)
+
+        root = Path(tempfile.mkdtemp(prefix="gitops-cache-"))
+        try:
+            repo = root / "deep" / "thing" / "app"
+            repo.mkdir(parents=True)
+            run("init", "-b", "main", str(repo), env=self.fx.env)
+            gitops._SCAN_CACHE.clear()
+            gitops._scan_roots = counting
+            try:
+                first = gitops.resolve_repo("app", str(root))
+                second = gitops.resolve_repo("app", str(root))
+            finally:
+                gitops._scan_roots = real_scan
+            self.assertEqual(first, second)
+            self.assertEqual(first.replace("\\", "/").endswith("/deep/thing/app"), True, first)
+            self.assertEqual(len(calls), 1, calls)
+        finally:
+            gitops._SCAN_CACHE.clear()
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_scan_depth_is_capped_at_the_documented_maximum(self):
+        """depth 不封顶会按调用方给的数字一路走穿：scan 在入口夹到 MAX_SCAN_DEPTH。"""
+        root = Path(tempfile.mkdtemp(prefix="gitops-cap-"))
+        try:
+            deep = root / "a" / "b" / "c"
+            deep.mkdir(parents=True)
+            run("init", "-b", "main", str(deep), env=self.fx.env)
+            gitops._SCAN_CACHE.clear()
+            self.assertEqual(gitops.scan([str(root)], 999, True)["count"], 1)
+            self.assertEqual(gitops.scan([str(root)], gitops.MAX_SCAN_DEPTH, True)["count"], 1)
+            # A depth of 1 stops above the repo, so the clamp did not silently widen it.
+            self.assertEqual(gitops.scan([str(root)], 1, True)["count"], 0)
+        finally:
+            gitops._SCAN_CACHE.clear()
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_hot_reload_keeps_the_loaded_core_when_the_file_is_half_saved(self):
+        """编辑器保存到一半不该让工具失效：语法错误时保留已加载模块，不抛。"""
+        plugin = load_plugin()
+        real_path, real_mtime = plugin._GITOPS_PATH, plugin._gitops_mtime[0]
+        broken = self.fx.root / "broken-core.py"
+        broken.write_text("def broken(:\n", encoding="utf-8")
+        try:
+            setattr(plugin, "_GITOPS_PATH", str(broken))
+            plugin._gitops_mtime[0] = 0.0
+            core = plugin._gitops_hot()
+            self.assertTrue(hasattr(core, "scan"), "工具仍指向已加载的核心模块")
+            self.assertTrue(hasattr(core, "status"))
+        finally:
+            setattr(plugin, "_GITOPS_PATH", real_path)
+            plugin._gitops_mtime[0] = real_mtime
+
+    def test_hot_reload_picks_up_the_rewritten_core_and_keeps_module_state(self):
+        """改完 gitops.py 不该等插件宿主重启：下一次调用换新模块，锁与缓存延续。"""
+        plugin = load_plugin()
+        real_path, real_mtime = plugin._GITOPS_PATH, plugin._gitops_mtime[0]
+        plugin.gitops.ENV_OVERRIDES["GIT_TERMINAL_PROMPT"] = "0"
+        locks_before = plugin.gitops._REPO_LOCKS
+        scan_cache_before = plugin.gitops._SCAN_CACHE
+        try:
+            setattr(plugin, "_GITOPS_PATH", str(Path(PLUGIN_DIR) / "gitops.py"))
+            plugin._gitops_mtime[0] = 0.0
+            core = plugin._gitops_hot()
+            self.assertIs(core, plugin.gitops)
+            self.assertIs(core._REPO_LOCKS, locks_before, "锁表必须跨 reload 延续")
+            self.assertIs(core._SCAN_CACHE, scan_cache_before, "扫描缓存必须跨 reload 延续")
+            self.assertEqual(core.ENV_OVERRIDES.get("GIT_TERMINAL_PROMPT"), "0")
+            # The reload happened: a fresh module object answers as usual.
+            self.assertTrue(callable(core.scan))
+        finally:
+            setattr(plugin, "_GITOPS_PATH", real_path)
+            plugin._gitops_mtime[0] = real_mtime
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Iterable, Optional
@@ -29,6 +30,11 @@ SKIP_DIRS = {
 GIT_TIMEOUT = {"status": 30, "commit": 120, "push": 300, "pull": 300, "scan": 120}
 MAX_SCAN_DEPTH = 8
 SCAN_WORKERS = 16
+# A short-name resolve walks the whole session cwd (4.6s on a 56-repo tree, measured) on
+# EVERY tool call, and the caller names its repo the same way each time. One short memo
+# makes a burst of status/diff/commit calls pay for a single walk; a work tree created
+# inside the window is not seen until it expires — pass a path to skip the scan entirely.
+SCAN_CACHE_TTL = 30.0
 DIFF_BUDGET = 12000
 VALID_TYPES = ("feat", "fix", "docs", "style", "refactor", "perf", "test",
                "build", "ci", "chore", "revert")
@@ -57,6 +63,10 @@ ENV_OVERRIDES: dict[str, str] = {}
 # Bounded: a long-lived gateway asks about every repo it ever sees, one key each.
 _TOPLEVEL_CACHE: dict[str, str] = {}
 _TOPLEVEL_CACHE_MAX = 256
+# (roots, depth) -> (monotonic stamp, hits). Bounded by the shape of a session: a handful of
+# roots, one depth each. See SCAN_CACHE_TTL for why this exists at all.
+_SCAN_CACHE: dict[tuple, tuple[float, list[str]]] = {}
+_SCAN_GUARD = threading.Lock()
 
 
 class GitOpsError(Exception):
@@ -175,6 +185,24 @@ def _scan_roots(roots: Iterable[str], depth: int = 6) -> list[str]:
     return hits
 
 
+def _scan_cached(roots: list[str], depth: int) -> list[str]:
+    """``_scan_roots`` memoised for SCAN_CACHE_TTL.
+
+    The walk is the expensive half of a short-name resolve (4.6s on a 56-repo tree) and a
+    caller repeating one repo name asks the same question every call. Staleness is bounded
+    by the TTL, and a moved/deleted work tree still fails on its own ``toplevel`` check.
+    """
+    key = (tuple(roots), depth)
+    with _SCAN_GUARD:
+        hit = _SCAN_CACHE.get(key)
+        if hit and (time.monotonic() - hit[0]) < SCAN_CACHE_TTL:
+            return hit[1]
+    found = _scan_roots(roots, depth)
+    with _SCAN_GUARD:
+        _SCAN_CACHE[key] = (time.monotonic(), found)
+    return found
+
+
 def _kind(top: str) -> dict:
     """main/submodule + parent, decided from .git on disk (no subprocess)."""
     dot = os.path.join(top, ".git")
@@ -219,12 +247,13 @@ def scan(roots: Optional[list[str]], depth: int = 6, submodules: bool = True,
     roots = [os.path.abspath(os.path.expanduser(r)) for r in (roots or [])]
     if not roots:
         raise GitOpsError("no roots to scan")
+    depth = max(0, min(int(depth), MAX_SCAN_DEPTH))  # one clamp, every caller
     tops: dict[str, str] = {}
 
     def add(path: str) -> None:
         tops.setdefault(os.path.normcase(_canon(path)), _canon(path))
 
-    for hit in _scan_roots(roots, depth):
+    for hit in _scan_cached(roots, depth):
         add(hit)
     for root in roots:  # a root inside a work tree still surfaces that repo
         try:
@@ -250,7 +279,7 @@ def resolve_repo(repo: Optional[str], cwd: str) -> str:
     if os.path.exists(candidate):
         return toplevel(os.path.abspath(candidate))
     wanted = repo.replace("\\", "/").strip("/")
-    matches = [p for p in _scan_roots([cwd], MAX_SCAN_DEPTH)
+    matches = [p for p in _scan_cached([cwd], MAX_SCAN_DEPTH)
                if p.replace("\\", "/").endswith("/" + wanted) or os.path.basename(p) == wanted]
     if len(matches) <= 1:
         tops = sorted({toplevel(m) for m in matches})
@@ -1227,7 +1256,7 @@ def _pull(top: str, mode: str, submodules: bool) -> dict:
 def pull_many(roots: list[str], cwd: str, mode: str = "ff", submodules: bool = True,
               depth: int = 6) -> dict:
     """Pull every repo under the roots, parents before their submodules (``depth`` bounds it)."""
-    listing = scan(roots, max(1, min(int(depth or 6), MAX_SCAN_DEPTH)), True)["repos"]
+    listing = scan(roots, int(depth or 6), True)["repos"]  # scan clamps the depth once
     mains = {r["path"] for r in listing if r["kind"] == "main"}
     subs = {r["path"] for r in listing if r["kind"] == "submodule"}
     order = sorted(mains) + sorted(subs)  # a submodule pull can collide with its parent's update

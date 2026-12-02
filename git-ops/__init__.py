@@ -7,6 +7,7 @@ also steps into a selected submodule to commit its work before recording the git
 
 from __future__ import annotations
 
+import importlib
 import json
 import logging
 import os
@@ -14,6 +15,44 @@ import os
 from . import gitops
 
 logger = logging.getLogger(__name__)
+
+# ── hot reload ────────────────────────────────────────────────────────────
+# The dashboard half re-imports gitops.py per request (``plugin_api._load_gitops``); the
+# tools have to agree with it, or an edit is live in the pane while the plugin host keeps
+# calling the module it imported at start-up — until the host restarts. One stat per call;
+# the file is compiled before it is swapped in, so a half-saved buffer keeps working.
+_GITOPS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gitops.py")
+_gitops_mtime = [os.stat(_GITOPS_PATH).st_mtime if os.path.isfile(_GITOPS_PATH) else 0.0]
+# Module state a reload must not throw away: live repo locks, both caches, and the sandbox
+# hook tests and embedders use to point git at a throwaway config.
+_GITOPS_STATE = ("_REPO_LOCKS", "_LOCKS_GUARD", "_TOPLEVEL_CACHE", "_SCAN_CACHE",
+                 "_SCAN_GUARD", "ENV_OVERRIDES")
+
+
+def _gitops_hot():
+    """``gitops``, re-imported when gitops.py changed on disk."""
+    try:
+        mtime = os.stat(_GITOPS_PATH).st_mtime
+    except OSError:
+        return gitops
+    if mtime == _gitops_mtime[0]:
+        return gitops
+    _gitops_mtime[0] = mtime
+    try:
+        with open(_GITOPS_PATH, encoding="utf-8") as handle:
+            compile(handle.read(), _GITOPS_PATH, "exec")
+    except (OSError, SyntaxError) as exc:
+        logger.warning("git-ops: gitops.py not reloadable yet (%s); keeping the loaded module", exc)
+        return gitops
+    keep = {name: getattr(gitops, name) for name in _GITOPS_STATE if hasattr(gitops, name)}
+    try:
+        importlib.reload(gitops)
+    except Exception as exc:  # noqa: BLE001 - an import-time error must not disable the tools
+        logger.warning("git-ops: gitops.py reload failed (%s); keeping the loaded module", exc)
+    for name, value in keep.items():
+        setattr(gitops, name, value)
+    logger.info("git-ops: reloaded gitops.py")
+    return gitops
 
 # ── change notifications ─────────────────────────────────────────────────
 # The desktop pane acts on one repo at a time and polls its status with a backoff. An
@@ -67,7 +106,7 @@ def _broadcast(kind: str, payload: dict) -> None:
 
 def _notifying(ctx, kind: str, fn, *args, **kwargs) -> str:
     """``envelope`` for one mutating call, plus the change event when it succeeded."""
-    text = gitops.envelope(fn, *args, **kwargs)
+    text = _gitops_hot().envelope(fn, *args, **kwargs)
     try:
         answer = json.loads(text)
     except ValueError:
@@ -203,42 +242,50 @@ def register(ctx) -> None:
         return ctx.session_cwd()
 
     def h_repos(args, **_kw):
+        core = _gitops_hot()
         roots = args.get("roots") or [cwd()]
-        return gitops.envelope(gitops.scan, roots, int(args.get("depth") or 6),
-                               bool(args.get("submodules", True)))
+        return core.envelope(core.scan, roots, int(args.get("depth") or 6),
+                             bool(args.get("submodules", True)))
 
     def h_status(args, **_kw):
-        return gitops.envelope(gitops.status, args.get("repo") or ".", cwd())
+        core = _gitops_hot()
+        return core.envelope(core.status, args.get("repo") or ".", cwd())
 
     def h_diff(args, **_kw):
-        return gitops.envelope(gitops.text_diff, args.get("repo") or ".", args.get("paths") or [],
-                               cwd(), bool(args.get("staged", False)))
+        core = _gitops_hot()
+        return core.envelope(core.text_diff, args.get("repo") or ".", args.get("paths") or [],
+                             cwd(), bool(args.get("staged", False)))
 
     def h_log(args, **_kw):
-        return gitops.envelope(gitops.log, args.get("repo") or ".", int(args.get("limit") or 20),
-                               cwd())
+        core = _gitops_hot()
+        return core.envelope(core.log, args.get("repo") or ".", int(args.get("limit") or 20), cwd())
 
     def h_info(args, **_kw):
-        return gitops.envelope(gitops.commit_info, args.get("repo") or ".",
-                               args.get("paths") or [], cwd(), ctx.llm)
+        core = _gitops_hot()
+        return core.envelope(core.commit_info, args.get("repo") or ".", args.get("paths") or [],
+                             cwd(), ctx.llm)
 
     def h_commit(args, **_kw):
-        return _notifying(ctx, "commit", gitops.auto_commit, args.get("repo") or ".",
+        core = _gitops_hot()
+        return _notifying(ctx, "commit", core.auto_commit, args.get("repo") or ".",
                           args.get("paths") or [], args.get("message") or "", cwd(), ctx.llm)
 
     def h_push(args, **_kw):
-        return _notifying(ctx, "push", gitops.push, args.get("repo") or ".", cwd())
+        core = _gitops_hot()
+        return _notifying(ctx, "push", core.push, args.get("repo") or ".", cwd())
 
     def h_pull(args, **_kw):
+        core = _gitops_hot()
         mode = args.get("mode") or "ff"
         submodules = bool(args.get("submodules", True))
         if args.get("roots"):
-            return _notifying(ctx, "pull", gitops.pull_many, args["roots"], cwd(), mode,
+            return _notifying(ctx, "pull", core.pull_many, args["roots"], cwd(), mode,
                               submodules, int(args.get("depth") or 6))
-        return _notifying(ctx, "pull", gitops.pull, args.get("repo") or ".", cwd(), mode, submodules)
+        return _notifying(ctx, "pull", core.pull, args.get("repo") or ".", cwd(), mode, submodules)
 
     def h_discard(args, **_kw):
-        return _notifying(ctx, "discard", gitops.discard, args.get("repo") or ".",
+        core = _gitops_hot()
+        return _notifying(ctx, "discard", core.discard, args.get("repo") or ".",
                           args.get("paths") or [], cwd())
 
     handlers = {"git_repos": h_repos, "git_status": h_status, "git_diff": h_diff,
@@ -246,4 +293,5 @@ def register(ctx) -> None:
                 "git_push": h_push, "git_pull": h_pull, "git_discard": h_discard}
     for name, schema, emoji in _TOOLS:
         ctx.register_tool(name=name, toolset="git-ops", schema=schema,
-                          handler=handlers[name], check_fn=lambda: bool(gitops.GIT), emoji=emoji)
+                          handler=handlers[name], check_fn=lambda: bool(_gitops_hot().GIT),
+                          emoji=emoji)

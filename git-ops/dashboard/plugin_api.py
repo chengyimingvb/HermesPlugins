@@ -167,7 +167,8 @@ def pull(payload: dict = Body(...)) -> dict[str, Any]:
     submodules = bool(payload.get("submodules", True))
     cwd = _base(payload.get("cwd"))
     if payload.get("roots"):
-        depth = max(1, min(int(payload.get("depth") or 6), gitops.MAX_SCAN_DEPTH))
+        # scan() owns the clamp (MAX_SCAN_DEPTH); a second one here only drifted from it.
+        depth = int(payload.get("depth") or 6)
         return _envelope(gitops.pull_many, payload["roots"], cwd, mode, submodules, depth)
     return _envelope(gitops.pull, payload.get("repo") or ".", cwd, mode, submodules)
 
