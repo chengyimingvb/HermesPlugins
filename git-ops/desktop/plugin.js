@@ -413,6 +413,19 @@ function Row({ children, style }) {
 // in the app): the primary half runs the current default, the caret opens the alternates and
 // picking one makes it the new default. The SDK exports the parts (Button / DropdownMenu /
 // Codicon) but not the component, so this is that same shape built from them.
+// Core draws the caret as a second filled button (variant inherited, border-l seam). Here the
+// two halves stay the SAME fill at full strength — an earlier pass dimmed the caret with
+// `opacity-70`, and a half-transparent green over a dark pane reads as a washed-out smudge
+// (user: 「还是有点丑」), not as a designed grouping. Rank is carried by three cheaper signals
+// instead: one hairline seam, a gentler glyph, and a fixed narrow zone. Never re-add a
+// whole-button `opacity-*` here; dim the GLYPH (`text-primary-foreground/80`) when it must read
+// as secondary.
+// The seam is an inset hairline, not a border: the app's own divider vocabulary
+// (`shadow-[inset_-0.0625rem_0_0_color-mix(in_srgb,white_18%,transparent)]`, used by the right
+// sidebar edge) draws a crisp 1px highlight WITHOUT consuming layout width, so the zone stays
+// exactly `w-5` and the two halves never shift. A `border-l border-current/25` also works but
+// adds a px and reads chunkier at 100% DPI. Copy that class string verbatim — arbitrary values
+// are only real if the app build emitted them.
 const SHIP_ACTIONS = ['commit', 'commitPush', 'push']
 
 function ShipSplit({ value, busy, disabled, commitDisabled, onValueChange, onTrigger }) {
@@ -438,9 +451,9 @@ function ShipSplit({ value, busy, disabled, commitDisabled, onValueChange, onTri
         children: jsx(Button, {
           size: 'sm',
           'aria-label': t('button.more'),
-          className: 'shrink-0 rounded-l-none border-l border-current/25 px-2',
+          className: 'shrink-0 rounded-l-none w-5 px-0 text-primary-foreground/80 shadow-[inset_-0.0625rem_0_0_color-mix(in_srgb,white_18%,transparent)]',
           disabled,
-          children: jsx(Codicon, { name: 'chevron-down', size: '0.8rem' })
+          children: jsx(Codicon, { name: 'chevron-down', size: '0.7rem' })
         })
       }),
       jsx(DropdownMenuContent, {
