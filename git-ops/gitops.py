@@ -566,8 +566,10 @@ def _stage_gaps(top: str, paths: list[str], files: list[dict]) -> tuple[list[str
 
     A path missing from disk can still be stageable: an unstaged deletion (`rm file`) is in the
     index, and so is every file under a removed directory, so ``git add`` records the removal.
-    A deletion already staged (`git rm`) is in neither place and needs no add. Anything left is a
-    typo or an ignored path, and it is refused HERE so a caller can run this before writing.
+    A deletion already staged (`git rm`) has nothing left to add — whether the path is a file
+    status names or a directory those entries live under; both are recognised by the same scope
+    test, so a `git add` pathspec git would fatal on is never built. Anything left is a typo or
+    an ignored path, and it is refused HERE so a caller can run this before writing.
     Read-only: one ``ls-files`` probe, and only when a selected path is gone.
     """
     missing = [p for p in paths if not os.path.exists(os.path.join(top, p))]
@@ -578,10 +580,18 @@ def _stage_gaps(top: str, paths: list[str], files: list[dict]) -> tuple[list[str
     indexed = {p for p in _run(["ls-files", "-z", "--", *missing], cwd=top).stdout.split("\0") if p}
     gone = {p for p in missing if any(_in_scope(entry, [p]) for entry in indexed)}
     known = {p for entry in files for p in (entry["path"], entry.get("from", "")) if p}
-    unknown = [p for p in missing if p not in known and p not in gone]
+    # Scope, not exact membership: a selected directory whose files all carry a staged
+    # deletion is named by no status entry of its own (`d` vs `d/a.txt`).
+    unknown = [p for p in missing
+               if p not in gone and not any(_in_scope(entry, [p]) for entry in known)]
     if unknown:
         raise GitOpsError(f"path not present in work tree: {', '.join(unknown)}")
     return missing, gone
+
+
+def _addable(paths: list[str], missing: list[str], gone: set[str]) -> list[str]:
+    """The selected paths ``git add`` can act on: present, or a removal the index still holds."""
+    return [p for p in paths if p not in missing or p in gone]
 
 
 def _refuse_index_extras(top: str, paths: list[str], files: list[dict],
@@ -604,6 +614,19 @@ def _inside_submodule(top: str, path: str) -> bool:
     return any(normalised.startswith(sub.rstrip("/") + "/") for sub in _submodule_paths(top))
 
 
+def _add_refusal(top: str, paths: list[str], err: GitOpsError) -> GitOpsError:
+    """git's own "Pathspec ... is in submodule 'x'" names no way out; say the actionable one.
+
+    Every other add failure is returned untouched, so the caller can re-raise it as it came.
+    """
+    nested = [p for p in paths if _inside_submodule(top, p)]
+    if not nested:
+        return err
+    return GitOpsError(
+        "path is inside submodule " + ", ".join(nested) + ": select the submodule "
+        "directory itself (its gitlink), or commit inside the submodule first")
+
+
 def _stage(top: str, paths: list[str], files: Optional[list[dict]] = None) -> list[str]:
     """Add the named paths and prove the index holds the changes asked for and nothing else.
 
@@ -624,19 +647,15 @@ def _stage(top: str, paths: list[str], files: Optional[list[dict]] = None) -> li
     _guard_paths(paths)
     files = _dirty(top) if files is None else files
     missing, gone = _stage_gaps(top, paths, files)
-    addable = [p for p in paths if p not in missing or p in gone]
+    addable = _addable(paths, missing, gone)
     if addable:
         try:
             _ok(top, "add", "--", *addable)
-        except GitOpsError:
-            # git's own "Pathspec ... is in submodule 'x'" names no way out. Every path the
-            # caller can act on here is the gitlink itself, so say that instead.
-            nested = [p for p in addable if _inside_submodule(top, p)]
-            if not nested:
+        except GitOpsError as err:
+            refusal = _add_refusal(top, addable, err)
+            if refusal is err:
                 raise
-            raise GitOpsError(
-                "path is inside submodule " + ", ".join(nested) + ": select the submodule "
-                "directory itself (its gitlink), or commit inside the submodule first")
+            raise refusal from err
     staged = _staged_paths(top)
     if not staged:
         dirty_subs = sorted({entry["path"] for entry in files
@@ -663,6 +682,27 @@ def _stage(top: str, paths: list[str], files: Optional[list[dict]] = None) -> li
             "selected paths carry a change the index does not hold: "
             + ", ".join(unstaged))
     return staged
+
+
+def _preflight(top: str, paths: list[str], files: list[dict]) -> None:
+    """Every parent-side refusal a commit can read up front — before it writes into a submodule.
+
+    An inner commit cannot be undone, so the refusals that would otherwise surface at ``_stage``
+    time (after those commits were made) are raised here: a missing path, an index holding
+    changes outside the selection, and a pathspec ``git add`` itself rejects — a path inside a
+    submodule, or an ignored file. The last one is a dry-run add: same pathspecs as the real
+    one, and it writes nothing.
+    """
+    missing, gone = _stage_gaps(top, paths, files)
+    _refuse_index_extras(top, paths, files)
+    addable = _addable(paths, missing, gone)
+    if not addable:
+        return
+    proc = _run(["add", "--dry-run", "--", *addable], cwd=top, timeout=GIT_TIMEOUT["commit"])
+    if proc.returncode != 0:
+        raise _add_refusal(top, addable,
+                           GitOpsError((proc.stderr or proc.stdout or "").strip()
+                                       or "git add failed"))
 
 
 def _gitlink_header(paths: list[str]) -> str:
@@ -763,9 +803,10 @@ def commit(repo: str, paths: list[str], message: str, cwd: str, llm=None) -> dic
 
     A selected submodule whose work tree is dirty is committed inside itself, then the parent
     records its new HEAD — a gitlink cannot hold that work. Every refusal that can be read up
-    front (a missing path, an index holding changes outside the selection, a submodule that is
-    detached or not its own repository) fires BEFORE the first inner commit, because that write
-    cannot be taken back. Each commit is described by its own diff: an inner commit carries the
+    front (a missing path, a pathspec `git add` would reject, an index holding changes outside
+    the selection, a submodule that is detached or not its own repository) fires BEFORE the first
+    inner commit, because that write cannot be taken back. Each commit is described by its own
+    diff: an inner commit carries the
     submodule's generated message (``_submodule_message``), never the caller's. ``message`` may
     be empty when ``llm`` can describe the selection; a selection made of gitlinks alone needs
     no description at all, because the formulaic pointer header replaces a GENERATED message.
@@ -805,12 +846,19 @@ def _commit_locked(top: str, paths: list[str], message: str, llm) -> dict:
     if plan:
         # Writing into a submodule cannot be undone, so every parent-side refusal that can be
         # read up front fires here — before the first inner commit, not after it.
-        _stage_gaps(top, paths, files)
-        _refuse_index_extras(top, paths, files)
+        _preflight(top, paths, files)
     submodules = _commit_submodules(plan, llm)
     if plan:
         files = _dirty(top)
-    staged = _stage(top, paths, files)
+    try:
+        staged = _stage(top, paths, files)
+    except GitOpsError as err:
+        # A preflight covers what git refuses on a pathspec; a hook, a lock taken by another
+        # process or a vanished file can still fail here. That must never hide what landed.
+        if not submodules:
+            raise
+        made = ", ".join(f"{entry['path']} {entry['short']}" for entry in submodules)
+        raise GitOpsError(f"{err} (already committed inside: {made})") from err
     header = message
     if not explicit and all(p in gitlinks for p in staged):
         # Auto-generated only: a pointer-only commit has no parent-side change to describe,
@@ -1195,6 +1243,43 @@ def _sync_submodules(top: str) -> Optional[dict]:
             "on_branch": sorted(p for p, b in branches.items() if b != "DETACHED")}
 
 
+# A tag force-moved on the remote makes `git fetch --tags` exit 1 ("would clobber existing
+# tag") AFTER the branch refs are updated: treating that as a failed pull stranded every repo
+# with a retagged release, on every later attempt, with git's output as the only reason.
+TAG_CONFLICT_RE = re.compile(r"\[rejected\]|would clobber", re.I)
+
+
+def _fetch(top: str, remote: Optional[str]) -> str:
+    """Fetch refs; return a warning when only the tags could not be updated.
+
+    ``--tags`` is what keeps local tags current, so it stays in the one call a healthy repo
+    makes. A refusal it causes is retried without it — the branch refs are already fetched by
+    then, and a stale tag must not fail the pull. That retry runs only on the tag signature:
+    a dead network must not cost two timeouts. A remote name containing a slash defeats the
+    first-segment guess, so any remaining failure still falls back to ``--all``.
+    """
+    scope = [remote] if remote else ["--all"]
+    proc = _run(["fetch", "--prune", "--tags", *scope], cwd=top, timeout=GIT_TIMEOUT["pull"])
+    if proc.returncode == 0:
+        return ""
+    failure = proc
+    text = (proc.stderr or proc.stdout or "").strip()
+    if TAG_CONFLICT_RE.search(text):
+        retry = _run(["fetch", "--prune", *scope], cwd=top, timeout=GIT_TIMEOUT["pull"])
+        if retry.returncode == 0:
+            line = next((ln.strip() for ln in text.splitlines() if TAG_CONFLICT_RE.search(ln)),
+                        "git fetch --tags failed")
+            return f"tags were not updated: {line}"
+        failure = retry
+    if remote:
+        # Widening is for a bad remote guess; it keeps no --tags so a tag can never sink it.
+        wide = _run(["fetch", "--prune", "--all"], cwd=top, timeout=GIT_TIMEOUT["pull"])
+        if wide.returncode == 0:
+            return ""
+        failure = wide
+    raise GitOpsError((failure.stderr or failure.stdout or "").strip() or "git fetch failed")
+
+
 def pull(repo: str, cwd: str, mode: str = "ff", submodules: bool = True) -> dict:
     top = resolve_repo(repo, cwd)
     if mode not in ("ff", "rebase"):
@@ -1210,14 +1295,7 @@ def _pull(top: str, mode: str, submodules: bool) -> dict:
     if not state["upstream"]:
         raise GitOpsError("no upstream for this branch; set one with 'git branch -u <remote>/<branch>'")
     remote = state["upstream"].split("/", 1)[0] if state["upstream"] else None
-    fetch = _run(["fetch", "--prune", "--tags", remote]
-                 if remote else ["fetch", "--all", "--prune", "--tags"],
-                 cwd=top, timeout=GIT_TIMEOUT["pull"])
-    if fetch.returncode != 0 and remote:
-        # A remote name containing a slash defeats the first-segment guess: fall back to all.
-        fetch = _run(["fetch", "--all", "--prune", "--tags"], cwd=top, timeout=GIT_TIMEOUT["pull"])
-    if fetch.returncode != 0:
-        raise GitOpsError((fetch.stderr or fetch.stdout).strip() or "git fetch failed")
+    warning = _fetch(top, remote)
     counts = _porcelain(top, untracked=False)  # ahead/behind/oid only: skip the untracked walk
     if counts["behind"] is None:
         # A fresh fetch left no branch.ab: @{u} is gone, i.e. the remote branch was deleted.
@@ -1228,10 +1306,13 @@ def _pull(top: str, mode: str, submodules: bool) -> dict:
     ahead, behind = counts["ahead"] or 0, counts["behind"]
     old = (counts["oid"] or _ok(top, "rev-parse", "HEAD").strip())[:7]
     if behind == 0:
-        return {"path": top, "branch": state["branch"], "pulled": 0, "old": old, "new": old,
-                "ahead": ahead, "behind": 0,
-                "submodules": _sync_submodules(top) if submodules else None,
-                "note": "already up to date"}
+        result = {"path": top, "branch": state["branch"], "pulled": 0, "old": old, "new": old,
+                  "ahead": ahead, "behind": 0,
+                  "submodules": _sync_submodules(top) if submodules else None,
+                  "note": "already up to date"}
+        if warning:
+            result["warning"] = warning
+        return result
     if ahead and behind and mode != "rebase":
         # Only an explicit rebase replays local commits; the default never rewrites history.
         raise GitOpsError(f"diverged: ahead {ahead}, behind {behind} — pass mode='rebase' to "
@@ -1248,9 +1329,12 @@ def _pull(top: str, mode: str, submodules: bool) -> dict:
                            or f"git {command[0]} failed after fetch") + advice)
     final = _porcelain(top, untracked=False)
     new = (final["oid"] or _ok(top, "rev-parse", "HEAD").strip())[:7]
-    return {"path": top, "branch": state["branch"], "pulled": behind, "old": old, "new": new,
-            "ahead": final["ahead"] or 0, "behind": final["behind"] or 0,
-            "submodules": _sync_submodules(top) if submodules else None}
+    result = {"path": top, "branch": state["branch"], "pulled": behind, "old": old, "new": new,
+              "ahead": final["ahead"] or 0, "behind": final["behind"] or 0,
+              "submodules": _sync_submodules(top) if submodules else None}
+    if warning:
+        result["warning"] = warning
+    return result
 
 
 def pull_many(roots: list[str], cwd: str, mode: str = "ff", submodules: bool = True,

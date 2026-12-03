@@ -201,7 +201,8 @@ _TOOLS = [
         "description": "Fetch, then fast-forward (default) or rebase the current branch, then sync "
                        "submodule URLs and initialise missing/detached submodules. A submodule "
                        "checked out on a branch stays on it. A diverged branch is refused unless "
-                       "mode='rebase', which replays the local commits onto the upstream.",
+                       "mode='rebase', which replays the local commits onto the upstream. A tag "
+                       "force-moved on the remote is reported in 'warning' and never fails the pull.",
         "parameters": {"type": "object", "properties": {
             "repo": _REPO,
             "roots": {"type": "array", "items": {"type": "string"},

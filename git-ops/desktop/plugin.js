@@ -1068,7 +1068,9 @@ function GitPane() {
   const doPull = useCallback(async () => {
     if (!repo) return
     const data = await run('pull', '/pull', { repo, cwd: base, submodules: true },
-      (d) => (d.pulled ? t('toast.pulled', d.pulled, d.old, d.new) : t('toast.upToDate')))
+      // A stale tag is not a failure: it rides on the toast instead of blocking the pull.
+      (d) => (d.pulled ? t('toast.pulled', d.pulled, d.old, d.new) : t('toast.upToDate'))
+        + (d.warning ? ` · ${d.warning}` : ''))
     if (data) await refresh(repo, base)
   }, [repo, base, run, t, refresh])
 

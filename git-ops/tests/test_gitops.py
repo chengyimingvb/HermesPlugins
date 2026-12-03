@@ -432,6 +432,35 @@ class GitOpsTests(unittest.TestCase):
         self.assertEqual(result["files"], ["gone.txt"])
         self.assertEqual(run("ls-files", "--", "gone.txt", cwd=self.fx.work).stdout.strip(), "")
 
+    def test_commit_a_directory_whose_deletion_is_staged(self):
+        """`git rm -r dir` 之后传目录路径也要能提交：status 只列目录下的文件，目录本身不是条目。"""
+        root = Path(tempfile.mkdtemp(prefix="gitops-staged-dir-"))
+        try:
+            env = self.fx.env
+            repo = root / "repo"
+            run("init", "-b", "main", str(repo), env=env)
+            (repo / "d" / "n").mkdir(parents=True)
+            (repo / "d" / "a.txt").write_text("a\n", encoding="utf-8")
+            (repo / "d" / "n" / "b.txt").write_text("b\n", encoding="utf-8")
+            (repo / "e").mkdir()
+            (repo / "e" / "c.txt").write_text("c\n", encoding="utf-8")
+            run("add", "-A", cwd=repo, env=env)
+            run("commit", "-m", "feat: seed", cwd=repo, env=env)
+
+            run("rm", "-r", "-q", "d", cwd=repo, env=env)  # the deletion is staged
+            first = gitops.commit(".", ["d"], "chore: 删除 d 目录", str(repo))
+            self.assertEqual(sorted(first["files"]), ["d/a.txt", "d/n/b.txt"], first)
+            # git's own trailing-slash spelling selects the same directory.
+            run("rm", "-r", "-q", "e", cwd=repo, env=env)
+            second = gitops.commit(".", ["e/"], "chore: 删除 e 目录", str(repo))
+            self.assertEqual(second["files"], ["e/c.txt"], second)
+            landed = run("show", "--name-status", "--format=", "HEAD", cwd=repo, env=env).stdout
+            self.assertIn("D\te/c.txt", landed)
+            # Nothing left behind: neither a live pathspec error nor an unstaged deletion.
+            self.assertEqual(run("status", "--porcelain", cwd=repo, env=env).stdout.strip(), "")
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
     def test_commit_unstaged_deletion(self):
         """工作区里直接删掉的文件（未暂存）也要能提交：索引里还有它，git add 暂存这次删除。"""
         self.fx.write(self.fx.work, "deep/rm-me.txt", "r\n")
@@ -633,6 +662,33 @@ class GitOpsTests(unittest.TestCase):
         self.assertEqual(run("rev-parse", "HEAD", cwd=sub, env=self.fx.env).stdout.strip(),
                          sub_before)
         self.assertIn("M", run("status", "--porcelain", cwd=sub, env=self.fx.env).stdout)
+
+    def test_an_add_error_is_refused_before_writing_into_a_submodule(self):
+        """只有 git add 自己才会拒的路径（子模块内部、被 ignore 的文件）也必须在第一次
+        内部提交之前拒绝：否则子模块留下一个父仓库不记录的提交。"""
+        probe = self.fx._clone(self.fx.origin, "two-step-add-refusal")
+        run("submodule", "update", "--init", "--recursive", cwd=probe, env=self.fx.env)
+        sub = probe / "subs" / "lib"
+        run("checkout", "-B", "main", cwd=sub, env=self.fx.env)
+        self.fx.write(sub, "sub.txt", "refused early\n")
+        (probe / ".gitignore").write_text("*.log\n", encoding="utf-8")
+        run("add", ".gitignore", cwd=probe, env=self.fx.env)
+        run("commit", "-m", "chore: ignore logs", cwd=probe, env=self.fx.env)
+        (probe / "trace.log").write_text("x\n", encoding="utf-8")
+
+        before = run("rev-parse", "HEAD", cwd=sub, env=self.fx.env).stdout.strip()
+        for paths, expected in ((["subs/lib", "subs/lib/sub.txt"], "inside submodule"),
+                                (["subs/lib", "trace.log"], "ignored")):
+            with self.assertRaises(gitops.GitOpsError) as ctx:
+                gitops.commit(".", paths, "feat(ui): 子模块内的改动", str(probe))
+            self.assertIn(expected, str(ctx.exception), paths)
+            # The refusal came before the first write: the submodule HEAD did not move...
+            self.assertEqual(run("rev-parse", "HEAD", cwd=sub, env=self.fx.env).stdout.strip(),
+                             before, paths)
+            self.assertIn("M", run("status", "--porcelain", cwd=sub, env=self.fx.env).stdout)
+        # ...and the parent index stayed empty, so nothing half-staged is left behind either.
+        self.assertEqual(run("diff", "--cached", "--name-only", cwd=probe,
+                             env=self.fx.env).stdout.strip(), "")
 
     def test_gitlink_header_names_one_submodule_and_counts_many(self):
         """指针消息：单个用名字，多个只报数量，不能出现「个子模块 子模块指针」。"""
@@ -1250,6 +1306,45 @@ class GitOpsTests(unittest.TestCase):
                 gitops.pull(".", str(work))
             self.assertIn("no longer exists", str(ctx.exception))
             self.assertIn("origin/side", str(ctx.exception))
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_pull_survives_a_force_moved_tag(self):
+        """远端 tag 被强移后 `fetch --tags` 退出 1：分支已更新，pull 不能因此永久失败。"""
+        root = Path(tempfile.mkdtemp(prefix="gitops-retag-"))
+        try:
+            env = self.fx.env
+            bare, one, two = root / "o.git", root / "one", root / "two"
+            run("init", "--bare", "-b", "main", str(bare), env=env)
+            run("clone", str(bare), str(one), env=env)
+            (one / "a.txt").write_text("a\n", encoding="utf-8")
+            run("add", "a.txt", cwd=one, env=env)
+            run("commit", "-m", "feat: a", cwd=one, env=env)
+            run("tag", "-a", "v1", "-m", "v1", cwd=one, env=env)
+            run("push", "-u", "origin", "main", "--tags", cwd=one, env=env)
+            run("clone", str(bare), str(two), env=env)  # carries v1 at its old commit
+            old_tag = run("rev-parse", "v1", cwd=two, env=env).stdout.strip()
+            (one / "b.txt").write_text("b\n", encoding="utf-8")
+            run("add", "b.txt", cwd=one, env=env)
+            run("commit", "-m", "feat: b", cwd=one, env=env)
+            run("tag", "-f", "-a", "v1", "-m", "v1 moved", cwd=one, env=env)
+            run("push", "-f", "origin", "refs/tags/v1", cwd=one, env=env)
+            run("push", cwd=one, env=env)
+            head = run("rev-parse", "HEAD", cwd=one, env=env).stdout.strip()
+
+            out = gitops.pull(".", str(two))
+            self.assertEqual(out["pulled"], 1, out)
+            self.assertEqual(run("rev-parse", "HEAD", cwd=two, env=env).stdout.strip(), head, out)
+            self.assertIn("tags were not updated", out.get("warning", ""), out)
+            self.assertIn("v1", out["warning"], out)
+            # Reported stale, never silently rewritten under the user.
+            self.assertEqual(run("rev-parse", "v1", cwd=two, env=env).stdout.strip(), old_tag)
+
+            # The conflict is permanent: the next pull has nothing to fetch, still no failure.
+            again = gitops.pull(".", str(two))
+            self.assertEqual(again["pulled"], 0, again)
+            self.assertEqual(again["note"], "already up to date", again)
+            self.assertIn("tags were not updated", again.get("warning", ""), again)
         finally:
             shutil.rmtree(root, ignore_errors=True)
 
