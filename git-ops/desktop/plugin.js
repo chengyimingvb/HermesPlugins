@@ -2,8 +2,9 @@
 // Plain ESM, no JSX: UI is built with jsx()/jsxs() from react/jsx-runtime.
 
 import {
-  atom, host, useValue, usePluginI18n, Button, Textarea, Input,
-  Dialog, DialogContent, DialogHeader, DialogTitle, writeClipboardText
+  atom, host, useValue, usePluginI18n, Button, Textarea, Input, Codicon,
+  Dialog, DialogContent, DialogHeader, DialogTitle, writeClipboardText,
+  DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger
 } from '@hermes/plugin-sdk'
 import { jsx, jsxs } from 'react/jsx-runtime'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -195,7 +196,9 @@ const MESSAGES = {
       commit: '仅提交',
       committing: '提交中…',
       commitPush: '提交并推送',
+      push: '仅推送',
       pushing: '推送中…',
+      more: '更多操作',
       all: '全选',
       none: '清空',
       discard: '放弃修改',
@@ -270,7 +273,9 @@ const MESSAGES = {
       commit: 'Commit',
       committing: 'Committing…',
       commitPush: 'Commit & push',
+      push: 'Push only',
       pushing: 'Pushing…',
+      more: 'More actions',
       all: 'Select all',
       none: 'Clear',
       discard: 'Discard',
@@ -402,6 +407,58 @@ function CopyIcon() {
 
 function Row({ children, style }) {
   return jsx('div', { className: 'flex items-center gap-2', style, children })
+}
+
+// The native review pane ships this control as SplitButton (components/ui/split-button.tsx
+// in the app): the primary half runs the current default, the caret opens the alternates and
+// picking one makes it the new default. The SDK exports the parts (Button / DropdownMenu /
+// Codicon) but not the component, so this is that same shape built from them.
+const SHIP_ACTIONS = ['commit', 'commitPush', 'push']
+
+function ShipSplit({ value, busy, disabled, commitDisabled, onValueChange, onTrigger }) {
+  const t = usePluginI18n(ID)
+  const active = SHIP_ACTIONS.includes(value) ? value : 'commitPush'
+  const label = (id) => (id === 'commit' ? t('button.commit')
+    : id === 'push' ? t('button.push') : t('button.commitPush'))
+  const progress = busy === 'commit' ? t('button.committing')
+    : busy === 'push' ? t('button.pushing') : ''
+  // Push is repo-level: the only action that does not need a checked file.
+  const needsPicked = active !== 'push'
+  return jsxs('div', { className: 'flex min-w-0 flex-1', children: [
+    jsx(Button, {
+      size: 'sm',
+      className: 'min-w-0 flex-1 rounded-r-none',
+      disabled: disabled || (needsPicked && commitDisabled),
+      onClick: () => onTrigger(active),
+      children: jsx('span', { className: 'truncate', children: progress || label(active) })
+    }),
+    jsxs(DropdownMenu, { children: [
+      jsx(DropdownMenuTrigger, {
+        asChild: true,
+        children: jsx(Button, {
+          size: 'sm',
+          'aria-label': t('button.more'),
+          className: 'shrink-0 rounded-l-none border-l border-current/25 px-2',
+          disabled,
+          children: jsx(Codicon, { name: 'chevron-down', size: '0.8rem' })
+        })
+      }),
+      jsx(DropdownMenuContent, {
+        align: 'end',
+        className: 'min-w-44',
+        children: SHIP_ACTIONS.map((id) => jsxs(DropdownMenuItem, {
+          disabled: id !== 'push' && commitDisabled,
+          onSelect: () => { onValueChange(id); onTrigger(id) },
+          children: [
+            jsx('span', { className: 'flex-1 truncate', children: label(id) }),
+            id === active
+              ? jsx(Codicon, { name: 'check', size: '0.75rem', className: 'text-(--ui-text-tertiary)' })
+              : null
+          ]
+        }, id))
+      })
+    ] })
+  ] })
 }
 
 function DiffBody({ text }) {
@@ -644,6 +701,9 @@ function GitPane() {
   const [busy, setBusy] = useState('')
   const [diff, setDiff] = useState(null)
   const [confirmDiscard, setConfirmDiscard] = useState(false)
+  // Which commit action the split button runs. Deliberately NOT persisted: every mount starts
+  // on the everyday pair, and a one-off pick must not rewrite how the next session ships work.
+  const [shipDefault, setShipDefault] = useState('commitPush')
   // File search: list fetched once per repo, filtered in the client.
   const [searchOpen, setSearchOpen] = useState(false)
   const [searchTerm, setSearchTerm] = useState('')
@@ -977,6 +1037,15 @@ function GitPane() {
     return committed
   }, [repo, picked, message, base, run, t, refresh, toast])
 
+  // Push-only: the same push commit-and-push ends with, for work that is already committed.
+  const doPush = useCallback(async (refreshAfter = true) => {
+    if (!repo) return null
+    const pushed = await run('push', '/push', { repo, cwd: base },
+      (d) => (d.verified ? t('toast.pushed', d.short) : t('toast.pushUnverified', d.short, d.ahead_after)), true)
+    if (refreshAfter) await refresh(repo, base)
+    return pushed
+  }, [repo, base, run, t, refresh])
+
   const commitAndPush = useCallback(async () => {
     const committed = await doCommit(false)
     if (!committed) return
@@ -991,12 +1060,10 @@ function GitPane() {
         return
       }
     }
-    const pushed = await run('push', '/push', { repo, cwd: base },
-      (d) => (d.verified ? t('toast.pushed', d.short) : t('toast.pushUnverified', d.short, d.ahead_after)), true)
-    await refresh(repo, base)
+    const pushed = await doPush()
     // The push's poke never ran: the commit still needs its probe reported.
     if (!pushed) { pokeCodingBar(); toast(t('toast.committedNotPushed'), 'warning') }
-  }, [doCommit, repo, base, run, t, refresh, toast])
+  }, [doCommit, doPush, repo, base, run, t, refresh, toast])
 
   const doPull = useCallback(async () => {
     if (!repo) return
@@ -1156,16 +1223,22 @@ function GitPane() {
         // too dark next to the stroke-secondary borders around it.
         style: STROKE
       }),
-      jsxs('div', { className: 'grid shrink-0 grid-cols-3 gap-1', children: [
-        jsx(Button, { size: 'sm', variant: 'secondary', className: 'w-full',
+      jsxs('div', { className: 'flex shrink-0 gap-1', children: [
+        jsx(Button, { size: 'sm', variant: 'secondary', className: 'min-w-0 flex-1',
           disabled: disabled || !picked.length, onClick: generate,
           children: busy === 'info' ? t('button.generating') : t('button.generate') }),
-        jsx(Button, { size: 'sm', variant: 'secondary', className: 'w-full',
-          disabled: disabled || !picked.length, onClick: () => { void doCommit() },
-          children: busy === 'commit' ? t('button.committing') : t('button.commit') }),
-        jsx(Button, { size: 'sm', className: 'w-full',
-          disabled: disabled || !picked.length, onClick: commitAndPush,
-          children: busy === 'push' ? t('button.pushing') : t('button.commitPush') })
+        jsx(ShipSplit, {
+          value: shipDefault,
+          busy,
+          disabled,
+          commitDisabled: !picked.length,
+          onValueChange: setShipDefault,
+          onTrigger: (id) => {
+            if (id === 'commit') void doCommit()
+            else if (id === 'push') void doPush()
+            else void commitAndPush()
+          }
+        })
       ] }),
       jsxs('div', { className: 'grid shrink-0 grid-cols-3 gap-1', children: [
         jsx(Button, { size: 'sm', variant: 'secondary', className: 'w-full',
