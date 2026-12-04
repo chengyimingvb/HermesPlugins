@@ -18,8 +18,13 @@ let store = null
 
 const ID = 'git-ops'
 // The backend emits one of these after every mutating tool call (commit / push / pull /
-// discard), so the pane refreshes on the change instead of waiting out its poll backoff.
-const GIT_EVENTS = ['commit', 'push', 'pull', 'discard']
+// discard / operation), so the pane refreshes on the change instead of waiting out its poll
+// backoff.
+const GIT_EVENTS = ['commit', 'push', 'pull', 'discard', 'operation']
+// Mirrors gitops.BLOCKING_OPERATIONS: these own the repo until finished, so the pane has to
+// disable its mutations exactly where the backend refuses them. A bisect is reported by the
+// backend but never stops ordinary work, so it must not disable anything here.
+const BLOCKING_OPERATIONS = ['rebase', 'merge', 'cherry-pick', 'revert']
 // Last change this session was told about; the pane reads it with useValue and refreshes
 // when the count moves. `repo` is the resolved work-tree root the backend acted on.
 const $gitChange = atom({ seq: 0, kind: '', repo: '' })
@@ -65,7 +70,9 @@ const PREF_DEFAULTS = { ignoreSuffixes: '.meta', pollSeconds: 5, scanDepth: 6 }
 const POLL_MIN_S = 2
 const POLL_MAX_S = 120
 const DEPTH_MIN = 1
-const DEPTH_MAX = 12
+// Mirrors gitops.MAX_SCAN_DEPTH, which clamps every scan server-side: a larger box here
+// only let a user pick a number the core silently ignored. A test asserts the two agree.
+const DEPTH_MAX = 8
 
 const clampInt = (value, min, max, fallback) => {
   const n = Math.round(Number(value))
@@ -207,6 +214,8 @@ const MESSAGES = {
       pulling: '拉取中…',
       cancel: '取消',
       confirmDiscard: '确认放弃',
+      opContinue: '继续',
+      opAbort: '中止',
       reset: '恢复默认',
       save: '保存'
     },
@@ -215,6 +224,17 @@ const MESSAGES = {
       title: '放弃修改？',
       body: (n, fresh) => `将把 ${n} 个已跟踪文件的索引与工作区还原到 HEAD，不可撤销。`
         + (fresh ? `另有 ${fresh} 个未提交的新文件不会被删除。` : '')
+    },
+    // A conflicted pull/merge leaves the repo mid-operation: everything else is refused
+    // until it is finished, so the pane says which one and offers the two ways out.
+    operation: {
+      inProgress: (what) => `${what}未完成，其他操作已暂停`,
+      hint: '解决冲突并暂存后点「继续」，或直接「中止」回到操作前',
+      rebase: '变基',
+      merge: '合并',
+      'cherry-pick': '拣选',
+      revert: '回退',
+      bisect: '二分'
     },
     toast: {
       generated: (header, truncated) => `生成 ${header}${truncated ? '（diff 已截断）' : ''}`,
@@ -231,6 +251,8 @@ const MESSAGES = {
       failed: (m) => `失败: ${m}`,
       filesFailed: (m) => `加载文件列表失败: ${m}`,
       openFailed: (m) => `无法用编辑器打开: ${m}`,
+      opContinued: (what) => `${what}已收尾`,
+      opAborted: (what) => `已中止${what}`,
       prefsSaved: '设置已保存'
     },
     settings: {
@@ -284,6 +306,8 @@ const MESSAGES = {
       pulling: 'Pulling…',
       cancel: 'Cancel',
       confirmDiscard: 'Discard',
+      opContinue: 'Continue',
+      opAbort: 'Abort',
       reset: 'Defaults',
       save: 'Save'
     },
@@ -292,6 +316,15 @@ const MESSAGES = {
       title: 'Discard changes?',
       body: (n, fresh) => `Index and work tree of ${n} tracked files go back to HEAD. Irreversible.`
         + (fresh ? ` ${fresh} uncommitted new file(s) are not deleted.` : '')
+    },
+    operation: {
+      inProgress: (what) => `${what} in progress — other actions are paused`,
+      hint: 'Resolve and stage the conflicts, then continue — or abort',
+      rebase: 'Rebase',
+      merge: 'Merge',
+      'cherry-pick': 'Cherry-pick',
+      revert: 'Revert',
+      bisect: 'Bisect'
     },
     toast: {
       generated: (header, truncated) => `Generated ${header}${truncated ? ' (diff truncated)' : ''}`,
@@ -308,6 +341,8 @@ const MESSAGES = {
       failed: (m) => `Failed: ${m}`,
       filesFailed: (m) => `Cannot load the file list: ${m}`,
       openFailed: (m) => `Cannot open it in the editor: ${m}`,
+      opContinued: (what) => `${what} finished`,
+      opAborted: (what) => `${what} aborted`,
       prefsSaved: 'Settings saved'
     },
     settings: {
@@ -920,10 +955,10 @@ function GitPane() {
     return () => { cancelled = true; if (cancelTimer) cancelTimer() }
   }, [repo, base, busy, pollMs, refresh])
 
-  // Event-driven refresh: the agent's own git_commit / git_push / git_pull / git_discard
-  // tool calls push plugin.git-ops.<kind> to this session (`change` above). Only the seq
-  // matters — an event for another repo (or from another session, which ctx.onEvent already
-  // filtered) is skipped, and a replayed frame from a reconnect never fires here.
+  // Event-driven refresh: the agent's own git_commit / git_push / git_pull / git_discard /
+  // git_operation tool calls push plugin.git-ops.<kind> to this session (`change` above). Only
+  // the seq matters — an event for another repo (or from another session, which ctx.onEvent
+  // already filtered) is skipped, and a replayed frame from a reconnect never fires here.
   useEffect(() => {
     if (!change.seq || !repo) return
     if (change.repo && normPath(change.repo) !== normPath(repo)) return
@@ -1095,9 +1130,23 @@ function GitPane() {
     if (data) await refresh(repo, base)
   }, [repo, picked, base, run, t, refresh])
 
+  // The only mutations a repo mid-operation accepts: finish the rebase/merge, or give up on
+  // it. `continue` needs the conflicts resolved and staged — the backend names what is left.
+  const finishOperation = useCallback(async (action) => {
+    if (!repo) return
+    const data = await run('operation', '/operation', { repo, action, cwd: base },
+      (d) => t(action === 'abort' ? 'toast.opAborted' : 'toast.opContinued',
+        t(`operation.${d.operation}`)), true)
+    if (data) await refresh(repo, base)
+  }, [repo, base, run, t, refresh])
+
   const files = (status && status.files) || []
   const repoReady = Boolean(repo) && repos.some((r) => r.path === repo)
-  const disabled = !repoReady || Boolean(busy)
+  // An unfinished rebase/merge owns the repo: the backend refuses commit/push/pull/discard
+  // until git_operation finishes it, so the buttons say so instead of failing on click.
+  const running = (status && status.operation) || ''
+  const pending = BLOCKING_OPERATIONS.includes(running) ? running : ''
+  const disabled = !repoReady || Boolean(busy) || Boolean(pending)
   const allPicked = files.length > 0 && picked.length === files.length
   // Discard is per-file, never all-or-nothing: the backend keeps every new file (untracked,
   // or staged and never committed) and says how many, so the confirm dialog counts the same
@@ -1218,6 +1267,26 @@ function GitPane() {
             })
           : jsx('div', { className: 'px-1.5 py-1 text-xs', style: MUTED, children: t('git.noRepo') })
       }),
+      // The operation banner sits between the repo list and its files: the conflicts it
+      // talks about are in that list, and every mutation button below is disabled because
+      // of it.
+      pending
+        ? jsxs('div', {
+            className: 'flex shrink-0 items-center gap-1 rounded border px-1.5 py-1 text-xs',
+            style: { ...STROKE, color: 'var(--ui-orange)' },
+            title: t('operation.hint'),
+            children: [
+              jsx('span', { className: 'min-w-0 flex-1 truncate',
+                children: t('operation.inProgress', t(`operation.${pending}`)) }),
+              jsx(Button, { size: 'sm', disabled: Boolean(busy),
+                onClick: () => void finishOperation('continue'),
+                children: t('button.opContinue') }),
+              jsx(Button, { size: 'sm', variant: 'secondary', disabled: Boolean(busy),
+                onClick: () => void finishOperation('abort'),
+                children: t('button.opAbort') })
+            ]
+          })
+        : null,
       files.length
         ? jsx(FileList, { files, picked, onPick, onOpen: openItem })
         : jsx('div', {

@@ -1,8 +1,11 @@
 """git-ops — deterministic git tools for Hermes.
 
-Nine tools, one repo per call. Discovery (`git_repos`) lists every work tree under a
+Ten tools, one repo per call. Discovery (`git_repos`) lists every work tree under a
 root including submodules; commit/push/pull/discard act on the repo you name — a commit
-also steps into a selected submodule to commit its work before recording the gitlink.
+also steps into a selected submodule to commit its work before recording the gitlink, and
+a push sends a selected submodule's commits before the parent's gitlink. `git_operation`
+finishes what a conflicted pull or merge left in flight; every other verb refuses while
+an operation is unfinished.
 """
 
 from __future__ import annotations
@@ -62,7 +65,8 @@ def _gitops_hot():
 # ``ctx.onEvent`` and refreshes at once. Fire-and-forget: no viewer, no authority or a
 # dead socket is never a tool failure.
 
-_EVENT_KEYS = ("sha", "short", "header", "branch", "upstream", "pulled", "status", "scanned")
+_EVENT_KEYS = ("sha", "short", "header", "branch", "upstream", "pulled", "status", "scanned",
+               "operation", "action")
 
 
 def _session_id() -> str:
@@ -218,6 +222,19 @@ _TOOLS = [
                       "description": "Batch mode: how deep below each root to look (default 6, max 8)."},
         }},
     }, "⬇️"),
+    ("git_operation", {
+        "name": "git_operation",
+        "description": "Finish the operation a conflicted pull or merge left in flight. action='continue' "
+                       "requires the conflicts already resolved and staged (git add) — unresolved paths "
+                       "are refused by name; 'abort' restores the branch as it was before the operation; "
+                       "'skip' drops the single commit being replayed (rebase/cherry-pick/revert only). "
+                       "Until it is finished, git_commit / git_push / git_pull / git_discard all refuse.",
+        "parameters": {"type": "object", "properties": {
+            "repo": _REPO,
+            "action": {"type": "string", "enum": ["continue", "abort", "skip"],
+                       "description": "How to finish the operation."},
+        }, "required": ["action"]},
+    }, "🩹"),
     ("git_discard", {
         "name": "git_discard",
         "description": "Throw away work-tree changes for explicit tracked paths (index and work tree "
@@ -289,9 +306,15 @@ def register(ctx) -> None:
         return _notifying(ctx, "discard", core.discard, args.get("repo") or ".",
                           args.get("paths") or [], cwd())
 
+    def h_operation(args, **_kw):
+        core = _gitops_hot()
+        return _notifying(ctx, "operation", core.git_operation, args.get("repo") or ".",
+                          args.get("action") or "", cwd())
+
     handlers = {"git_repos": h_repos, "git_status": h_status, "git_diff": h_diff,
                 "git_log": h_log, "git_commit_info": h_info, "git_commit": h_commit,
-                "git_push": h_push, "git_pull": h_pull, "git_discard": h_discard}
+                "git_push": h_push, "git_pull": h_pull, "git_discard": h_discard,
+                "git_operation": h_operation}
     for name, schema, emoji in _TOOLS:
         ctx.register_tool(name=name, toolset="git-ops", schema=schema,
                           handler=handlers[name], check_fn=lambda: bool(_gitops_hot().GIT),

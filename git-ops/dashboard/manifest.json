@@ -1,7 +1,7 @@
 {
   "name": "git-ops",
   "label": "Git Ops",
-  "description": "Repo discovery, status, diffs, generated commit messages, commit, push, pull and discard — backed by the git-ops agent plugin.",
-  "version": "0.9.5",
+  "description": "Repo discovery, status, diffs, generated commit messages, commit, push, pull, discard and finishing a conflicted operation — backed by the git-ops agent plugin.",
+  "version": "0.11.0",
   "api": "plugin_api.py"
 }

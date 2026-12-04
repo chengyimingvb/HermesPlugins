@@ -1017,7 +1017,7 @@ class GitOpsTests(unittest.TestCase):
         plugin.register(FakeCtx())
         self.assertEqual(sorted(calls), sorted([
             "git_repos", "git_status", "git_diff", "git_log", "git_commit_info",
-            "git_commit", "git_push", "git_pull", "git_discard"]))
+            "git_commit", "git_push", "git_pull", "git_operation", "git_discard"]))
         for name, kwargs in calls.items():
             self.assertEqual(kwargs["schema"]["name"], name)
             self.assertEqual(kwargs["toolset"], "git-ops")
@@ -1415,6 +1415,139 @@ class GitOpsTests(unittest.TestCase):
         finally:
             gitops._SCAN_CACHE.clear()
             shutil.rmtree(root, ignore_errors=True)
+
+    def test_conflicted_rebase_is_named_and_blocks_every_verb(self):
+        """rebase 冲突后 status 报 operation，四个写动词一律拒绝；abort 把分支复原。"""
+        origin = self.fx._bare("conflict-origin.git")
+        one = self.fx._clone(origin, "conflict-one")
+        self.fx.write(one, "f.txt", "a\nb\n")
+        run("add", "f.txt", cwd=one, env=self.fx.env)
+        run("commit", "-m", "feat: seed", cwd=one, env=self.fx.env)
+        run("push", "-u", "origin", "main", cwd=one, env=self.fx.env)
+        two = self.fx._clone(origin, "conflict-two")
+        self.fx.write(one, "f.txt", "a\nREMOTE\n")
+        run("commit", "-am", "feat: remote 改写", cwd=one, env=self.fx.env)
+        run("push", cwd=one, env=self.fx.env)
+        self.fx.write(two, "f.txt", "a\nLOCAL\n")
+        gitops.commit(".", ["f.txt"], "feat: 本地改写", str(two))
+        with self.assertRaises(gitops.GitOpsError):
+            gitops.pull(".", str(two), "rebase")  # leaves the rebase half-done
+
+        self.assertEqual(gitops.status(".", str(two))["operation"], "rebase")
+        for verb in (lambda: gitops.commit(".", ["f.txt"], "feat: 冲突里提交", str(two)),
+                     lambda: gitops.push(".", str(two)),
+                     lambda: gitops.pull(".", str(two), "ff"),
+                     lambda: gitops.discard(".", ["f.txt"], str(two))):
+            with self.assertRaises(gitops.GitOpsError) as ctx:
+                verb()
+            self.assertIn("rebase in progress", str(ctx.exception))
+        # 半解的冲突不能被提交：continue 指出还差哪些路径。
+        with self.assertRaises(gitops.GitOpsError) as ctx:
+            gitops.git_operation(".", "continue", str(two))
+        self.assertIn("f.txt", str(ctx.exception))
+
+        aborted = gitops.git_operation(".", "abort", str(two))
+        self.assertTrue(aborted["done"], aborted)
+        self.assertEqual(aborted["operation"], "rebase")
+        self.assertEqual(gitops.status(".", str(two))["operation"], "")
+        self.assertEqual((two / "f.txt").read_text(encoding="utf-8").replace("\r\n", "\n"),
+                         "a\nLOCAL\n")
+        self.assertEqual(run("symbolic-ref", "--short", "HEAD", cwd=two,
+                             env=self.fx.env).stdout.strip(), "main")
+
+    def test_operation_continues_after_the_conflict_is_staged(self):
+        """冲突手工解决并 git add 之后，continue 把本地提交重放上去并收尾。"""
+        origin = self.fx._bare("continue-origin.git")
+        one = self.fx._clone(origin, "continue-one")
+        self.fx.write(one, "f.txt", "a\nb\n")
+        run("add", "f.txt", cwd=one, env=self.fx.env)
+        run("commit", "-m", "feat: seed", cwd=one, env=self.fx.env)
+        run("push", "-u", "origin", "main", cwd=one, env=self.fx.env)
+        two = self.fx._clone(origin, "continue-two")
+        self.fx.write(one, "f.txt", "a\nREMOTE\n")
+        run("commit", "-am", "feat: remote 改写", cwd=one, env=self.fx.env)
+        run("push", cwd=one, env=self.fx.env)
+        self.fx.write(two, "f.txt", "a\nLOCAL\n")
+        gitops.commit(".", ["f.txt"], "feat: 本地改写", str(two))
+        with self.assertRaises(gitops.GitOpsError):
+            gitops.pull(".", str(two), "rebase")
+
+        self.fx.write(two, "f.txt", "a\nBOTH\n")  # resolved by hand
+        run("add", "f.txt", cwd=two, env=self.fx.env)
+        done = gitops.git_operation(".", "continue", str(two))
+        self.assertTrue(done["done"], done)
+        self.assertEqual(done["branch"], "main")
+        self.assertEqual(gitops.status(".", str(two))["operation"], "")
+        subjects = run("log", "--format=%s", "-2", cwd=two, env=self.fx.env).stdout.splitlines()
+        self.assertEqual(subjects[0], "feat: 本地改写", subjects)
+        self.assertEqual(subjects[1], "feat: remote 改写", subjects)
+
+    def test_operation_with_nothing_in_flight_refuses(self):
+        """没有进行中的操作时 continue/abort 要明说，而不是跑一条空命令。"""
+        with self.assertRaises(gitops.GitOpsError) as ctx:
+            gitops.git_operation(".", "abort", str(self.fx.work))
+        self.assertIn("no operation in progress", str(ctx.exception))
+        with self.assertRaises(gitops.GitOpsError) as ctx:
+            gitops.git_operation(".", "explode", str(self.fx.work))
+        self.assertIn("action must be", str(ctx.exception))
+
+    def test_push_ships_an_ahead_submodule_before_the_parent(self):
+        """父仓库 push 之前先推子模块，否则 gitlink 指向远端没有的提交。"""
+        probe = self.fx._clone(self.fx.origin, "push-sub")
+        run("submodule", "update", "--init", "--recursive", cwd=probe, env=self.fx.env)
+        sub = probe / "subs" / "lib"
+        run("checkout", "-B", "main", cwd=sub, env=self.fx.env)
+        self.fx.write(sub, "inside.txt", "i\n")
+        gitops.commit(".", ["subs/lib"], "feat: 子模块改动", str(probe))
+
+        pushed = gitops.push(".", str(probe))
+        self.assertTrue(pushed["verified"], pushed)
+        entries = {entry["path"]: entry for entry in pushed.get("submodules", [])}
+        self.assertIn("subs/lib", entries, pushed)
+        self.assertTrue(entries["subs/lib"].get("verified"), entries)
+        # 父仓库 gitlink 指向的那个提交，确实已经在子模块自己的远端上。
+        head = run("rev-parse", "HEAD", cwd=sub, env=self.fx.env).stdout.strip()
+        on_remote = run("rev-parse", "main", cwd=self.fx.sub_origin, env=self.fx.env).stdout.strip()
+        self.assertEqual(on_remote, head)
+
+    def test_pane_depth_cap_matches_the_core(self):
+        """面板的扫描深度上限必须等于 MAX_SCAN_DEPTH：更大的数字只会被核心静默夹掉。"""
+        import re
+        js = (PLUGIN_DIR / "desktop" / "plugin.js").read_text(encoding="utf-8")
+        found = int(re.findall(r"^const DEPTH_MAX = (\d+)", js, re.M)[0])
+        self.assertEqual(found, gitops.MAX_SCAN_DEPTH)
+
+    def test_manifests_agree_on_the_version(self):
+        """plugin.yaml（插件宿主）与 manifest.json（面板列表）的版本号必须一致。"""
+        import json
+        import re
+        yaml_text = (PLUGIN_DIR / "plugin.yaml").read_text(encoding="utf-8")
+        version = re.findall(r"^version:\s*(\S+)\s*$", yaml_text, re.M)[0]
+        manifest = json.loads(
+            (PLUGIN_DIR / "dashboard" / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["version"], version)
+
+    def test_pane_blocks_exactly_the_operations_the_core_blocks(self):
+        """面板禁用哪些写动词必须等于核心的 BLOCKING_OPERATIONS（bisect 只报不禁）。"""
+        import re
+        js = (PLUGIN_DIR / "desktop" / "plugin.js").read_text(encoding="utf-8")
+        literal = re.findall(r"^const BLOCKING_OPERATIONS = \[([^\]]*)\]", js, re.M)[0]
+        found = sorted(part.strip().strip("'\"") for part in literal.split(",") if part.strip())
+        self.assertEqual(found, sorted(gitops.BLOCKING_OPERATIONS))
+
+    def test_bisect_is_reported_but_never_blocks(self):
+        """bisect 可能挂很久：status 要报出来，但普通写动词照常可用。"""
+        repo = self.fx.root / "bisect-probe"
+        run("init", "-b", "main", str(repo), env=self.fx.env)
+        (repo / "b.txt").write_text("b\n", encoding="utf-8")
+        run("add", "b.txt", cwd=repo, env=self.fx.env)
+        run("commit", "-m", "feat: seed", cwd=repo, env=self.fx.env)
+        run("bisect", "start", cwd=repo, env=self.fx.env)
+        try:
+            self.assertEqual(gitops.status(".", str(repo))["operation"], "bisect")
+            gitops._refuse_in_flight(str(repo), "commit")  # must not raise
+        finally:
+            run("bisect", "reset", cwd=repo, env=self.fx.env)
 
     def test_hot_reload_keeps_the_loaded_core_when_the_file_is_half_saved(self):
         """编辑器保存到一半不该让工具失效：语法错误时保留已加载模块，不抛。"""

@@ -133,6 +133,17 @@ def main() -> int:
                         json={"repo": ".", "cwd": work, "submodules": False}).json()
         check("POST /pull no-op", r.get("ok") and r["data"]["behind"] == 0, r)
 
+        # /operation is the way out of a conflicted pull; with nothing in flight it must say
+        # so rather than run an empty git command.
+        r = client.post(f"{BASE}/operation",
+                        json={"repo": ".", "action": "abort", "cwd": work}).json()
+        check("POST /operation with nothing in flight refuses",
+              r.get("ok") is False and "no operation in progress" in r["error"], r)
+        r = client.post(f"{BASE}/operation",
+                        json={"repo": ".", "action": "nope", "cwd": work}).json()
+        check("POST /operation rejects an unknown action",
+              r.get("ok") is False and "action must be" in r["error"], r)
+
         r = client.post(f"{BASE}/commit",
                         json={"repo": ".", "paths": ["missing.txt"], "cwd": work}).json()
         check("POST /commit rejects bad path", r.get("ok") is False and "not present" in r["error"], r)

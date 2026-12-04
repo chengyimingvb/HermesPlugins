@@ -173,6 +173,13 @@ def pull(payload: dict = Body(...)) -> dict[str, Any]:
     return _envelope(gitops.pull, payload.get("repo") or ".", cwd, mode, submodules)
 
 
+@router.post("/operation")
+def operation(payload: dict = Body(...)) -> dict[str, Any]:
+    """Finish a conflicted pull or merge: continue (conflicts already staged), abort or skip."""
+    return _envelope(gitops.git_operation, payload.get("repo") or ".",
+                     payload.get("action") or "", _base(payload.get("cwd")))
+
+
 @router.post("/discard")
 def discard(payload: dict = Body(...)) -> dict[str, Any]:
     """Throw away work-tree changes for the selected tracked paths (UI asks first)."""

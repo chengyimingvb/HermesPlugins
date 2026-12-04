@@ -422,6 +422,105 @@ def _lock(top: str) -> str:
         return ""
 
 
+# ── in-progress operation ────────────────────────────────────────────────
+# A conflicted rebase/merge leaves a work tree that reads as "DETACHED with one unmerged
+# file": the pane drew that as an ordinary detached checkout, a second pull refused with
+# the wrong reason, and `commit` — the one verb that must never fire there — succeeded onto
+# the operation's throwaway HEAD (verified against a real conflicted rebase). The git dir
+# names the operation, so one filesystem probe answers it before any caller decides.
+OPERATION_MARKERS = (
+    ("rebase-merge", "rebase"),   # merge backend: interactive/rebase, git >= 2.26 default
+    ("rebase-apply", "rebase"),   # am backend (git rebase --apply, git am)
+    ("MERGE_HEAD", "merge"),
+    ("CHERRY_PICK_HEAD", "cherry-pick"),
+    ("REVERT_HEAD", "revert"),
+    ("BISECT_LOG", "bisect"),
+)
+OPERATION_ACTIONS = ("continue", "abort", "skip")
+# Operations that hold the repository hostage: each one parks the real branch somewhere the
+# ordinary verbs would act on behind the caller's back. `bisect` is reported but never
+# blocking — it can run for hours while normal work continues.
+BLOCKING_OPERATIONS = ("rebase", "merge", "cherry-pick", "revert")
+
+
+def operation(top: str) -> str:
+    """The operation the git dir says is unfinished, or ``""`` — a pure filesystem read."""
+    gitdir = _git_dir(top)
+    if not gitdir:
+        return ""
+    for marker, kind in OPERATION_MARKERS:
+        if (gitdir / marker).exists():
+            return kind
+    return ""
+
+
+def _refuse_in_flight(top: str, verb: str) -> None:
+    """Refuse a verb an unfinished operation would corrupt, naming the way out.
+
+    commit/push/pull/discard all write refs or the work tree; while a rebase holds the real
+    branch in a throwaway HEAD, every one of them acts on the wrong state.
+    """
+    kind = operation(top)
+    if kind not in BLOCKING_OPERATIONS:
+        return
+    raise GitOpsError(
+        f"{kind} in progress: '{verb}' is refused until it is finished — "
+        "call git_operation with action='continue' or action='abort'")
+
+
+def _operation_args(kind: str, action: str) -> list[str]:
+    """git's own command for one continuation. A merge has no 'skip'."""
+    if kind == "bisect":
+        raise GitOpsError("bisect in progress: finish it with 'git bisect reset' in a shell")
+    if action == "skip" and kind not in ("rebase", "cherry-pick", "revert"):
+        raise GitOpsError(f"a {kind} has no 'skip' — use action='continue' or action='abort'")
+    return [kind, f"--{action}"]
+
+
+def _unmerged(top: str) -> list[str]:
+    """Paths git still counts as conflicted ("<mode> <sha> <stage>\\t<path>" per token)."""
+    proc = _run(["ls-files", "-u", "-z"], cwd=top, timeout=GIT_TIMEOUT["commit"])
+    return list(dict.fromkeys(entry.split("\t", 1)[-1] for entry in proc.stdout.split("\0")
+                              if entry))
+
+
+def git_operation(repo: str, action: str, cwd: str) -> dict:
+    """Finish the operation a conflicted pull or merge left behind.
+
+    ``continue`` requires the conflicts already resolved and STAGED: git refuses it
+    otherwise, and auto-staging would turn a half-resolved file into a commit, so the
+    unmerged paths are named instead. ``abort`` puts the branch back where it was and
+    ``skip`` drops the one commit being replayed. The reply carries the state afterwards,
+    so a caller can prove the operation is really gone.
+    """
+    if action not in OPERATION_ACTIONS:
+        raise GitOpsError("action must be 'continue', 'abort' or 'skip'")
+    top = resolve_repo(repo, cwd)
+    with _repo_lock(top):
+        kind = operation(top)
+        if not kind:
+            raise GitOpsError("no operation in progress — nothing to continue or abort")
+        if action == "continue":
+            unmerged = _unmerged(top)
+            if unmerged:
+                raise GitOpsError(
+                    f"{kind} stopped on {len(unmerged)} unresolved path(s): "
+                    + ", ".join(unmerged)
+                    + " — resolve and stage them, then continue, or abort")
+        proc = _run(_operation_args(kind, action), cwd=top, timeout=GIT_TIMEOUT["pull"])
+        if proc.returncode != 0:
+            text = ((proc.stderr or proc.stdout or "").strip()
+                    or f"git {kind} --{action} failed")
+            if operation(top):  # another conflict: the operation survives the attempt
+                text += f" — the {kind} is still in progress; resolve it or abort"
+            raise GitOpsError(text)
+        after = _porcelain(top, untracked=False)
+        return {"path": top, "operation": kind, "action": action,
+                "done": not operation(top),
+                "branch": after["branch"] or "DETACHED",
+                "head": (after["oid"] or "")[:7]}
+
+
 def status(repo: str, cwd: str) -> dict:
     top = resolve_repo(repo, cwd)
     state = _porcelain(top)
@@ -433,6 +532,7 @@ def status(repo: str, cwd: str) -> dict:
     return {"path": top, "branch": branch, "upstream": state["upstream"],
             "ahead": state["ahead"], "behind": state["behind"], "gone": gone,
             "files": state["files"], "lock": _lock(top),
+            "operation": operation(top),
             "head": state["oid"][:7] if state["oid"] else ""}
 
 
@@ -823,6 +923,10 @@ def commit(repo: str, paths: list[str], message: str, cwd: str, llm=None) -> dic
 
 
 def _commit_locked(top: str, paths: list[str], message: str, llm) -> dict:
+    # A commit mid-rebase lands on the operation's throwaway HEAD and the pending rebase
+    # then drops or duplicates it; the guard comes before any write, message generation
+    # included.
+    _refuse_in_flight(top, "commit")
     _guard_paths(paths)
     # A message the caller wrote is never replaced: only a generated one can be swapped for
     # the formulaic gitlink header below. Silently rewriting an explicit message made a
@@ -1094,6 +1198,7 @@ def discard(repo: str, paths: list[str], cwd: str) -> dict:
 
 
 def _discard(top: str, paths: list[str]) -> dict:
+    _refuse_in_flight(top, "discard")
     _guard_paths(paths)
     entries = _dirty(top)
     known = {p for entry in entries for p in (entry["path"], entry.get("from", "")) if p}
@@ -1166,10 +1271,63 @@ def push(repo: str, cwd: str) -> dict:
         return _push(top)
 
 
+def _push_submodules(top: str) -> list[dict]:
+    """Push every submodule whose commit the parent's gitlink names.
+
+    A parent push alone leaves a gitlink pointing at a commit no remote has: whoever clones
+    the parent gets a broken submodule. The pane already pushed submodules first; the tool
+    did not, so the same commit shipped from an agent was unfetchable. Only a module that is
+    on a branch, has a remote and is ahead (or has no upstream yet) is pushed — a detached
+    module is reported and left alone, and a module with no remote is skipped by name.
+    Runs under the parent's lock: nesting a per-submodule lock would let two pushes take a
+    parent/child pair in opposite orders.
+    """
+    if not os.path.isfile(os.path.join(top, ".gitmodules")):
+        return []
+    out: list[dict] = []
+    for path in _submodule_paths(top):
+        sub = os.path.join(top, path)
+        if not os.path.isdir(sub) or not os.path.exists(os.path.join(sub, ".git")):
+            out.append({"path": path, "skipped": "not checked out"})
+            continue
+        try:
+            state = _light_state(sub)  # one read: branch, upstream, ahead, dirty
+        except GitOpsError as err:  # a corrupt gitdir must name the module, not just fail
+            out.append({"path": path, "error": f"cannot read the submodule: {err}"})
+            continue
+        entry: dict[str, Any] = {"path": path, "branch": state["branch"]}
+        if state["branch"] == "DETACHED":
+            out.append({**entry, "skipped": "detached HEAD"})
+            continue
+        if not [r for r in _run(["remote"], cwd=sub, timeout=20).stdout.split() if r]:
+            out.append({**entry, "skipped": "no remote"})
+            continue
+        if state["upstream"] and state["ahead"] == 0:
+            out.append(entry)  # already published: nothing to send
+            continue
+        try:
+            pushed = _push(sub)
+        except GitOpsError as err:
+            out.append({**entry, "error": str(err)})
+            continue
+        entry.update({key: pushed[key] for key in ("sha", "short", "verified")})
+        out.append(entry)
+    return out
+
+
 def _push(top: str) -> dict:
+    _refuse_in_flight(top, "push")
     state = _light_state(top)
     if state["branch"] == "DETACHED":
         raise GitOpsError("detached HEAD: check out a branch before pushing")
+    # The submodules go first: a gitlink may only be published once its commit exists on the
+    # submodule's own remote. A module that failed stops the parent push — the pointer would
+    # be fetchable by nobody — and its error rides in the refusal.
+    submodules = _push_submodules(top)
+    broken = [s for s in submodules if s.get("error")]
+    if broken:
+        raise GitOpsError("submodule push failed, parent not pushed: " + "; ".join(
+            f"{s['path']}: {s['error']}" for s in broken))
     if not state["upstream"]:
         remote = _remote_for(top, state["branch"])
         _ok(top, "push", "-u", remote, state["branch"], timeout=GIT_TIMEOUT["push"])
@@ -1181,10 +1339,13 @@ def _push(top: str) -> dict:
     head = after["oid"] or _ok(top, "rev-parse", "HEAD").strip()
     upstream_sha = _run(["rev-parse", "@{u}"], cwd=top).stdout.strip()
     verified = head == upstream_sha and after["ahead"] == 0
-    return {"path": top, "branch": after["branch"] or state["branch"],
-            "upstream": after["upstream"] or state["upstream"],
-            "sha": head, "short": head[:8], "verified": verified,
-            "ahead_after": after["ahead"]}
+    result = {"path": top, "branch": after["branch"] or state["branch"],
+              "upstream": after["upstream"] or state["upstream"],
+              "sha": head, "short": head[:8], "verified": verified,
+              "ahead_after": after["ahead"]}
+    if submodules:  # pushed before this branch; reported so a caller sees what shipped
+        result["submodules"] = submodules
+    return result
 
 
 # ── pull ─────────────────────────────────────────────────────────────────
@@ -1289,6 +1450,9 @@ def pull(repo: str, cwd: str, mode: str = "ff", submodules: bool = True) -> dict
 
 
 def _pull(top: str, mode: str, submodules: bool) -> dict:
+    # Checked before the detached test: a rebase leaves HEAD detached, and "detached HEAD"
+    # is the wrong reason to give for a repo whose real problem is the rebase.
+    _refuse_in_flight(top, "pull")
     state = _light_state(top)
     if state["branch"] == "DETACHED":
         raise GitOpsError("detached HEAD: refuse to pull")
