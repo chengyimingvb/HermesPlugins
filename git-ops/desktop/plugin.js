@@ -449,18 +449,15 @@ function Row({ children, style }) {
 // picking one makes it the new default. The SDK exports the parts (Button / DropdownMenu /
 // Codicon) but not the component, so this is that same shape built from them.
 // Core draws the caret as a second filled button (variant inherited, border-l seam). Here the
-// two halves stay the SAME fill at full strength — an earlier pass dimmed the caret with
+// two halves keep the SAME fill at full strength — an earlier pass dimmed the caret with
 // `opacity-70`, and a half-transparent green over a dark pane reads as a washed-out smudge
-// (user: 「还是有点丑」), not as a designed grouping. Rank is carried by three cheaper signals
-// instead: one hairline seam, a gentler glyph, and a fixed narrow zone. Never re-add a
-// whole-button `opacity-*` here; dim the GLYPH (`text-primary-foreground/80`) when it must read
-// as secondary.
-// The seam is an inset hairline, not a border: the app's own divider vocabulary
-// (`shadow-[inset_-0.0625rem_0_0_color-mix(in_srgb,white_18%,transparent)]`, used by the right
-// sidebar edge) draws a crisp 1px highlight WITHOUT consuming layout width, so the zone stays
-// exactly `w-5` and the two halves never shift. A `border-l border-current/25` also works but
-// adds a px and reads chunkier at 100% DPI. Copy that class string verbatim — arbitrary values
-// are only real if the app build emitted them.
+// (user: 「还是有点丑」), not as a designed grouping. Rank is carried by two cheaper signals
+// instead: a gentler glyph and a fixed narrow zone. Never re-add a whole-button `opacity-*`
+// here; dim the GLYPH (`text-primary-foreground/80`) when it must read as secondary.
+// The two halves are plain siblings spaced by the row's own `gap-1` — no seam, no shared border,
+// each half rounded on all four corners. Matching the 4px rhythm is what makes the caret line up
+// with the rest of the toolbar instead of reading as a fused appendage (user: 「间距和其他的
+// 按钮对齐」). Keep the zone at `w-5` so the caret stays a small icon button, not an extra tab.
 const SHIP_ACTIONS = ['commit', 'commitPush', 'push']
 
 function ShipSplit({ value, busy, disabled, commitDisabled, onValueChange, onTrigger }) {
@@ -472,10 +469,10 @@ function ShipSplit({ value, busy, disabled, commitDisabled, onValueChange, onTri
     : busy === 'push' ? t('button.pushing') : ''
   // Push is repo-level: the only action that does not need a checked file.
   const needsPicked = active !== 'push'
-  return jsxs('div', { className: 'flex min-w-0 flex-1', children: [
+  return jsxs('div', { className: 'flex min-w-0 flex-1 gap-1', children: [
     jsx(Button, {
       size: 'sm',
-      className: 'min-w-0 flex-1 rounded-r-none',
+      className: 'min-w-0 flex-1',
       disabled: disabled || (needsPicked && commitDisabled),
       onClick: () => onTrigger(active),
       children: jsx('span', { className: 'truncate', children: progress || label(active) })
@@ -486,7 +483,7 @@ function ShipSplit({ value, busy, disabled, commitDisabled, onValueChange, onTri
         children: jsx(Button, {
           size: 'sm',
           'aria-label': t('button.more'),
-          className: 'shrink-0 rounded-l-none w-5 px-0 text-primary-foreground/80 shadow-[inset_-0.0625rem_0_0_color-mix(in_srgb,white_18%,transparent)]',
+          className: 'shrink-0 w-5 px-0 text-primary-foreground/80',
           disabled,
           children: jsx(Codicon, { name: 'chevron-down', size: '0.7rem' })
         })
