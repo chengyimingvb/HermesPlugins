@@ -10,6 +10,7 @@ GET has to stay safe to prefetch, or a link preview can create a commit or pop a
 from __future__ import annotations
 
 import importlib.util
+import logging
 import os
 import sys
 import threading
@@ -19,6 +20,7 @@ from typing import Any
 from fastapi import APIRouter, Body, Query
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 
@@ -84,6 +86,30 @@ def _envelope(fn, *args, **kwargs) -> dict[str, Any]:
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
 
+def _announce(kind: str, data: Any) -> None:
+    """Tell every connected window that one repo changed, after a REST mutation.
+
+    A REST call emits no tool event, so without this only the window that clicked would
+    learn about a commit — every other open window waits out its poll backoff instead.
+    Fire-and-forget: no gateway in this process, or a wedged peer, must never fail the
+    mutation it is only describing.
+    """
+    repo = str(data.get("path") or "") if isinstance(data, dict) else ""
+    try:
+        from hermes_cli.plugin_events import broadcast_plugin_event
+        broadcast_plugin_event("git-ops", kind, {"kind": kind, "repo": repo})
+    except Exception as exc:  # noqa: BLE001 - a lost frame is not a failed commit
+        logger.debug("git-ops: %s event not broadcast: %s", kind, exc)
+
+
+def _mutating(kind: str, fn, *args, **kwargs) -> dict[str, Any]:
+    """``_envelope`` for one mutating call, plus the change event when it succeeded."""
+    answer = _envelope(fn, *args, **kwargs)
+    if answer.get("ok"):
+        _announce(kind, answer.get("data"))
+    return answer
+
+
 def _base(cwd: str | None) -> str:
     """The UI always sends its workspace; without one, act on the server's own cwd (never $HOME)."""
     return cwd or os.getcwd()
@@ -109,9 +135,10 @@ def _inside(top: str, path: str) -> str:
 @router.get("/repos")
 def repos(roots: str = Query("", description="Comma-separated roots"),
           depth: int = Query(6), submodules: bool = Query(True),
+          fresh: bool = Query(False, description="Walk the roots now, not the memo"),
           cwd: str = Query("")) -> dict[str, Any]:
     root_list = [r.strip() for r in roots.split(",") if r.strip()] or [_base(cwd)]
-    return _envelope(gitops.scan, root_list, depth, submodules)
+    return _envelope(gitops.scan, root_list, depth, submodules, fresh=fresh)
 
 
 @router.get("/status")
@@ -153,12 +180,13 @@ def commit(payload: dict = Body(...)) -> dict[str, Any]:
     repo = payload.get("repo") or "."
     paths = payload.get("paths") or []
     message = payload.get("message") or ""
-    return _envelope(gitops.auto_commit, repo, paths, message, _base(payload.get("cwd")), _llm())
+    return _mutating("commit", gitops.auto_commit, repo, paths, message,
+                     _base(payload.get("cwd")), _llm())
 
 
 @router.post("/push")
 def push(payload: dict = Body(...)) -> dict[str, Any]:
-    return _envelope(gitops.push, payload.get("repo") or ".", _base(payload.get("cwd")))
+    return _mutating("push", gitops.push, payload.get("repo") or ".", _base(payload.get("cwd")))
 
 
 @router.post("/pull")
@@ -169,22 +197,22 @@ def pull(payload: dict = Body(...)) -> dict[str, Any]:
     if payload.get("roots"):
         # scan() owns the clamp (MAX_SCAN_DEPTH); a second one here only drifted from it.
         depth = int(payload.get("depth") or 6)
-        return _envelope(gitops.pull_many, payload["roots"], cwd, mode, submodules, depth)
-    return _envelope(gitops.pull, payload.get("repo") or ".", cwd, mode, submodules)
+        return _mutating("pull", gitops.pull_many, payload["roots"], cwd, mode, submodules, depth)
+    return _mutating("pull", gitops.pull, payload.get("repo") or ".", cwd, mode, submodules)
 
 
 @router.post("/operation")
 def operation(payload: dict = Body(...)) -> dict[str, Any]:
     """Finish a conflicted pull or merge: continue (conflicts already staged), abort or skip."""
-    return _envelope(gitops.git_operation, payload.get("repo") or ".",
+    return _mutating("operation", gitops.git_operation, payload.get("repo") or ".",
                      payload.get("action") or "", _base(payload.get("cwd")))
 
 
 @router.post("/discard")
 def discard(payload: dict = Body(...)) -> dict[str, Any]:
     """Throw away work-tree changes for the selected tracked paths (UI asks first)."""
-    return _envelope(gitops.discard, payload.get("repo") or ".", payload.get("paths") or [],
-                     _base(payload.get("cwd")))
+    return _mutating("discard", gitops.discard, payload.get("repo") or ".",
+                     payload.get("paths") or [], _base(payload.get("cwd")))
 
 
 # ── external GUI bridge (TortoiseGit / editor) ───────────────────────────

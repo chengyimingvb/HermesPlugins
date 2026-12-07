@@ -38,7 +38,13 @@ const $gitChange = atom({ seq: 0, kind: '', repo: '' })
 // of leaving the bar stale until the next turn settles. Its listeners are bounded read-only
 // refreshes (fleet roster, metrics, background sync, sidebar), so this fires once per
 // mutation — never once per repo row.
+// One poke per second: a REST mutation now bumps the pane's own atom AND arrives back as a
+// broadcast event, and the bar only ever shows the end state — the second probe is waste.
+let lastPoke = 0
 const pokeCodingBar = () => {
+  const now = Date.now()
+  if (now - lastPoke < 1000) return
+  lastPoke = now
   try {
     window.dispatchEvent(new FocusEvent('focus'))
   } catch (err) {
@@ -47,6 +53,16 @@ const pokeCodingBar = () => {
 }
 
 const normPath = (p) => String(p || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+
+// The backend hashes its own porcelain output into `sig`: the whole status in one short
+// string. Unchanged means the pane would draw exactly the same rows, so the state update
+// (and the re-render a poll of a 500-row file list causes) can be skipped. The fallback
+// covers a backend that has not been restarted since this shipped.
+const statusSig = (st) => st.sig || `${st.head || ''}|${(st.files || []).length}`
+
+// Two repo rows describe the same repo: the scan-built one and the one a /status folds in.
+const foldRow = (row, st) => ({ ...row, branch: st.branch, upstream: st.upstream,
+  ahead: st.ahead, behind: st.behind, dirty: (st.files || []).length })
 
 const GET_TIMEOUT = 150000
 // POST /push and /pull may hold the repo for 300s server-side (GIT_TIMEOUT in gitops.py);
@@ -523,8 +539,10 @@ function DiffBody({ text }) {
 }
 
 // Rows are windowed past VIRTUAL_AFTER entries: a repo with thousands of dirty files
-// must not put thousands of checkboxes in the DOM on every status poll.
-function FileList({ files, picked, onPick, onOpen }) {
+// must not put thousands of checkboxes in the DOM on every status poll. `pickedSet` is a
+// Set, never the array: `picked.includes()` inside a row is O(picked) per row, which a
+// repo with hundreds of selected files felt on every render.
+function FileList({ files, pickedSet, onPick, onOpen }) {
   const t = usePluginI18n(ID)
   const ref = useRef(null)
   const [view, setView] = useState({ top: 0, height: 320 })
@@ -549,7 +567,7 @@ function FileList({ files, picked, onPick, onOpen }) {
         jsx('input', {
           type: 'checkbox',
           className: 'cursor-pointer',
-          checked: picked.includes(f.path),
+          checked: pickedSet.has(f.path),
           onChange: (e) => onPick(f.path, e.target.checked)
         }),
         jsx('span', {
@@ -777,18 +795,26 @@ function GitPane() {
   // resetPicked=false keeps the user's selection across the poll and after a commit;
   // it only resets on a workspace/repo switch.
   const refreshedAt = useRef(0)
+  // The last status this pane actually DREW (`sig`). A poll that comes back identical
+  // would repaint the same rows, so the state updates are skipped and only the poll
+  // cadence reads the answer; any change — a rename, a mode flip, an upstream move —
+  // changes the hash and lands as usual.
+  const lastSig = useRef('')
+  useEffect(() => { lastSig.current = '' }, [repo])
   const refresh = useCallback(async (target, at, resetPicked = false) => {
     if (!target) return null
     refreshedAt.current = Date.now()
     try {
       const st = await api(`/status?repo=${enc(target)}&cwd=${enc(at || target)}`)
+      const sig = statusSig(st)
+      if (!resetPicked && sig === lastSig.current) return st
+      lastSig.current = sig
       setStatus(st)
       setStatusError('')
       // The repo row carries its own copy of branch/ahead/behind/dirty (scan builds it); a
       // commit or push changes them without a re-scan, so fold the fresh status back in.
       setRepos((prev) => prev.map((r) => (normPath(r.path) === normPath(st.path)
-        ? { ...r, branch: st.branch, upstream: st.upstream, ahead: st.ahead,
-            behind: st.behind, dirty: (st.files || []).length }
+        ? foldRow(r, st)
         : r)))
       const keep = new Set(st.files.map((f) => f.path))
       // A Set, not `paths.includes(p)` inside the filter: that was O(files × picked) every
@@ -796,6 +822,7 @@ function GitPane() {
       setPicked((prev) => (resetPicked ? [...keep] : prev.filter((p) => keep.has(p))))
       return st
     } catch (err) {
+      lastSig.current = ''
       setStatus(null)
       setStatusError(err.message)
       console.warn('[git-ops] status', err.message)
@@ -803,15 +830,33 @@ function GitPane() {
     }
   }, [])
 
+  // A change reported for a repo OTHER than the one on screen still moves that repo's own
+  // row (branch / ahead / behind / dirty): one status call keeps the list honest, where
+  // before the row stayed stale until the next manual refresh.
+  const refreshRow = useCallback(async (path) => {
+    if (!path) return
+    try {
+      const st = await api(`/status?repo=${enc(path)}&cwd=${enc(base || path)}`)
+      setRepos((prev) => prev.map((r) => (normPath(r.path) === normPath(st.path)
+        ? foldRow(r, st)
+        : r)))
+    } catch (err) {
+      console.warn('[git-ops] row status', err.message)
+    }
+  }, [base])
+
   // The workspace IS the root: no editing, and a workspace switch re-scans and re-selects.
-  const scan = useCallback(async (root) => {
+  // `fresh` is the manual-refresh door: the backend memoises its directory walk for 30s
+  // (that is what keeps a short-name resolve cheap), so the 刷新 button asks for a real
+  // walk — a repo created since the last scan must not stay invisible.
+  const scan = useCallback(async (root, fresh = false) => {
     const target = (root || '').trim()
     if (!target) return
     setBusy('scan')
     try {
       const at = enc(target)
       const depth = clampInt(prefs.scanDepth, DEPTH_MIN, DEPTH_MAX, PREF_DEFAULTS.scanDepth)
-      const data = await api(`/repos?roots=${at}&cwd=${at}&depth=${depth}`)
+      const data = await api(`/repos?roots=${at}&cwd=${at}&depth=${depth}${fresh ? '&fresh=1' : ''}`)
       let found = data.repos
       if (!found.length) {
         // Workspace is a plain subdirectory: ask which repo owns it.
@@ -922,7 +967,7 @@ function GitPane() {
     if (!repo || busy) return undefined
     let cancelled = false
     let cancelTimer = null
-    let lastSig = ''
+    let lastPolledSig = ''
     let delay = pollMs
     const schedule = (fn, ms) => {
       if (cancelTimer) cancelTimer()
@@ -941,11 +986,13 @@ function GitPane() {
         return
       }
       const st = await refresh(repo, base)
-      // head + dirty count collapse thousands of paths to one comparison: an agent commit
-      // flips head and resets the cadence, a no-op poll doubles the gap.
-      const sig = st ? `${st.head || ''}|${(st.files || []).length}` : ''
-      if (st && sig === lastSig) delay = Math.min(delay * 2, pollMs * 12)
-      else { delay = pollMs; if (st) lastSig = sig }
+      // The backend's `sig` collapses thousands of paths to one comparison: an agent commit
+      // flips head and resets the cadence, a no-op poll doubles the gap. Using the hash (not
+      // head + file count) means a rename or a mode flip — same count, same head — also
+      // resets it instead of backing the pane off to a minute of stale rows.
+      const sig = st ? statusSig(st) : ''
+      if (st && sig === lastPolledSig) delay = Math.min(delay * 2, pollMs * 12)
+      else { delay = pollMs; if (st) lastPolledSig = sig }
       if (!cancelled) schedule(tick, delay)
     }
     void tick()
@@ -953,12 +1000,17 @@ function GitPane() {
   }, [repo, base, busy, pollMs, refresh])
 
   // Event-driven refresh: the agent's own git_commit / git_push / git_pull / git_discard /
-  // git_operation tool calls push plugin.git-ops.<kind> to this session (`change` above). Only
-  // the seq matters — an event for another repo (or from another session, which ctx.onEvent
-  // already filtered) is skipped, and a replayed frame from a reconnect never fires here.
+  // git_operation tool calls push plugin.git-ops.<kind> to this session, and every REST
+  // mutation broadcasts the same frame to every open window (`change` above). Only the seq
+  // matters — a replayed frame from a reconnect never fires here.
   useEffect(() => {
     if (!change.seq || !repo) return
-    if (change.repo && normPath(change.repo) !== normPath(repo)) return
+    // A change in ANOTHER repo still moves that repo's row; the repo on screen is untouched,
+    // so re-probe the row instead of re-reading the selection.
+    if (change.repo && normPath(change.repo) !== normPath(repo)) {
+      void refreshRow(change.repo)
+      return
+    }
     // The repo's file index is stale from here on: a commit added or renamed paths.
     invalidateFiles(repo)
     // Our own commit/push/discard already refreshed a few milliseconds ago — its event is the
@@ -967,24 +1019,53 @@ function GitPane() {
     if (Date.now() - refreshedAt.current < SELF_REFRESH_MS) return
     // keep the user's selection across the refresh, exactly like the poll does
     void refresh(repo, base)
-  }, [change.seq, change.repo, repo, base, refresh])
+  }, [change.seq, change.repo, repo, base, refresh, refreshRow])
+
+  // The poll backs off to 12x while nothing moves, so work done by ANOTHER program — a
+  // terminal `git checkout`, TortoiseGit, an editor — could stay invisible for a minute.
+  // Regaining focus (or un-hiding the window) is the door the core itself uses for its
+  // coding bar; here it drops the repo's file index and re-probes through the same change
+  // edge. Throttled: alt-tabbing must not cost a git call each.
+  useEffect(() => {
+    if (!repo) return undefined
+    let last = 0
+    const poke = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      const now = Date.now()
+      if (now - last < 2000) return
+      last = now
+      invalidateFiles(repo)
+      const prev = $gitChange.get()
+      $gitChange.set({ seq: prev.seq + 1, kind: 'focus', repo })
+    }
+    document.addEventListener('visibilitychange', poke)
+    window.addEventListener('focus', poke)
+    return () => {
+      document.removeEventListener('visibilitychange', poke)
+      window.removeEventListener('focus', poke)
+    }
+  }, [repo])
 
   const onPick = useCallback((path, on) => {
     // Avoid the double array copy + Set build on the hot path: an include-guard is enough.
     setPicked((prev) => (on ? (prev.includes(path) ? prev : [...prev, path]) : prev.filter((p) => p !== path)))
   }, [])
 
+  // One dialog, one owner: a second click while the first diff is in flight makes the
+  // LATER click win, so a slow answer for the row clicked first can never overwrite it.
+  const diffSeq = useRef(0)
   const openDiff = useCallback(async (path, untracked = false) => {
     if (!repo) return
+    const seq = ++diffSeq.current
     setDiff({ path, text: t('diff.loading'), truncated: false })
     try {
       // The porcelain code is already in hand, so the backend never asks git whether the
       // path is untracked — one diff process per click instead of five.
       const d = await api(`/diff?repo=${enc(repo)}&path=${enc(path)}&cwd=${enc(base || repo)}`
         + `&untracked=${untracked ? 'true' : 'false'}`)
-      setDiff({ path: d.path, text: d.diff, truncated: d.truncated })
+      if (seq === diffSeq.current) setDiff({ path: d.path, text: d.diff, truncated: d.truncated })
     } catch (err) {
-      setDiff({ path, text: t('diff.failed', err.message), truncated: false })
+      if (seq === diffSeq.current) setDiff({ path, text: t('diff.failed', err.message), truncated: false })
     }
   }, [repo, base, t])
 
@@ -1138,6 +1219,10 @@ function GitPane() {
   }, [repo, base, run, t, refresh])
 
   const files = (status && status.files) || []
+  // One Set for the whole render: every checkbox row and the discard dialog ask "is this
+  // path picked?", and `picked.includes()` answers that in O(picked) — O(files × picked)
+  // for a single repaint of a repo with hundreds of selected files.
+  const pickedSet = useMemo(() => new Set(picked), [picked])
   const repoReady = Boolean(repo) && repos.some((r) => r.path === repo)
   // An unfinished rebase/merge owns the repo: the backend refuses commit/push/pull/discard
   // until git_operation finishes it, so the buttons say so instead of failing on click.
@@ -1148,7 +1233,7 @@ function GitPane() {
   // Discard is per-file, never all-or-nothing: the backend keeps every new file (untracked,
   // or staged and never committed) and says how many, so the confirm dialog counts the same
   // way the call will act.
-  const pickedNew = files.filter((f) => picked.includes(f.path) && isNewFile(f.code)).length
+  const pickedNew = files.reduce((n, f) => (pickedSet.has(f.path) && isNewFile(f.code) ? n + 1 : n), 0)
   const pickedTracked = picked.length - pickedNew
   // Client-side search filter: term matches anywhere in the repo-relative path,
   // suffix matches the bytes after the last dot ('.py' and '*.py' both accepted).
@@ -1183,7 +1268,7 @@ function GitPane() {
           }),
           jsx(Button, {
             size: 'sm', variant: 'secondary',
-            onClick: () => scan(base),
+            onClick: () => scan(base, true),
             disabled: Boolean(busy) || !base,
             children: busy === 'scan' ? t('button.scan') : t('button.refresh')
           })
@@ -1285,7 +1370,7 @@ function GitPane() {
           })
         : null,
       files.length
-        ? jsx(FileList, { files, picked, onPick, onOpen: openItem })
+        ? jsx(FileList, { files, pickedSet, onPick, onOpen: openItem })
         : jsx('div', {
             className: 'min-h-0 flex-1 overflow-auto rounded border p-1 text-xs',
             style: { ...STROKE, ...MUTED },

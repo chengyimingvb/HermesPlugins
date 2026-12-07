@@ -185,6 +185,28 @@ class GitOpsTests(unittest.TestCase):
         self.assertEqual(calls.count("status"), 1, calls)
         self.assertLessEqual(len(calls), 2, calls)  # + a cold rev-parse for the toplevel
 
+    def test_status_sig_sees_what_head_and_count_cannot(self):
+        """status 自带 sig：面板靠它跳过重画；改名不换文件数也不换 head，sig 必须变。"""
+        work = str(self.fx.work)
+        base = gitops.status(".", work)["sig"]
+        self.assertTrue(base)
+        self.assertEqual(base, gitops.status(".", work)["sig"], "同一状态两次探测必须同一个 sig")
+        self.fx.write(self.fx.work, "sig-a.txt", "s\n")
+        try:
+            named = gitops.status(".", work)
+            self.assertNotEqual(named["sig"], base)
+            os.rename(self.fx.work / "sig-a.txt", self.fx.work / "sig-b.txt")
+            moved = gitops.status(".", work)
+            # The fixture tree carries whatever earlier tests left behind: the two probes
+            # ran back to back, so the ENTRY COUNT is what must stay put across the rename.
+            self.assertEqual(len(named["files"]), len(moved["files"]), "改名不改变条目数")
+            self.assertIn("sig-a.txt", [f["path"] for f in named["files"]])
+            self.assertIn("sig-b.txt", [f["path"] for f in moved["files"]])
+            self.assertEqual(named["head"], moved["head"])
+            self.assertNotEqual(moved["sig"], named["sig"], "同数同头、只有路径变了，sig 也要变")
+        finally:
+            os.remove(self.fx.work / "sig-b.txt")
+
     def test_gone_upstream_needs_no_second_process(self):
         """上流被删时 status 只打 branch.upstream、不打 branch.ab：gone 由它推出。"""
         root = Path(tempfile.mkdtemp(prefix="gitops-gone-"))
@@ -306,6 +328,38 @@ class GitOpsTests(unittest.TestCase):
         self.assertNotIn("ls-files", calls, calls)
         self.assertEqual(calls.count("status"), 1, calls)
         self.assertLessEqual(len(calls), 6, calls)
+
+    def test_commit_info_reuses_the_status_for_the_diff_names(self):
+        """commit-info 的文件清单来自那份 status：不再多跑两次 --name-only。"""
+        work = str(self.fx.work)
+        self.fx.write(self.fx.work, "ci-reuse.txt", "c\n")
+        calls = []
+        real = gitops._run
+
+        def spy(args, cwd=None, timeout=60):
+            calls.append(list(args))
+            return real(args, cwd, timeout)
+
+        gitops._run = spy
+        try:
+            out = gitops.commit_info(".", ["ci-reuse.txt"], work, FakeLlm())
+        finally:
+            gitops._run = real
+        self.assertIn("ci-reuse.txt", out["files"])
+        self.assertFalse([a for a in calls if "--name-only" in a], calls)
+        self.assertEqual([a[0] for a in calls], ["status", "diff", "diff", "log"], calls)
+
+    def test_commit_info_still_names_a_tracked_change(self):
+        """复用 status 的清单不能丢已跟踪改动：两条 diff 之外仍有名字。"""
+        work = str(self.fx.work)
+        self.fx.write(self.fx.work, "ci-tracked.txt", "one\n")
+        gitops.commit(".", ["ci-tracked.txt"], "feat: 增加 ci 文件", work)
+        self.fx.write(self.fx.work, "ci-tracked.txt", "two\n")
+        try:
+            out = gitops.commit_info(".", ["ci-tracked.txt"], work, FakeLlm())
+            self.assertEqual(out["files"], ["ci-tracked.txt"])
+        finally:
+            run("restore", "ci-tracked.txt", cwd=self.fx.work, env=self.fx.env)
 
     def test_list_files_is_one_git_call(self):
         """--cached 与 --others 同一次调用：20k 文件的仓库省一整次 ls-files。"""
@@ -1053,6 +1107,22 @@ class GitOpsTests(unittest.TestCase):
         self.assertEqual(run("rev-parse", "--abbrev-ref", "@{u}", cwd=solo,
                              env=self.fx.env).stdout.strip(), "upstream/main")
 
+    def test_push_remote_precedence_in_one_call(self):
+        """pushRemote > remote.pushDefault > branch.remote：一次 config 读完，优先级不变。"""
+        solo = self.fx.root / "remote-order"
+        solo.mkdir()
+        run("init", "-b", "main", str(solo), env=self.fx.env)
+        run("remote", "add", "origin", str(self.fx._bare("ro-origin.git")), cwd=solo, env=self.fx.env)
+        run("remote", "add", "mirror", str(self.fx._bare("ro-mirror.git")), cwd=solo, env=self.fx.env)
+        run("config", "remote.pushDefault", "mirror", cwd=solo, env=self.fx.env)
+        self.assertEqual(gitops._remote_for(str(solo), "main"), "mirror")
+        run("config", "branch.main.pushRemote", "origin", cwd=solo, env=self.fx.env)
+        self.assertEqual(gitops._remote_for(str(solo), "main"), "origin")
+        run("config", "--unset", "branch.main.pushRemote", cwd=solo, env=self.fx.env)
+        run("config", "--unset", "remote.pushDefault", cwd=solo, env=self.fx.env)
+        run("config", "branch.main.remote", "mirror", cwd=solo, env=self.fx.env)
+        self.assertEqual(gitops._remote_for(str(solo), "main"), "mirror")
+
     def test_dirty_rename_shape(self):
         self.fx.write(self.fx.work, "old.txt", "x\n")
         gitops.commit(".", ["old.txt"], "feat: 增加待改名文件", str(self.fx.work))
@@ -1412,6 +1482,24 @@ class GitOpsTests(unittest.TestCase):
             self.assertEqual(gitops.scan([str(root)], gitops.MAX_SCAN_DEPTH, True)["count"], 1)
             # A depth of 1 stops above the repo, so the clamp did not silently widen it.
             self.assertEqual(gitops.scan([str(root)], 1, True)["count"], 0)
+        finally:
+            gitops._SCAN_CACHE.clear()
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_scan_fresh_walks_again_inside_the_ttl(self):
+        """刷新按钮传 fresh：walk memo 还在有效期内也重走一次盘，新仓库才会出现。"""
+        root = Path(tempfile.mkdtemp(prefix="gitops-fresh-"))
+        try:
+            first = root / "app"
+            first.mkdir()
+            run("init", "-b", "main", str(first), env=self.fx.env)
+            gitops._SCAN_CACHE.clear()
+            self.assertEqual(gitops.scan([str(root)], 6, True)["count"], 1)
+            later = root / "later" / "app2"
+            later.mkdir(parents=True)
+            run("init", "-b", "main", str(later), env=self.fx.env)
+            self.assertEqual(gitops.scan([str(root)], 6, True)["count"], 1, "TTL 内沿用缓存")
+            self.assertEqual(gitops.scan([str(root)], 6, True, fresh=True)["count"], 2)
         finally:
             gitops._SCAN_CACHE.clear()
             shutil.rmtree(root, ignore_errors=True)

@@ -10,6 +10,7 @@ probes repositories through a thread pool (DgitWork, 48 repos: 19.2s -> ~1s of g
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -243,7 +244,7 @@ def _canon(path: str) -> str:
 
 
 def scan(roots: Optional[list[str]], depth: int = 6, submodules: bool = True,
-         workers: int = SCAN_WORKERS) -> dict:
+         workers: int = SCAN_WORKERS, fresh: bool = False) -> dict:
     roots = [os.path.abspath(os.path.expanduser(r)) for r in (roots or [])]
     if not roots:
         raise GitOpsError("no roots to scan")
@@ -253,7 +254,10 @@ def scan(roots: Optional[list[str]], depth: int = 6, submodules: bool = True,
     def add(path: str) -> None:
         tops.setdefault(os.path.normcase(_canon(path)), _canon(path))
 
-    for hit in _scan_cached(roots, depth):
+    # `fresh` is the manual-refresh door: the walk memo (SCAN_CACHE_TTL) exists for a
+    # repeated short-name resolve, never to hide a repo the user just created from a
+    # refresh they explicitly asked for.
+    for hit in (_scan_roots(roots, depth) if fresh else _scan_cached(roots, depth)):
         add(hit)
     for root in roots:  # a root inside a work tree still surfaces that repo
         try:
@@ -339,7 +343,8 @@ def _porcelain(top: str, untracked: bool = True) -> dict:
     proc = _run(args, cwd=top, timeout=GIT_TIMEOUT["status"])
     if proc.returncode != 0:
         raise GitOpsError(proc.stderr.strip() or "git status failed")
-    out = {"oid": "", "branch": "", "upstream": "", "ahead": None, "behind": None, "files": []}
+    out = {"sig": "", "oid": "", "branch": "", "upstream": "", "ahead": None,
+           "behind": None, "files": []}
     tokens = proc.stdout.split("\0")
     i = 0
     while i < len(tokens):
@@ -378,6 +383,12 @@ def _porcelain(top: str, untracked: bool = True) -> dict:
                 out["files"].append({"code": fields[1], "path": fields[10]})
         elif kind in ("?", "!"):
             out["files"].append({"code": "??" if kind == "?" else "!!", "path": token[2:]})
+    # The whole answer in one short string: the pane polls this every few seconds and can
+    # skip a re-render when nothing it would DRAW moved. Hashing the raw output (not the
+    # parsed entries) keeps it exact — a rename, a chmod or a moved upstream all change
+    # it — and costs ~0.3ms on a 20k-entry listing.
+    out["sig"] = hashlib.blake2b(proc.stdout.encode("utf-8", "replace"),
+                                 digest_size=8).hexdigest()
     return out
 
 
@@ -529,10 +540,15 @@ def status(repo: str, cwd: str) -> dict:
     # branch.ab line when the upstream ref is missing (verified against a deleted remote
     # branch), so "upstream set + ahead unknown" IS the gone signal — no for-each-ref needed.
     gone = "[gone]" if (state["upstream"] and state["ahead"] is None) else ""
+    lock, in_flight = _lock(top), operation(top)
+    # The signature covers everything this answer draws — the two filesystem-only fields
+    # included: an unfinished rebase or a held index.lock can appear while the porcelain
+    # output is byte-identical, and the pane must not skip that repaint.
+    sig = state["sig"] + f"|{in_flight}" + ("|lock" if lock else "")
     return {"path": top, "branch": branch, "upstream": state["upstream"],
             "ahead": state["ahead"], "behind": state["behind"], "gone": gone,
-            "files": state["files"], "lock": _lock(top),
-            "operation": operation(top),
+            "files": state["files"], "lock": lock,
+            "operation": in_flight, "sig": sig,
             "head": state["oid"][:7] if state["oid"] else ""}
 
 
@@ -613,22 +629,24 @@ def _guard_paths(paths: list[str]) -> None:
         raise GitOpsError("refusing sweeping pathspecs; pass explicit file paths")
 
 
-def _known_paths(top: str) -> set[str]:
+def _known_paths(top: str, files: Optional[list[dict]] = None) -> set[str]:
     """Every path status mentions (both sides of a rename), from ONE status call.
 
     An `ls-files` index dump is not needed: status already reports every staged, unstaged and
     deleted path, and a tracked-but-unchanged path is never a commit target — `git add` on it
     stages nothing, so it can only end in "nothing staged". One process instead of two.
+    ``files`` is that status when the caller already paid for it (commit-info reads it for the
+    diff's name list too), so the same question is never asked of git twice.
     """
-    return {p for entry in _dirty(top)
+    return {p for entry in (_dirty(top) if files is None else files)
             for p in (entry["path"], entry.get("from", "")) if p}
 
 
-def check_paths(top: str, paths: list[str]) -> None:
+def check_paths(top: str, paths: list[str], files: Optional[list[dict]] = None) -> None:
     """Every selected path must exist on disk or be named by status — directly, or as the
     directory a deleted file used to live in (``deep`` for a removed ``deep/a.txt``)."""
     _guard_paths(paths)
-    known = _known_paths(top)
+    known = _known_paths(top, files)
     missing = [p for p in paths
                if not os.path.exists(os.path.join(top, p))
                and not any(_in_scope(k, [p]) for k in known)]
@@ -996,24 +1014,38 @@ def _redact(text: str) -> tuple[str, int]:
     return text, hits + n
 
 
-def _diff(repo: str, paths: list[str]) -> tuple[str, list[str], bool]:
+def _diff(repo: str, paths: list[str],
+          files: Optional[list[dict]] = None) -> tuple[str, list[str], bool]:
     """Every change the selected paths carry — staged, unstaged (edits and deletions), untracked.
 
     ``-z`` throughout: splitting ``--name-only`` output on whitespace turns ``my file.txt``
     into two paths and silently drops its body from the diff handed to the model.
+
+    ``files`` is the status the caller already read: status names every staged, unstaged and
+    untracked path, so the two ``--name-only`` probes — 2 of the 5 processes this used to
+    spend — answer a question that was just answered. Without it the names come from git.
     """
     scope = ["--", *paths] if paths else []
-    chunks, files = [], []
+    chunks = []
     for base in (["diff", "--cached"], ["diff"]):
         chunk = _run(base + scope, cwd=repo, timeout=60).stdout
         if chunk.strip():
             chunks.append(chunk)
-        names = _run(base + ["--name-only", "-z"] + scope, cwd=repo, timeout=60).stdout
-        files += [p for p in names.split("\0") if p]
     tracked = "\n".join(chunks)
-    untracked = [p for p in _run(["ls-files", "--others", "--exclude-standard", "-z"],
-                                 cwd=repo).stdout.split("\0")
+    if files is None:
+        named = []
+        for base in (["diff", "--cached"], ["diff"]):
+            names = _run(base + ["--name-only", "-z"] + scope, cwd=repo, timeout=60).stdout
+            named += [p for p in names.split("\0") if p]
+        untracked = [p for p in _run(["ls-files", "--others", "--exclude-standard", "-z"],
+                                     cwd=repo).stdout.split("\0")
+                     if p and (not paths or _in_scope(p, paths))]
+    else:
+        named = [p for entry in files if entry["code"] != "!!"
+                 for p in (entry["path"], entry.get("from", ""))
                  if p and (not paths or _in_scope(p, paths))]
+        untracked = [entry["path"] for entry in files if entry["code"] == "??"
+                     and (not paths or _in_scope(entry["path"], paths))]
     body = tracked[:int(DIFF_BUDGET * 0.75)]
     truncated = len(tracked) > len(body)
     room = DIFF_BUDGET - len(body)
@@ -1033,7 +1065,7 @@ def _diff(repo: str, paths: list[str]) -> tuple[str, list[str], bool]:
         room -= len(piece)
     if len(untracked) > 10:
         truncated = True
-    return body, list(dict.fromkeys(files + untracked)), truncated
+    return body, list(dict.fromkeys(named + untracked)), truncated
 
 
 def file_diff(top: str, path: str, untracked: bool = False) -> tuple[str, bool]:
@@ -1069,9 +1101,12 @@ def file_diff(top: str, path: str, untracked: bool = False) -> tuple[str, bool]:
 
 def commit_info(repo: str, paths: list[str], cwd: str, llm) -> dict:
     top = resolve_repo(repo, cwd)
+    # ONE status: it validates the selection AND names every path the diff covers, so
+    # ``_diff`` needs neither of its two ``--name-only`` probes.
+    state = _dirty(top)
     if paths:
-        check_paths(top, paths)
-    diff, files, truncated = _diff(top, paths)
+        check_paths(top, paths, state)
+    diff, files, truncated = _diff(top, paths, state)
     if not diff.strip():
         raise GitOpsError("no changes to describe")
     diff, redactions = _redact(diff)
@@ -1249,11 +1284,29 @@ def _discard(top: str, paths: list[str]) -> dict:
 # ── push ─────────────────────────────────────────────────────────────────
 
 def _remote_for(top: str, branch: str) -> str:
-    """branch.<name>.pushRemote, then remote.pushDefault, then branch.<name>.remote, then a guess."""
+    """branch.<name>.pushRemote, then remote.pushDefault, then branch.<name>.remote, then a guess.
+
+    ONE ``config --list -z`` answers all three keys, precedence applied in Python: the old
+    ladder spent up to three processes (one key at a time) before ``git remote`` even ran —
+    ~100ms on Windows for an answer that is static configuration. One anchored
+    ``--get-regexp`` cannot express the three keys (git drops the branch alternative — a
+    test pins the precedence), and ``--list`` reads every scope in exactly the order git
+    itself resolves them, last occurrence winning.
+    """
+    proc = _run(["config", "--list", "-z"], cwd=top, timeout=20)
+    # Only the VARIABLE name is case-insensitive; a subsection (``branch.<name>``) is not,
+    # so folding the whole key would merge ``branch.Main.remote`` into ``branch.main.remote``.
+    seen: dict[str, str] = {}
+    for entry in proc.stdout.split("\0"):
+        key, _, value = entry.partition("\n")
+        if key and value.strip():
+            head, _, var = key.rpartition(".")
+            seen[f"{head}.{var.lower()}"] = value.strip()
     for key in (f"branch.{branch}.pushRemote", "remote.pushDefault", f"branch.{branch}.remote"):
-        proc = _run(["config", "--get", key], cwd=top, timeout=20)
-        if proc.returncode == 0 and proc.stdout.strip():
-            return proc.stdout.strip()
+        head, _, var = key.rpartition(".")
+        found = seen.get(f"{head}.{var.lower()}")
+        if found:
+            return found
     remotes = [r for r in _run(["remote"], cwd=top, timeout=20).stdout.split() if r]
     if "origin" in remotes:
         return "origin"

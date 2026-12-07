@@ -59,6 +59,14 @@ def main() -> int:
 
         r = client.get(f"{BASE}/status", params={"repo": ".", "cwd": work}).json()
         check("GET /status branch", r["ok"] and r["data"]["branch"] == "main", r)
+        check("GET /status carries the sig the pane skips renders with",
+              bool(r["ok"] and r["data"].get("sig")), r)
+
+        # 刷新按钮走 fresh=1：walk memo 还在有效期内也要重新走盘，否则新建的仓库看不见。
+        r = client.get(f"{BASE}/repos", params={"roots": str(fx.root), "cwd": work,
+                                                "fresh": "true"}).json()
+        check("GET /repos?fresh=1 answers the same list",
+              r.get("ok") and r["data"]["count"] >= 2, r)
 
         # 面板拉取靠这一条：plugin_api.py 只在挂载时 import 一次，所以两次请求之间
         # 修改 gitops.py 也必须生效，否则部署后仍跑旧代码直到 gateway 重启。
@@ -121,10 +129,24 @@ def main() -> int:
         check("POST /commit-info", r.get("ok") and r["data"]["header"], r)
         message = r["data"]["message"] if r.get("ok") else ""
 
-        r = client.post(f"{BASE}/commit",
-                        json={"repo": ".", "paths": ["api.txt"], "message": message,
-                              "cwd": work}).json()
+        # REST 变更也要像 agent 工具那样广播出去：其他窗口否则只能等自己的轮询退避。
+        announced = []
+        real_announce = api._announce
+        api._announce = lambda kind, data: announced.append((kind, (data or {}).get("path")))
+        try:
+            r = client.post(f"{BASE}/commit",
+                            json={"repo": ".", "paths": ["api.txt"], "message": message,
+                                  "cwd": work}).json()
+            failed_r = client.post(f"{BASE}/commit",
+                                   json={"repo": ".", "paths": ["nope.txt"], "cwd": work}).json()
+        finally:
+            api._announce = real_announce
         check("POST /commit", r.get("ok") and r["data"]["sha"], r)
+        check("a REST mutation announces its change to every window",
+              [kind for kind, _ in announced] == ["commit"], announced)
+        check("a refused REST mutation announces nothing",
+              failed_r.get("ok") is False and [kind for kind, _ in announced] == ["commit"],
+              announced)
 
         r = client.post(f"{BASE}/push", json={"repo": ".", "cwd": work}).json()
         check("POST /push verified", r.get("ok") and r["data"]["verified"], r)
