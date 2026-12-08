@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -859,6 +861,155 @@ class GitOpsTests(unittest.TestCase):
         self.assertEqual(result["pulled"], 0)
         self.assertIsNotNone(result["submodules"], result)
         self.assertEqual(result["submodules"]["needs_attention"], [])
+
+    def test_traced_collects_the_pull_commands_and_stops_at_the_scope(self):
+        """日志抽屉的数据源：trace 内每个 git 调用一条，出了作用域一条都不再记。
+
+        不管父仓库是否落后，pull 都会 sync + init 子模块，所以这里不需要制造一次真实的
+        fast-forward —— 更不需要往共享的 origin 推提交（那会把 fixture 推离其他用例）。
+        """
+        consumer = self.fx._clone(self.fx.origin, "trace-fresh")  # 子模块尚未 clone
+        with gitops.traced() as log:
+            pulled = gitops.pull(".", str(consumer))
+        commands = [entry["cmd"] for entry in log]
+        self.assertTrue(commands, "pull 必须留下调用记录")
+        self.assertIn("git fetch --prune --tags origin", commands)
+        self.assertTrue(any(c.startswith("git submodule sync") for c in commands), commands)
+        self.assertTrue(any(c.startswith("git submodule update --init") for c in commands),
+                        commands)
+        self.assertTrue(all(entry.get("code") == 0 for entry in log), log)
+        self.assertTrue(all("ms" in entry for entry in log), log)
+        self.assertEqual(pulled["behind"], 0, pulled)
+
+        seen = len(log)
+        gitops.status(".", str(consumer))
+        self.assertEqual(len(log), seen, "作用域关闭后不能再记录")
+
+    def test_traced_keeps_the_failing_command_of_a_refused_pull(self):
+        """失败的那一次也要留下证据：diverged 的 pull 必须能说出它跑过什么。
+
+        Divergence is built in a private bare repo, never in the shared fixture: a local
+        commit there would leave ``self.fx.work`` behind its origin and break every later
+        test that pushes from it.
+        """
+        bare = self.fx._bare("trace-diverged.git")
+        seed = self.fx._clone(bare, "trace-seed")
+        self.fx.write(seed, "seed.txt", "s\n")
+        run("add", "seed.txt", cwd=seed, env=self.fx.env)
+        run("commit", "-m", "feat: 初提交", cwd=seed, env=self.fx.env)
+        run("push", "origin", "HEAD", cwd=seed, env=self.fx.env)
+
+        consumer = self.fx._clone(bare, "trace-behind")
+        self.fx.write(consumer, "local.txt", "l\n")
+        run("add", "local.txt", cwd=consumer, env=self.fx.env)
+        run("commit", "-m", "feat: 本地提交", cwd=consumer, env=self.fx.env)
+        self.fx.write(seed, "remote.txt", "r\n")
+        run("add", "remote.txt", cwd=seed, env=self.fx.env)
+        run("commit", "-m", "feat: 远端提交", cwd=seed, env=self.fx.env)
+        run("push", "origin", "HEAD", cwd=seed, env=self.fx.env)
+
+        with gitops.traced() as log:
+            with self.assertRaises(gitops.GitOpsError) as ctx:
+                gitops.pull(".", str(consumer))
+        self.assertIn("diverged", str(ctx.exception))
+        self.assertTrue(any(entry.get("cmd") == "git fetch --prune --tags origin"
+                            for entry in log), log)
+
+    def test_trace_ring_keeps_the_newest_calls_and_counts_the_dropped_ones(self):
+        """满上限时丢最旧的，而不是丢最后失败的几条；丢弃数量记在首条标记上。"""
+        with gitops.traced() as log:
+            for i in range(gitops.TRACE_LIMIT + 3):
+                gitops._record(["rev-parse", str(i)], str(self.fx.work), time.monotonic())
+        self.assertEqual(len(log), gitops.TRACE_LIMIT + 1, "标记 + 上限")
+        self.assertEqual(log[0]["truncated"], 3, log[0])
+        self.assertEqual(log[1]["cmd"], "git rev-parse 3")
+        self.assertEqual(log[-1]["cmd"], f"git rev-parse {gitops.TRACE_LIMIT + 2}")
+        self.assertNotIn("ms", log[0], "标记条目不能伪装成一次真实调用")
+
+    def test_muted_suspends_the_trace_for_discovery(self):
+        """scan 之类的探测调用不该混进本次变更的日志。"""
+        with gitops.traced() as log:
+            gitops._run(["rev-parse", "--show-toplevel"], cwd=str(self.fx.work))
+            with gitops._muted():
+                gitops._run(["rev-parse", "--show-toplevel"], cwd=str(self.fx.work))
+            gitops._run(["rev-parse", "--show-toplevel"], cwd=str(self.fx.work))
+        self.assertEqual(len(log), 2, log)
+
+    def test_tool_envelope_never_carries_the_trace_even_inside_a_scope(self):
+        """agent 工具走 envelope：同一线程开着 trace，工具 JSON 里也不能出现 log。"""
+        with gitops.traced() as log:
+            text = gitops.envelope(gitops.status, ".", str(self.fx.work))
+        self.assertTrue(log, "scope 里应当有记录")
+        answer = json.loads(text)
+        self.assertTrue(answer.get("ok"), answer)
+        self.assertNotIn("log", answer, answer)
+        self.assertNotIn("log", answer.get("data") or {})
+
+    def test_trace_never_ships_a_credentialed_remote_url(self):
+        """`git config --list` 会把带凭据的 remote URL 原样打出来：日志不能带出去。"""
+        repo = self.fx.root / "cred-repo"
+        repo.mkdir()
+        run("init", "-q", str(repo), env=self.fx.env)
+        run("-C", str(repo), "remote", "add", "origin",
+            "https://deploy:supersecret1234@127.0.0.1:1/x.git", env=self.fx.env)
+
+        with gitops.traced() as log:
+            gitops._remote_for(str(repo), "main")
+
+        self.assertNotIn("supersecret1234", json.dumps(log, ensure_ascii=False))
+        config_entry = next(e for e in log if e["cmd"].startswith("git config"))
+        self.assertNotIn("out", config_entry, "config --list 的正文不进日志")
+        self.assertEqual(config_entry["code"], 0)
+
+    def test_trace_never_ships_a_url_valued_push_remote_in_argv(self):
+        """pushRemote 填 URL 时命令行走 argv 泄漏凭据 —— cmd 也必须脱敏。"""
+        repo = self.fx.root / "argv-repo"
+        repo.mkdir()
+        run("init", "-q", "-b", "main", str(repo), env=self.fx.env)
+        run("-C", str(repo), "config", "branch.main.pushRemote",
+            "https://deploy:supersecret1234@127.0.0.1:1/x.git", env=self.fx.env)
+        self.fx.write(repo, "a.txt", "a\n")
+        run("add", "a.txt", cwd=repo, env=self.fx.env)
+        run("commit", "-qm", "feat: seed", cwd=repo, env=self.fx.env)
+
+        with gitops.traced() as log:
+            with self.assertRaises(gitops.GitOpsError):
+                gitops.push(".", str(repo))
+
+        self.assertNotIn("supersecret1234", json.dumps(log, ensure_ascii=False))
+        self.assertTrue(any(e["cmd"].startswith("git push") for e in log), log)
+
+    def test_url_redaction_stays_linear_on_a_long_scheme_run(self):
+        """URL 模式不能在一次调用上二次回溯：脱敏跑的是未截断的输出。"""
+        for text in [("aa.bb-" * 17000)[:100000],
+                     "https://" + ":" * 100000,
+                     "a://" + "x" * 600 + ":" + "y" * 600 + "/" * 1]:
+            started = time.monotonic()
+            _, hits = gitops._redact(text)
+            spent = time.monotonic() - started
+            self.assertEqual(hits, 0, text[:20])
+            self.assertLess(spent, 1.0, f"{text[:12]!r} 100KB 花了 {spent:.2f}s，模式又变回二次回溯")
+
+    def test_redaction_matrix_covers_the_credential_shapes_git_can_print(self):
+        """掩码矩阵：git 能从配置/报错里打印出的凭据形态都要盖住，普通 URL 不能误伤。"""
+        secret = "zzzzsecret1234"
+        for text in [
+            f"remote.origin.url=https://deploy:{secret}@host/x.git",   # user:pass@
+            f"https://deploy:sec:{secret}@host/x.git",                 # 口令里带冒号
+            f"https://u:p@{secret}@host/x.git",                        # 口令里带 @
+            "https://" + "z" * 32 + "@host/x.git",                     # 裸 token 当用户名
+            "https://host/p?private_token=" + "z" * 20,                # 显式键
+            "https://host/p?x_secret=" + "z" * 20,                     # 只有键前缀能盖住
+            f"failed to push some refs to 'https://u:{secret}@h/x.git'",
+        ]:
+            out, hits = gitops._redact(text)
+            self.assertTrue(hits, text)
+            self.assertNotIn(secret, out, text)
+        for text in ["ssh://git@github.com/a/b.git", "git@github.com:a/b.git",
+                     "https://github.com/a/b.git", "http://host:8080/p",
+                     "https://example.com/avatar@2x.png",
+                     '{"url":"http://localhost:3000","email":"me@x.com"}']:
+            self.assertEqual(gitops._redact(text), (text, 0), text)
 
     def test_pull_keeps_submodule_on_its_branch(self):
         """父仓库 pull 不能把在分支上的子模块 reset 到 gitlink：那会 detach 并藏掉它的提交。"""

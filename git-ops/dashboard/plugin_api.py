@@ -77,10 +77,11 @@ def _llm():
     return PluginLlm(plugin_id="git-ops")
 
 
-def _envelope(fn, *args, **kwargs) -> dict[str, Any]:
+def _envelope(fn, *args, _core=None, **kwargs) -> dict[str, Any]:
+    core = _core or _load_gitops()
     try:
         return {"ok": True, "data": fn(*args, **kwargs)}
-    except gitops.GitOpsError as exc:
+    except core.GitOpsError as exc:
         return {"ok": False, "error": str(exc)}
     except Exception as exc:  # noqa: BLE001 - the UI shows whatever went wrong
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
@@ -102,9 +103,24 @@ def _announce(kind: str, data: Any) -> None:
         logger.debug("git-ops: %s event not broadcast: %s", kind, exc)
 
 
-def _mutating(kind: str, fn, *args, **kwargs) -> dict[str, Any]:
-    """``_envelope`` for one mutating call, plus the change event when it succeeded."""
-    answer = _envelope(fn, *args, **kwargs)
+def _mutating(kind: str, name: str, *args, **kwargs) -> dict[str, Any]:
+    """``_envelope`` for one mutating call, the trace of what git ran, and the change event.
+
+    The core module is resolved ONCE: ``traced()`` and the function have to come from the
+    same object, or a hot reload landing between the two lookups would collect into a
+    thread-local the call never touches. The trace rides a FAILED answer too — a refusal
+    ("diverged: ahead 1, behind 2") is a verdict, and the evidence is what the drawer is
+    for.
+    """
+    core = _load_gitops()
+    fn = getattr(core, name, None)
+    with core.traced() as log:
+        # A name the core does not carry answers like any other refusal: a raw AttributeError
+        # would escape the envelope and become a 500 with no body the pane can read.
+        answer = ({"ok": False, "error": f"git-ops core has no {name!r}"} if fn is None
+                  else _envelope(fn, *args, _core=core, **kwargs))
+    if log:
+        answer["log"] = log
     if answer.get("ok"):
         _announce(kind, answer.get("data"))
     return answer
@@ -180,13 +196,13 @@ def commit(payload: dict = Body(...)) -> dict[str, Any]:
     repo = payload.get("repo") or "."
     paths = payload.get("paths") or []
     message = payload.get("message") or ""
-    return _mutating("commit", gitops.auto_commit, repo, paths, message,
+    return _mutating("commit", "auto_commit", repo, paths, message,
                      _base(payload.get("cwd")), _llm())
 
 
 @router.post("/push")
 def push(payload: dict = Body(...)) -> dict[str, Any]:
-    return _mutating("push", gitops.push, payload.get("repo") or ".", _base(payload.get("cwd")))
+    return _mutating("push", "push", payload.get("repo") or ".", _base(payload.get("cwd")))
 
 
 @router.post("/pull")
@@ -197,21 +213,21 @@ def pull(payload: dict = Body(...)) -> dict[str, Any]:
     if payload.get("roots"):
         # scan() owns the clamp (MAX_SCAN_DEPTH); a second one here only drifted from it.
         depth = int(payload.get("depth") or 6)
-        return _mutating("pull", gitops.pull_many, payload["roots"], cwd, mode, submodules, depth)
-    return _mutating("pull", gitops.pull, payload.get("repo") or ".", cwd, mode, submodules)
+        return _mutating("pull", "pull_many", payload["roots"], cwd, mode, submodules, depth)
+    return _mutating("pull", "pull", payload.get("repo") or ".", cwd, mode, submodules)
 
 
 @router.post("/operation")
 def operation(payload: dict = Body(...)) -> dict[str, Any]:
     """Finish a conflicted pull or merge: continue (conflicts already staged), abort or skip."""
-    return _mutating("operation", gitops.git_operation, payload.get("repo") or ".",
+    return _mutating("operation", "git_operation", payload.get("repo") or ".",
                      payload.get("action") or "", _base(payload.get("cwd")))
 
 
 @router.post("/discard")
 def discard(payload: dict = Body(...)) -> dict[str, Any]:
     """Throw away work-tree changes for the selected tracked paths (UI asks first)."""
-    return _mutating("discard", gitops.discard, payload.get("repo") or ".",
+    return _mutating("discard", "discard", payload.get("repo") or ".",
                      payload.get("paths") or [], _base(payload.get("cwd")))
 
 

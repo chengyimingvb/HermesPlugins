@@ -271,6 +271,24 @@ const MESSAGES = {
       opAborted: (what) => `已中止${what}`,
       prefsSaved: '设置已保存'
     },
+    // 操作日志：后端回报的 git 调用轨迹。结果说明发生了什么，日志说明到底跑了什么。
+    log: {
+      title: (n) => `操作日志 (${n})`,
+      expand: '展开操作日志',
+      collapse: '收起操作日志',
+      clear: '清空',
+      clearTip: '清空操作日志',
+      steps: (n) => `${n} 步`,
+      submodules: (total, branch, attention) => `子模块 ${total} 个`
+        + (branch ? `，跳过 ${branch} 个（在分支上）` : '')
+        + (attention ? `，待处理 ${attention} 个` : ''),
+      commit: '提交',
+      push: '推送',
+      pull: '拉取',
+      discard: '放弃修改',
+      operation: '收尾',
+      info: '生成信息'
+    },
     settings: {
       intro: '面板行为。保存后立即生效。',
       ignoreLabel: '忽略的后缀（逗号分隔）',
@@ -361,6 +379,24 @@ const MESSAGES = {
       opAborted: (what) => `${what} aborted`,
       prefsSaved: 'Settings saved'
     },
+    // Operation log: the git trace the backend reports — what a verdict cannot say.
+    log: {
+      title: (n) => `Operation log (${n})`,
+      expand: 'Expand the operation log',
+      collapse: 'Collapse the operation log',
+      clear: 'Clear',
+      clearTip: 'Clear the operation log',
+      steps: (n) => `${n} step(s)`,
+      submodules: (total, branch, attention) => `${total} submodule(s)`
+        + (branch ? `, ${branch} left on a branch` : '')
+        + (attention ? `, ${attention} need attention` : ''),
+      commit: 'Commit',
+      push: 'Push',
+      pull: 'Pull',
+      discard: 'Discard',
+      operation: 'Finish',
+      info: 'Message'
+    },
     settings: {
       intro: 'Pane behaviour. Changes apply as soon as they are saved.',
       ignoreLabel: 'Ignored suffixes (comma separated)',
@@ -378,7 +414,17 @@ async function api(path, body) {
   const res = body === undefined
     ? await rest(path, { method: 'GET', timeoutMs: GET_TIMEOUT })
     : await rest(path, { method: 'POST', body, timeoutMs: POST_TIMEOUT })
-  if (!res || res.ok !== true) throw new Error((res && res.error) || 'request failed')
+  if (!res || res.ok !== true) {
+    const err = new Error((res && res.error) || 'request failed')
+    // A failed mutation's trace is the one worth keeping: the error string is a verdict
+    // ("diverged: ahead 1, behind 2"), the commands behind it are the evidence.
+    if (res && res.log) err.log = res.log
+    throw err
+  }
+  // The envelope carries the trace of the git calls a mutation ran — ride it on the payload so
+  // callers read ONE object. Read-only routes never send it, and a refusal has no data at all
+  // (its trace arrives on the thrown error above).
+  if (Array.isArray(res.log) && res.data && typeof res.data === 'object') res.data.log = res.log
   return res.data
 }
 
@@ -743,6 +789,132 @@ function SearchList({ all, files, filterActive, onOpen }) {
   })
 }
 
+// ── operation log ────────────────────────────────────────────────────────
+// What each mutation actually RAN, as the backend recorded it (`log` on the answer). A
+// toast states the outcome; the drawer holds the evidence behind it — the only way to
+// answer "why did the pull skip my submodule". Foldable, per session, never stored.
+
+const LOG_MAX = 20
+
+// A trace entry the backend cut short carries no `ms`; a missing number renders as nothing
+// rather than a 0ms that reads like a real measurement.
+const fmtMs = (ms) => {
+  if (typeof ms !== 'number' || !Number.isFinite(ms)) return ''
+  const n = Number(ms)
+  return n >= 1000 ? `${(n / 1000).toFixed(2)}s` : `${Math.round(n)}ms`
+}
+const clockOf = (at) => new Date(at).toLocaleTimeString([], { hour12: false })
+
+// One git call: the command line always, its output only on demand — a pull runs a dozen
+// calls and most print nothing.
+function LogStep({ step, top }) {
+  const [open, setOpen] = useState(false)
+  const detail = [step.out, step.err, step.error].filter(Boolean).join('\n')
+  const failed = Boolean(step.error) || (step.code != null && step.code !== 0)
+  const spend = fmtMs(step.ms)
+  return jsxs('div', {
+    style: top ? { borderTop: '1px solid var(--ui-stroke-secondary)' } : undefined,
+    children: [
+      jsxs('div', {
+        className: 'flex items-center gap-2 px-1 py-0.5 text-xs',
+        title: step.cwd || '',
+        onClick: detail ? () => setOpen((o) => !o) : undefined,
+        style: detail ? { cursor: 'pointer' } : undefined,
+        children: [
+          jsx('span', { className: 'shrink-0', style: MUTED,
+            children: detail ? (open ? '▾' : '▸') : ' ' }),
+          jsx('span', { className: 'min-w-0 flex-1 truncate', style: MONO, children: step.cmd }),
+          step.code != null
+            ? jsx('span', { className: 'shrink-0 tabular-nums',
+                style: failed ? { color: 'var(--ui-red)' } : MUTED,
+                children: `exit ${step.code}` })
+            : null,
+          spend
+            ? jsx('span', { className: 'shrink-0 tabular-nums', style: MUTED, children: spend })
+            : null
+        ]
+      }),
+      open && detail
+        ? jsx('pre', {
+            className: 'max-h-40 overflow-auto whitespace-pre-wrap break-all px-2 pb-1 text-xs leading-4',
+            style: { ...MONO, color: 'var(--ui-text-secondary)' },
+            children: detail
+          })
+        : null
+    ]
+  })
+}
+
+// One mutation: its verdict line, the submodule summary when the backend sent one, then
+// each git call. The repo is the work tree the call acted on — a commit steps into a
+// submodule, so one action can produce groups for two repos.
+function LogGroup({ group, label, stepsText }) {
+  return jsxs('div', { className: 'pb-1', children: [
+    jsxs('div', { className: 'flex items-center gap-2 px-1 py-0.5 text-xs', children: [
+      jsx('span', { className: 'shrink-0 font-medium', children: label }),
+      jsx('span', { className: 'min-w-0 flex-1 truncate', style: MUTED,
+        children: group.repo ? group.repo.replace(/\\/g, '/').split('/').filter(Boolean).pop() : '' }),
+      group.error
+        ? jsx('span', { className: 'shrink-0', style: { color: 'var(--ui-red)' }, children: '✗' })
+        : null,
+      stepsText ? jsx('span', { className: 'shrink-0 tabular-nums', style: MUTED, children: stepsText }) : null,
+      jsx('span', { className: 'shrink-0 tabular-nums', style: MUTED, children: clockOf(group.at) })
+    ]}),
+    group.error
+      ? jsx('div', { className: 'px-1 text-xs', style: { color: 'var(--ui-red)' }, children: group.error })
+      : null,
+    group.note ? jsx('div', { className: 'px-1 text-xs', style: MUTED, children: group.note }) : null,
+    // One junk entry from a future backend must not blank the whole pane: coerce it to a
+    // command-shaped row instead of reading `.cmd` off a string.
+    ...group.steps
+      .map((step) => (step && typeof step === 'object' ? step : { cmd: String(step) }))
+      .map((step, i) => jsx(LogStep, { step, top: i > 0 }, `${group.id}:${i}`))
+  ]})
+}
+
+// The drawer itself: one header row that folds, a Clear button, the groups. Rendered only
+// once something has been logged — a permanent empty box would cost pane height nothing
+// needs.
+function LogPanel({ groups, open, onToggle, onClear, t }) {
+  return jsxs('div', {
+    className: 'shrink-0 rounded border',
+    style: { ...STROKE, background: 'var(--ui-bg-tertiary)' },
+    children: [
+      jsxs('div', { className: 'flex items-center gap-1 px-1 py-0.5', children: [
+        jsx('button', {
+          type: 'button',
+          onClick: onToggle,
+          className: 'flex min-w-0 flex-1 items-center gap-1 rounded px-1 py-0.5 text-left text-xs',
+          title: open ? t('log.collapse') : t('log.expand'),
+          children: [
+            jsx('span', { className: 'shrink-0', style: MUTED, children: open ? '▾' : '▸' }),
+            jsx('span', { style: MUTED, children: t('log.title', groups.length) })
+          ]
+        }),
+        jsx('button', {
+          type: 'button',
+          onClick: onClear,
+          className: 'shrink-0 rounded px-1 py-0.5 text-xs hover:bg-(--ui-row-hover-background)',
+          style: MUTED,
+          title: t('log.clearTip'),
+          children: t('log.clear')
+        })
+      ]}),
+      open
+        ? jsx('div', {
+            className: 'max-h-40 overflow-auto px-1 pb-1',
+            style: { borderTop: '1px solid var(--ui-stroke-secondary)' },
+            children: groups.map((g) => jsx(LogGroup, {
+              group: g,
+              label: t(`log.${g.kind}`),
+              stepsText: g.steps.length ? t('log.steps', g.steps.length) : ''
+            }, g.id))
+          })
+        : null
+    ]
+  })
+}
+
 function GitPane() {
   const t = usePluginI18n(ID)
   const prefs = useValue($prefs)
@@ -784,6 +956,11 @@ function GitPane() {
   const base = workspace || cwd
   // Why the last status probe failed — a repo git cannot read must never render as clean.
   const [statusError, setStatusError] = useState('')
+  // Operation log: one group per mutation, newest first. `log` on the answer is the
+  // backend's own trace of the git calls it ran — the drawer never invents a line.
+  const [logGroups, setLogGroups] = useState([])
+  const [logOpen, setLogOpen] = useState(true)
+  const logSeq = useRef(0)
   // The last change this pane heard about: an agent-side tool call (ctx.onEvent) or one of
   // this pane's own mutations below. Read by the status refresh and the file index alike.
   const change = useValue($gitChange)
@@ -791,6 +968,31 @@ function GitPane() {
   const toast = useCallback((text, kind = 'info') => {
     host.notify({ kind, message: text })
   }, [])
+
+  // One group per mutation. A pull's submodule verdict rides along as a note — which were
+  // skipped on their branch, which still need attention: the structured half of what the
+  // raw trace shows only as command output.
+  const recordLog = useCallback((kind, repoPath, data, error) => {
+    const steps = (data && Array.isArray(data.log)) ? data.log : []
+    if (!steps.length && !error) return
+    const sm = data && data.submodules
+    logSeq.current += 1
+    const group = {
+      id: logSeq.current,
+      kind,
+      repo: repoPath || '',
+      at: Date.now(),
+      error: error || '',
+      steps,
+      note: sm
+        ? t('log.submodules', sm.count || 0, (sm.on_branch || []).length,
+            (sm.needs_attention || []).length)
+        : ''
+    }
+    setLogGroups((prev) => [group, ...prev].slice(0, LOG_MAX))
+    // A failed call is exactly the one worth opening the drawer for.
+    if (error) setLogOpen(true)
+  }, [t])
 
   // resetPicked=false keeps the user's selection across the poll and after a commit;
   // it only resets on a workspace/repo switch.
@@ -1114,6 +1316,7 @@ function GitPane() {
     refreshedAt.current = Date.now()
     try {
       const data = await api(path, body)
+      recordLog(kind, (body && body.repo) || repo, data, '')
       if (GIT_EVENTS.includes(kind)) {
         // A mutation just landed in the working tree. REST emits no plugin event, so the
         // pane raises the same signal the agent's tool calls do: the repo's cached file
@@ -1130,13 +1333,14 @@ function GitPane() {
       if (notify) toast(describe(data), 'success')
       return data
     } catch (err) {
+      recordLog(kind, (body && body.repo) || repo, { log: err.log }, err.message)
       if (notify) toast(t('toast.failed', err.message), 'error')
       else console.warn('[git-ops]', kind, err.message)
       return null
     } finally {
       setBusy('')
     }
-  }, [repo, t, toast])
+  }, [repo, t, toast, recordLog])
 
   const generate = useCallback(async () => {
     if (!repo) return
@@ -1421,6 +1625,15 @@ function GitPane() {
       jsx(Button, { size: 'sm', variant: 'secondary', className: 'w-full shrink-0',
         disabled, onClick: doPull,
         children: busy === 'pull' ? t('button.pulling') : t('button.pull') }),
+      logGroups.length
+        ? jsx(LogPanel, {
+            groups: logGroups,
+            open: logOpen,
+            onToggle: () => setLogOpen((o) => !o),
+            onClear: () => setLogGroups([]),
+            t
+          })
+        : null,
       jsx(Dialog, {
         open: Boolean(diff),
         onOpenChange: (open) => { if (!open) setDiff(null) },

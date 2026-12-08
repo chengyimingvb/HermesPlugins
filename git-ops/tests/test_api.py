@@ -169,6 +169,20 @@ def main() -> int:
         r = client.post(f"{BASE}/commit",
                         json={"repo": ".", "paths": ["missing.txt"], "cwd": work}).json()
         check("POST /commit rejects bad path", r.get("ok") is False and "not present" in r["error"], r)
+        check("a refused mutation still carries the git trace it ran",
+              isinstance(r.get("log"), list) and bool(r["log"]), r)
+
+        # 日志抽屉:每次变更调用都把 git 调用轨迹带回来，成功和失败都一样。
+        r = client.post(f"{BASE}/pull",
+                        json={"repo": ".", "cwd": work, "submodules": True}).json()
+        commands = [entry.get("cmd") for entry in (r.get("log") or [])]
+        check("POST /pull carries the git trace for the log drawer",
+              r.get("ok") and "git fetch --prune --tags origin" in commands, commands)
+        check("the trace keeps the submodule sync a pull really ran",
+              any(c.startswith("git submodule sync") for c in commands), commands)
+        r = client.get(f"{BASE}/status", params={"repo": ".", "cwd": work}).json()
+        check("a read-only route never grows a log key",
+              r.get("ok") and "log" not in r, list(r.keys()))
 
         r = client.get(f"{BASE}/commit", params={"repo": ".", "cwd": work})
         check("POST-only routes reject GET", r.status_code == 405, r.status_code)

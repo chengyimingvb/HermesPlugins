@@ -29,7 +29,7 @@ _gitops_mtime = [os.stat(_GITOPS_PATH).st_mtime if os.path.isfile(_GITOPS_PATH) 
 # Module state a reload must not throw away: live repo locks, both caches, and the sandbox
 # hook tests and embedders use to point git at a throwaway config.
 _GITOPS_STATE = ("_REPO_LOCKS", "_LOCKS_GUARD", "_TOPLEVEL_CACHE", "_SCAN_CACHE",
-                 "_SCAN_GUARD", "ENV_OVERRIDES")
+                 "_SCAN_GUARD", "ENV_OVERRIDES", "_TRACE")
 
 
 def _gitops_hot():

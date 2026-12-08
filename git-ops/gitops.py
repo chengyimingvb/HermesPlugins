@@ -49,12 +49,30 @@ SECRET_PATTERNS = (
     re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
     re.compile(r"AKIA[0-9A-Z]{16}"),
     re.compile(r"xox[baprs]-[A-Za-z0-9\-]{10,}"),
+    # scheme://user:password@host — git prints this verbatim from `config --list` and from a
+    # failed fetch. The patterns above only know vendor token SHAPES, so a remote URL with an
+    # embedded credential sailed through; the userinfo (no slash, no whitespace) is the give-away.
+    # A URL is not embedded in a word: the start is rejected when the previous character is a
+    # word char, "." or "-", which is what made  start a doomed scan at every dot and dash
+    # in a long run (48 KB of "aa.bb-" cost 43 s).
+    # user:password@ — the password may itself hold ":" and "@" (git parses userinfo that
+    # way), so the tail runs greedily to the LAST "@" before a "/". Both sides are BOUNDED:
+    # an unbounded head re-triggered a full tail scan at every backtrack point ("https://"
+    # followed by a run of ":" was quadratic), and the tail stops at a quote or brace so a
+    # compact JSON blob does not lose two fields to one redaction.
+    re.compile(r"(?i)(?<![\w.-])([a-z][a-z0-9+.\-]{0,15}://)[^/\s@]{1,1024}:[^/\s\"{}]{0,1024}@"),
+    # ...or a long opaque username (a bare token), which carries no colon. A plain
+    # "ssh://git@host" is a username, not a secret — masking it would make an ordinary
+    # remote unreadable, so this one demands 16+ characters.
+    re.compile(r"(?i)(?<![\w.-])([a-z][a-z0-9+.\-]{0,15}://)[^/\s@:]{16,512}@"),
 )
 # An assignment whose RIGHT side looks like a credential VALUE: a quoted literal or a long
 # opaque token. The key and the '=' stay, so `const token = getToken()` survives — the old
 # `\S+` rule ate that whole line and hid ordinary code from the message model.
+# The key prefix is bounded: an unbounded `[a-z0-9_.-]*` rescanned the rest of the line from
+# every '.' and '-' boundary, i.e. 48 KB of "aa.bb-" cost 43 s of backtracking.
 SECRET_ASSIGNMENT = re.compile(
-    r"(?i)(\b(?:password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|token)"
+    r"(?i)(\b[a-z0-9_.-]{0,32}(?:password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?token|refresh[_-]?token|token)"
     r"\b\s*[=:]\s*)"
     r"(\"[^\"]{4,}\"|'[^']{4,}'|[A-Za-z0-9+/_\-]{16,})")
 # Tests and embedders point git at a sandboxed config without touching os.environ.
@@ -105,12 +123,150 @@ def _env() -> dict:
     return env
 
 
+# ── command trace ─────────────────────────────────────────────────────────
+# The desktop pane's log drawer shows what a mutation actually RAN: a result dict is a
+# verdict, git's own output is the evidence ("why did the pull skip my submodule?"). A
+# caller opens ``traced()`` around one public call and every ``_run`` inside it appends an
+# entry. Thread-local, because the scan pool runs ``_run`` concurrently and a shared list
+# would interleave two repos; with no scope open the hook costs one attribute read, so the
+# hot path (a status poll every few seconds) pays nothing.
+TRACE_LIMIT = 200
+TRACE_TEXT = 1200
+# Redaction runs over at most this much of a command's output: a 2 MB `git diff` would
+# otherwise pay five regexes over the whole body to answer with 1200 characters.
+REDACT_BUDGET = 16384
+
+_TRACE = threading.local()
+_MISSING = object()
+
+
+def _restore_trace(previous: Any) -> None:
+    """Put the collector back the way it was: absent stays absent, so no None husk lingers."""
+    if previous is _MISSING:
+        try:
+            del _TRACE.entries
+        except AttributeError:
+            pass
+    else:
+        _TRACE.entries = previous
+
+
+@contextlib.contextmanager
+def traced():
+    """Collect every git invocation made in THIS thread; yields the list, oldest first.
+
+    A nested ``traced()`` SHADOWS the outer one: the inner list is what the inner block
+    collects, and the outer collector sees nothing for the duration. One scope per public
+    call is the intended use; ``_muted()`` is what suspends a scope on purpose.
+    """
+    previous = getattr(_TRACE, "entries", _MISSING)
+    entries: list[dict] = []
+    _TRACE.entries = entries
+    try:
+        yield entries
+    finally:
+        _restore_trace(previous)
+
+
+@contextlib.contextmanager
+def _muted():
+    """Suspend this thread's trace for a stretch of work that is not the mutation itself.
+
+    ``pull_many`` scans the whole tree first; those ``rev-parse`` probes are discovery, not
+    the pull, and forty repos' worth of them would bury the commands that moved something.
+    """
+    previous = getattr(_TRACE, "entries", _MISSING)
+    _TRACE.entries = None
+    try:
+        yield
+    finally:
+        _restore_trace(previous)
+
+
+def _trace_text(raw: str) -> str:
+    """Bound, redact, then clip.
+
+    Bounded so a 2 MB diff does not pay five regexes for 1200 characters of answer. Each window
+    is redacted BEFORE ``_clip`` cuts it, so a credential sitting across the 600-character cut is
+    still one whole match when the pattern runs. That safety leans on TRACE_TEXT being well
+    under REDACT_BUDGET / 2, so a split lands in the discarded middle, not in the kept edges.
+    """
+    text = raw or ""
+    if len(text) > REDACT_BUDGET:
+        half = REDACT_BUDGET // 2
+        text = text[:half] + "\n…\n" + text[-half:]
+    text, _ = _redact(text)
+    return _clip(text)
+
+
+def _clip(text: str) -> str:
+    """Head and tail: git prints its verdict first and the progress last."""
+    text = (text or "").strip()
+    if len(text) <= TRACE_TEXT:
+        return text
+    half = TRACE_TEXT // 2
+    return text[:half] + "\n…\n" + text[-half:]
+
+
+def _as_text(value: Any) -> str:
+    """``TimeoutExpired`` hands back bytes on some Pythons even with ``text=True``."""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", "replace")
+    return value or ""
+
+
+def _record(args: list, cwd: Optional[str], started: float,
+            proc: Optional[subprocess.CompletedProcess] = None, error: str = "") -> None:
+    """Append one invocation to this thread's open trace; a no-op outside ``traced()``.
+
+    Past TRACE_LIMIT calls the OLDEST entry makes way, never the newest: a ``pull_many`` over
+    forty repos runs several hundred commands and the ones worth reading are the LAST ones,
+    where it failed. A leading marker carries the count of what was dropped and no
+    ``ms``/``code``, so the drawer does not paint a fake 0ms row for it. Output is redacted
+    with the same patterns the diff path uses — ``git config --list`` can print a URL with a
+    credential in it.
+    """
+    entries = getattr(_TRACE, "entries", None)
+    if entries is None:
+        return
+    marked = 1 if entries and entries[0].get("truncated") else 0
+    if len(entries) - marked >= TRACE_LIMIT:
+        del entries[marked]
+        if marked:
+            entries[0]["truncated"] += 1
+        else:
+            entries.insert(0, {"cmd": "…", "truncated": 1})
+    # argv is user config too: a URL-valued `branch.<name>.pushRemote` lands here verbatim as
+    # `git push -u https://user:token@host main`, so the command line is redacted like output.
+    command, _ = _redact("git " + " ".join(str(a) for a in args))
+    entry: dict[str, Any] = {"cmd": _clip(command),
+                             "ms": int(round((time.monotonic() - started) * 1000))}
+    if cwd:
+        entry["cwd"] = cwd
+    if proc is not None:
+        entry["code"] = proc.returncode
+        # `git config --list` prints every value in the repo, credentials included, and the
+        # drawer needs the command and its exit code — not the dump. A FAILING config call
+        # still shows its stderr, which is where the reason lives.
+        if args[:1] != ["config"]:
+            stdout = _trace_text(proc.stdout)
+            if stdout:
+                entry["out"] = stdout
+        stderr = _trace_text(proc.stderr)
+        if stderr:
+            entry["err"] = stderr
+    if error:
+        entry["error"] = error
+    entries.append(entry)
+
+
 def _run(args: list, cwd: Optional[str] = None, timeout: int = 60) -> subprocess.CompletedProcess:
     if not GIT:
         raise GitOpsError("git executable not found")
     cmd = [GIT, *(["-C", cwd] if cwd else []), *args]
+    started = time.monotonic()
     try:
-        return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
                               errors="replace", timeout=timeout, env=_env(),
                               # CREATE_NO_WINDOW: git.exe is a console program and the plugin
                               # host is a GUI process, so without it every call flashes a
@@ -118,7 +274,18 @@ def _run(args: list, cwd: Optional[str] = None, timeout: int = 60) -> subprocess
                               # still asks gets EOF instead of hanging out the full timeout.
                               stdin=subprocess.DEVNULL, creationflags=NO_WINDOW)
     except subprocess.TimeoutExpired as exc:
+        # Partial output is the only thing that explains a WEDGED fetch; a bare "timed out"
+        # tells the reader nothing they did not already know.
+        _record(args, cwd, started,
+                subprocess.CompletedProcess(args, -1, _as_text(exc.stdout), _as_text(exc.stderr)),
+                error=f"timed out after {timeout}s")
         raise GitOpsError(f"git {args[0]} timed out after {timeout}s") from exc
+    except OSError as exc:
+        failure, _ = _redact(str(exc))
+        _record(args, cwd, started, error=failure)
+        raise
+    _record(args, cwd, started, proc)
+    return proc
 
 
 def _ok(repo: str, *args, timeout: int = 60) -> str:
@@ -1557,7 +1724,9 @@ def _pull(top: str, mode: str, submodules: bool) -> dict:
 def pull_many(roots: list[str], cwd: str, mode: str = "ff", submodules: bool = True,
               depth: int = 6) -> dict:
     """Pull every repo under the roots, parents before their submodules (``depth`` bounds it)."""
-    listing = scan(roots, int(depth or 6), True)["repos"]  # scan clamps the depth once
+    # Discovery is not the pull: its ref probes would bury the commands that moved something.
+    with _muted():
+        listing = scan(roots, int(depth or 6), True)["repos"]  # scan clamps the depth once
     mains = {r["path"] for r in listing if r["kind"] == "main"}
     subs = {r["path"] for r in listing if r["kind"] == "submodule"}
     order = sorted(mains) + sorted(subs)  # a submodule pull can collide with its parent's update
