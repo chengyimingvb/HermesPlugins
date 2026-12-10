@@ -17,6 +17,18 @@ let ctxRef = null
 let store = null
 
 const ID = 'git-ops'
+// The pane's contribution id is namespaced by ctx.register (`<pluginId>:<paneId>`), which
+// is also the id the app's pane tree stores — what `host.revealPane` takes.
+const GIT_PANE_ID = `${ID}:pane`
+// Live on-screen visibility of THAT pane: the status-bar chip reads it so an "already
+// open" click changes nothing silently, and the branch label only ever quotes a repo the
+// pane is drawing right now.
+const PANE_VISIBLE = typeof host.paneVisibility === 'function' ? host.paneVisibility(GIT_PANE_ID) : atom(false)
+// Branch + dirty count the pane has just drawn; written by GitPane on each successful
+// status read, cleared with the repo. The chip never probes on its own: a second poller
+// behind a closed pane spawns git for numbers nobody opened, and quoting a remembered
+// branch would be a stale number.
+const $paneStatus = atom(null)
 // The backend emits one of these after every mutating tool call (commit / push / pull /
 // discard / operation), so the pane refreshes on the change instead of waiting out its poll
 // backoff.
@@ -204,6 +216,11 @@ const MESSAGES = {
       emptyRepo: '(空仓库)'
     },
     git: { noRepo: '未找到仓库', clean: '工作区干净', noGit: '无 Git 仓库', unreadable: '无法读取仓库状态' },
+    chip: {
+      label: 'Git',
+      open: '打开 Git 面板',
+      offscreen: '请更新桌面端后从状态栏打开面板'
+    },
     tip: {
       row: '点击打开 diff（TortoiseGit / Winc / VS Code）',
       openFile: '点击用编辑器打开（Winc / VS Code）',
@@ -314,6 +331,11 @@ const MESSAGES = {
     },
     git: { noRepo: 'No repository found', clean: 'Working tree clean', noGit: 'No git repository',
            unreadable: 'Cannot read the repo status' },
+    chip: {
+      label: 'Git',
+      open: 'Open the Git pane',
+      offscreen: 'Update the desktop app to open the pane from the status bar'
+    },
     tip: {
       row: 'Click to open the diff (TortoiseGit / Winc / VS Code)',
       openFile: 'Click to open in the editor (Winc / VS Code)',
@@ -915,6 +937,51 @@ function LogPanel({ groups, open, onToggle, onClear, t }) {
   })
 }
 
+// Core's own status-bar chip chrome (app/shell/statusbar-controls.tsx `STATUSBAR_ACTION_CLASS`).
+// Copied verbatim: every utility below is emitted from app source, so it exists in the build —
+// an invented class would be an inert string.
+const STATUSBAR_CHIP_CLASS = 'inline-flex h-full items-center gap-1 rounded-none px-1.5 text-[0.6875rem]'
+  + ' text-(--ui-text-tertiary) transition-colors hover:bg-(--chrome-action-hover)'
+  + ' hover:text-foreground disabled:cursor-default disabled:opacity-45'
+
+// Open a pane the way the app itself does it: `revealPane` un-collapses the side column,
+// un-dismisses a tab the user closed, restores a minimized zone and fronts the pane. The
+// plugin cannot reach the pane tree any other way (browsing it needs a core import).
+function openGitPane() {
+  if (typeof host.revealPane !== 'function') return false
+  try {
+    host.revealPane(GIT_PANE_ID)
+    return true
+  } catch (err) {
+    console.warn('[git-ops] revealPane', err && err.message)
+    return false
+  }
+}
+
+// Bottom status bar: one click opens/fronts the Git pane. Branch + dirty count are shown
+// only while that pane is the one on screen (it wrote them a moment ago) — the chip has no
+// poller of its own, so a closed pane never leaves a stale branch under the chat.
+function GitStatusChip() {
+  const t = usePluginI18n(ID)
+  const onScreen = useValue(PANE_VISIBLE)
+  const status = useValue($paneStatus)
+  const live = onScreen && status && status.branch
+  const label = live ? `${status.branch}${status.dirty ? ` *${status.dirty}` : ''}` : t('chip.label')
+  return jsxs('button', {
+    type: 'button',
+    title: t('chip.open'),
+    className: onScreen ? `${STATUSBAR_CHIP_CLASS} bg-(--ui-bg-tertiary) text-foreground` : STATUSBAR_CHIP_CLASS,
+    'data-gitops': 'status-chip',
+    onClick: () => {
+      if (!openGitPane()) host.notify({ kind: 'info', message: t('chip.offscreen') })
+    },
+    children: [
+      jsx(Codicon, { name: 'git-branch', size: '0.8rem' }),
+      jsx('span', { className: 'truncate', children: label })
+    ]
+  })
+}
+
 function GitPane() {
   const t = usePluginI18n(ID)
   const prefs = useValue($prefs)
@@ -1013,6 +1080,8 @@ function GitPane() {
       lastSig.current = sig
       setStatus(st)
       setStatusError('')
+      // The status-bar chip quotes THIS answer, and only while this pane is on screen.
+      $paneStatus.set({ branch: st.branch || '', dirty: st.files.length })
       // The repo row carries its own copy of branch/ahead/behind/dirty (scan builds it); a
       // commit or push changes them without a re-scan, so fold the fresh status back in.
       setRepos((prev) => prev.map((r) => (normPath(r.path) === normPath(st.path)
@@ -1027,6 +1096,7 @@ function GitPane() {
       lastSig.current = ''
       setStatus(null)
       setStatusError(err.message)
+      $paneStatus.set(null)
       console.warn('[git-ops] status', err.message)
       return null
     }
@@ -1114,6 +1184,7 @@ function GitPane() {
       }
       setStatus(null)
       setStatusError('')
+      $paneStatus.set(null)
       setPicked([])
       setRepos([])
       setRepo('')
@@ -1789,6 +1860,16 @@ export default {
       order: 60,
       data: { placement: 'right', width: '380px' },
       render: () => jsx(GitPane, {})
+    })
+
+    // Bottom status bar: the click-target that opens the pane above. A rendered item (not a
+    // declarative `data` payload) because it reads live atoms — pane visibility and the
+    // branch the pane last drew; ctx.register namespaces the id to `git-ops:statusChip`.
+    ctx.register({
+      id: 'statusChip',
+      area: 'statusBar.right',
+      order: 40,
+      render: () => jsx(GitStatusChip, {})
     })
   }
 }

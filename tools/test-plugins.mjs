@@ -587,6 +587,130 @@ return { readPrefsFrom, savePrefs, PREF_DEFAULTS }`
   check('junk input cannot throw', typeof api.savePrefs(null).glowMs === 'number')
 }
 
+// ── 2e. git-ops · the status-bar chip (shipped source) ───────────────────────
+/**
+ * The chip is the only door onto the pane besides its tab: it must ask for the
+ * contribution-SCOPED pane id, and it must never quote a branch the pane is not showing.
+ * Driven from the file itself — the module-level atoms are evaluated for real, only
+ * `host`, the jsx factory and the hooks are stubs.
+ */
+function gitopsChipChecks() {
+  console.log('\n[logic] git-ops · status-bar chip (shipped source)')
+
+  const source = fs.readFileSync(path.join(REPO, 'git-ops', 'desktop', 'plugin.js'), 'utf8')
+  const line = name => {
+    const at = source.indexOf(`\nconst ${name} = `)
+
+    return at < 0 ? null : source.slice(at + 1, source.indexOf('\n', at + 1))
+  }
+  const clsAt = source.indexOf('const STATUSBAR_CHIP_CLASS')
+  const cls = clsAt < 0 ? null : source.slice(clsAt, source.indexOf("disabled:opacity-45'", clsAt) + 22)
+  const open = extract(source, ['function openGitPane() {', 'function GitStatusChip() {'])
+  const chip = extract(source, ['function GitStatusChip() {', '\nfunction GitPane() {'])
+  const idLine = line('GIT_PANE_ID')
+  const visLine = line('PANE_VISIBLE')
+  const statusLine = line('$paneStatus')
+
+  if (!cls || !open || !chip || !idLine || !visLine || !statusLine) {
+    fail('could not extract GIT_PANE_ID / PANE_VISIBLE / $paneStatus / STATUSBAR_CHIP_CLASS / openGitPane / GitStatusChip')
+
+    return
+  }
+
+  const build = ({ hasReveal = true, hasVisibility = true } = {}) => {
+    const state = { visible: false, status: null, revealed: [], notified: [], asked: [] }
+    const host = { notify: message => state.notified.push(message) }
+
+    if (hasVisibility) {
+      host.paneVisibility = id => {
+        state.asked.push(id)
+
+        return { get: () => state.visible }
+      }
+    }
+
+    if (hasReveal) {
+      host.revealPane = id => state.revealed.push(id)
+    }
+
+    const api = new Function(
+      'ID',
+      'host',
+      'atom',
+      'useValue',
+      'usePluginI18n',
+      'jsx',
+      'jsxs',
+      'Codicon',
+      'console',
+      `${[idLine, visLine, statusLine, cls, open, chip].join('\n')}
+return { GIT_PANE_ID, GitStatusChip }`
+    )(
+      'git-ops',
+      host,
+      // $paneStatus is the one null-initialised atom sliced in; the probe drives it via `state`.
+      value => ({ get: () => (value === null ? state.status : value) }),
+      atom => atom.get(),
+      () => key => ({ 'chip.label': 'Git', 'chip.open': 'open', 'chip.offscreen': 'offscreen' })[key] ?? key,
+      (type, props, key) => ({ type, props, key }),
+      (type, props, key) => ({ type, props, key }),
+      'Codicon',
+      { warn() {} }
+    )
+
+    return { ...api, state }
+  }
+
+  const labelOf = node => node.props.children[1].props.children
+
+  {
+    const { GIT_PANE_ID, GitStatusChip, state } = build()
+    state.visible = false
+    state.status = { branch: 'main', dirty: 3 }
+    const node = GitStatusChip()
+
+    check('the chip asks for the scoped pane id', GIT_PANE_ID === 'git-ops:pane' && state.asked.includes('git-ops:pane'), GIT_PANE_ID)
+    check('a hidden pane leaves the bare label', labelOf(node) === 'Git', labelOf(node))
+    check('a hidden pane has no active tint', !node.props.className.includes('bg-(--ui-bg-tertiary)'))
+    node.props.onClick()
+    check('the click reveals the pane', state.revealed.join() === 'git-ops:pane', state.revealed.join())
+    check('a working click shows no toast', state.notified.length === 0)
+  }
+
+  {
+    const { GitStatusChip, state } = build()
+    state.visible = true
+    state.status = { branch: 'main', dirty: 3 }
+    const node = GitStatusChip()
+
+    check('an on-screen pane shows branch + dirty', labelOf(node) === 'main *3', labelOf(node))
+    check('an on-screen pane is tinted', node.props.className.includes('bg-(--ui-bg-tertiary)'))
+    check('the tint keeps the core chip chrome', node.props.className.includes('text-[0.6875rem]'))
+  }
+
+  {
+    const { GitStatusChip, state } = build()
+    state.visible = true
+    check('no status yet invents no branch', labelOf(GitStatusChip()) === 'Git')
+  }
+
+  {
+    const { GitStatusChip, state } = build({ hasReveal: false })
+    const node = GitStatusChip()
+    node.props.onClick()
+    check('an older desktop gets a toast, not a dead click', state.notified.length === 1)
+    check('an older desktop never calls a missing door', state.revealed.length === 0)
+  }
+
+  {
+    const { GitStatusChip, state } = build({ hasVisibility: false })
+    const node = GitStatusChip()
+    node.props.onClick()
+    check('no paneVisibility: still renders', labelOf(node) === 'Git')
+    check('no paneVisibility: still reveals', state.revealed.join() === 'git-ops:pane')
+  }
+}
+
 // ── run ──────────────────────────────────────────────────────────────────────
 for (const id of targets) {
   if (!plugins.includes(id)) {
@@ -603,6 +727,10 @@ if (targets.includes('turn-indicator')) {
   labelChecks()
   glowCssChecks()
   prefsChecks()
+}
+
+if (targets.includes('git-ops')) {
+  gitopsChipChecks()
 }
 
 console.log(`\n${failures === 0 ? 'ALL PASS' : `${failures} FAILURE(S)`}`)

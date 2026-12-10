@@ -1,7 +1,7 @@
 {
   "name": "git-ops",
   "label": "Git Ops",
-  "description": "Repo discovery, status, diffs, generated commit messages, commit, push, pull, discard and finishing a conflicted operation — backed by the git-ops agent plugin, with the git trace of every mutation in a collapsible log drawer.",
-  "version": "0.13.0",
+  "description": "Repo discovery, status, diffs, generated commit messages, commit, push, pull, discard and finishing a conflicted operation — backed by the git-ops agent plugin, with the git trace of every mutation in a collapsible log drawer, and a status-bar chip that opens the pane in one click.",
+  "version": "0.14.0",
   "api": "plugin_api.py"
 }
