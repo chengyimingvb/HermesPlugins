@@ -132,12 +132,20 @@ function readPrefs() {
 const $prefs = atom(PREF_DEFAULTS)
 
 function savePrefs(next) {
+  // Merge over what is stored: the settings page always hands the whole draft, but a caller
+  // saving ONE field must not reset the others — a partial save used to blank the suffix list
+  // and re-arm the browser toggle the user had switched off.
+  const merged = {
+    ...PREF_DEFAULTS,
+    ...readPrefs(),
+    ...(next || {})
+  }
   const clean = {
-    ignoreSuffixes: String(next.ignoreSuffixes || ''),
-    browserOpen: typeof next.browserOpen === 'boolean' ? next.browserOpen : PREF_DEFAULTS.browserOpen,
-    browserSuffixes: String(next.browserSuffixes || ''),
-    pollSeconds: clampInt(next.pollSeconds, POLL_MIN_S, POLL_MAX_S, PREF_DEFAULTS.pollSeconds),
-    scanDepth: clampInt(next.scanDepth, DEPTH_MIN, DEPTH_MAX, PREF_DEFAULTS.scanDepth)
+    ignoreSuffixes: String(merged.ignoreSuffixes || ''),
+    browserOpen: typeof merged.browserOpen === 'boolean' ? merged.browserOpen : PREF_DEFAULTS.browserOpen,
+    browserSuffixes: String(merged.browserSuffixes || ''),
+    pollSeconds: clampInt(merged.pollSeconds, POLL_MIN_S, POLL_MAX_S, PREF_DEFAULTS.pollSeconds),
+    scanDepth: clampInt(merged.scanDepth, DEPTH_MIN, DEPTH_MAX, PREF_DEFAULTS.scanDepth)
   }
   try {
     if (store) store.set(PREF_KEY, clean)
@@ -164,25 +172,40 @@ function parseSuffixes(text) {
 // (apps/desktop/electron/external-open.ts), so a URL here would open Explorer, not the page.
 // The renderer door is `ctx.os.openExternal` — the OS side of the app, i.e. the user's machine,
 // while the Python backend may live on the other end of an SSH connection.
-// The list itself is a SETTING (`PREF_DEFAULTS.browserSuffixes` is its only literal), so a
-// user can add a suffix without a second copy drifting from the one the pane reads.
-function isBrowserFile(path, suffixes = parseSuffixes(PREF_DEFAULTS.browserSuffixes)) {
+// The list is a SETTING (`PREF_DEFAULTS.browserSuffixes` is its only literal), so a user can add
+// a suffix without a second copy drifting from the one the pane reads. There is deliberately NO
+// default argument: a caller that forgets the list must get "not a page", never the enabled list,
+// or forgetting the prefs would silently re-arm a feature the user switched off.
+function isBrowserFile(path, suffixes) {
   const lower = String(path || '').toLowerCase()
 
   return (suffixes || []).some((suffix) => suffix && lower.endsWith(suffix))
 }
 
+// porcelain v2 reports the XY pair (index status + work-tree status) per entry, so a deletion
+// arrives as "D." or ".D" — never the bare "D". A 'D' in that pair means the ROW READS AS A
+// DELETION (also true for a conflict where our side is deleted, e.g. "DU"; a file may still be
+// on disk there), so its diff is the answer rather than an OS open: handing a deleted path to
+// the shell fails and raises the app's open-failed dialog for a row the user knows is gone.
+// Conflicts in general ('UU', 'AU') keep going to the editor/diff chain as before.
+const isDeletedCode = (code) => String(code || '').includes('D')
+
 /** Open one repo-relative path with the OS default app. False when this host has no OS door
- *  (the browser-hosted webapp), when the shell refused, or when the call threw — every caller
- *  keeps its own fallback for exactly that case. */
+ *  (the browser-hosted webapp), when the path is not one this pane may hand over, or when the
+ *  call threw — every caller keeps its own fallback for exactly those cases. */
 async function openInBrowser(repo, path) {
   const bridgeOs = ctxRef && ctxRef.os
+  const root = String(repo || '').replace(/[\\/]+$/, '')
+  const rel = String(path || '')
 
   if (!bridgeOs || typeof bridgeOs.openExternal !== 'function') return false
+  if (!root || !rel) return false
+  // The pane does this join itself, so it is the boundary that hands a string to the OS shell.
+  // Mirror the backend's own containment (`_inside` in dashboard/plugin_api.py): an absolute
+  // path or a '..' segment would leave the work tree, so both are refused instead of "opened".
+  if (/^[\\/]/.test(rel) || /^[a-zA-Z]:/.test(rel) || rel.split(/[\\/]/).includes('..')) return false
 
-  // `repo` is a root the backend resolved and `path` a repo-relative path it listed, so the
-  // join is inside the work tree; a trailing separator on the root would double the slash.
-  const abs = `${String(repo || '').replace(/[\\/]+$/, '')}/${path}`
+  const abs = `${root}/${rel}`
 
   try {
     return await bridgeOs.openExternal(abs)
@@ -664,6 +687,13 @@ function FileList({ browserSuffixes, files, pickedSet, onPick, onOpen }) {
   const t = usePluginI18n(ID)
   const ref = useRef(null)
   const [view, setView] = useState({ top: 0, height: 320 })
+  // Which row the pointer (or keyboard focus) is on. The copy button's reveal is a VALUE here,
+  // not a `group-hover:` class: a plugin only gets the utilities the app's Tailwind build already
+  // emitted, and `group-hover:pointer-events-auto` is not one of them (core reveals its own
+  // controls through NAMED groups — `/tab`, `/status-row`, `/project-header`). The clickable class
+  // therefore never existed: the button faded in and every click fell through to the row, which
+  // opened the file instead of copying its path.
+  const [hovered, setHovered] = useState(null)
   useEffect(() => {
     const el = ref.current
     if (!el || typeof ResizeObserver === 'undefined') return undefined
@@ -678,9 +708,12 @@ function FileList({ browserSuffixes, files, pickedSet, onPick, onOpen }) {
   const renderRow = (f) => {
     const stColor = codeColor(f.code)
     const stStyle = stColor ? { color: stColor } : undefined
+    const showCopy = hovered === f.path
     return jsxs('div', {
       className: 'group flex items-center gap-2 rounded px-1 text-xs hover:bg-(--ui-row-hover-background)',
       style: { height: ROW },
+      onMouseEnter: () => setHovered(f.path),
+      onMouseLeave: () => setHovered((h) => (h === f.path ? null : h)),
       children: [
         jsx('input', {
           type: 'checkbox',
@@ -690,7 +723,7 @@ function FileList({ browserSuffixes, files, pickedSet, onPick, onOpen }) {
         }),
         jsx('span', {
           className: 'flex min-w-0 flex-1 cursor-pointer items-center gap-2',
-          title: `${f.path} · ${t(isBrowserFile(f.path, browserSuffixes) ? 'tip.openHtml' : isNewFile(f.code) ? 'tip.untracked' : 'tip.row')}`,
+          title: `${f.path} · ${t(isBrowserFile(f.path, browserSuffixes) && !isDeletedCode(f.code) ? 'tip.openHtml' : isNewFile(f.code) ? 'tip.untracked' : 'tip.row')}`,
           onClick: () => void onOpen(f.path, f.code),
           children: [
             jsx('span', { style: { ...MONO, ...(stColor ? { color: stColor } : MUTED) }, children: f.code }),
@@ -698,12 +731,17 @@ function FileList({ browserSuffixes, files, pickedSet, onPick, onOpen }) {
           ]
         }),
         // Same door as a tree row: the row body opens the diff, so copying the repo-relative
-        // path needs its own button. Hidden by opacity only, so the path column never shifts.
+        // path needs its own button. Hidden by opacity only, so the path column never shifts —
+        // and the hit area follows the fade (inline, see `hovered`), so a click on the invisible
+        // corner still opens the row.
         jsx('button', {
           type: 'button',
-          className: 'ml-1 shrink-0 cursor-pointer rounded px-1 py-0.5 opacity-0 transition-opacity pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto hover:bg-(--ui-bg-tertiary)',
+          className: 'ml-1 shrink-0 cursor-pointer rounded px-1 py-0.5',
+          style: { opacity: showCopy ? 1 : 0, pointerEvents: showCopy ? 'auto' : 'none', transition: 'opacity 120ms' },
           title: t('tip.copyPath'),
           'aria-label': t('tip.copyPath'),
+          onFocus: () => setHovered(f.path),
+          onBlur: () => setHovered((h) => (h === f.path ? null : h)),
           onClick: (e) => { e.stopPropagation(); copyPath(f.path) },
           children: jsx(CopyIcon, {})
         })
@@ -715,7 +753,7 @@ function FileList({ browserSuffixes, files, pickedSet, onPick, onOpen }) {
     // Read scrollTop into a local BEFORE setView: React nulls e.currentTarget once the
     // handler returns, and the functional updater may run later — dereferencing it there
     // throws 'Cannot read properties of null (reading scrollTop)' and kills the pane.
-    onScroll: (e) => { if (virtual) { const st = e.currentTarget ? e.currentTarget.scrollTop : 0; setView((v) => (v.top === st ? v : { ...v, top: st })) } },
+    onScroll: (e) => { if (virtual) { const st = e.currentTarget ? e.currentTarget.scrollTop : 0; setView((v) => (v.top === st ? v : { ...v, top: st })) } setHovered((h) => (h === null ? h : null)) },
     className: 'min-h-0 flex-1 overflow-auto rounded border p-1',
     style: STROKE,
     children: jsx('div', {
@@ -739,13 +777,17 @@ function FileList({ browserSuffixes, files, pickedSet, onPick, onOpen }) {
 //
 // File rows share one click/hover contract in both modes: click = open in the editor,
 // hover = reveal the copy button.
-function SearchList({ all, browserSuffixes, files, filterActive, onOpen }) {
+function SearchList({ all, browserSuffixes, deleted, files, filterActive, onOpen }) {
   const t = usePluginI18n(ID)
   const ref = useRef(null)
   const [view, setView] = useState({ top: 0, height: 320 })
   // null = "user hasn't expanded anything yet" → all dirs start collapsed;
   // the first toggle materialises a concrete Set and keeps its state from then on.
   const [expanded, setExpanded] = useState(null)
+  // The copy button's reveal, same reason as FileList: the class-based door
+  // (`group-hover:pointer-events-auto`) is never emitted for a plugin, so the button has to be
+  // revealed and made clickable from a value.
+  const [hovered, setHovered] = useState(null)
   useEffect(() => {
     const el = ref.current
     if (!el || typeof ResizeObserver === 'undefined') return undefined
@@ -753,11 +795,19 @@ function SearchList({ all, browserSuffixes, files, filterActive, onOpen }) {
     ro.observe(el)
     return () => ro.disconnect()
   }, [])
+  // The listing arrives from `git ls-files --cached --others`, which keeps a tracked path that
+  // was deleted from the work tree; the tree navigates what is ON DISK, so those paths are
+  // dropped here — in tree mode AND in the filtered flat list.
+  const onDisk = useMemo(() => (deleted && deleted.size ? all.filter((p) => !deleted.has(p)) : all), [all, deleted])
+  const onDiskFlat = useMemo(
+    () => (deleted && deleted.size ? files.filter((p) => !deleted.has(p)) : files),
+    [files, deleted]
+  )
   // Build the prefix tree once per repo list; rebuild only when the list or mode changes.
   const tree = useMemo(() => {
     if (filterActive) return null
     const root = { name: '', path: '', isDir: true, children: new Map() }
-    for (const p of all) {
+    for (const p of onDisk) {
       const parts = p.split('/')
       let node = root
       parts.forEach((seg, i) => {
@@ -771,7 +821,7 @@ function SearchList({ all, browserSuffixes, files, filterActive, onOpen }) {
       })
     }
     return root
-  }, [all, filterActive])
+  }, [onDisk, filterActive])
   const open = useMemo(() => (expanded === null ? new Set() : expanded), [expanded])
   const toggle = useCallback((path) => {
     setExpanded((prev) => {
@@ -783,7 +833,7 @@ function SearchList({ all, browserSuffixes, files, filterActive, onOpen }) {
   // Unified windowed item list: directory rows (expandable) or flat filtered paths.
   const items = useMemo(() => {
     if (filterActive) {
-      return files.map((p) => ({ path: p, name: p.split('/').pop(), depth: 0, isDir: false }))
+      return onDiskFlat.map((p) => ({ path: p, name: p.split('/').pop(), depth: 0, isDir: false }))
     }
     if (!tree) return []
     const rows = []
@@ -799,18 +849,21 @@ function SearchList({ all, browserSuffixes, files, filterActive, onOpen }) {
     }
     walk(tree, 0)
     return rows
-  }, [filterActive, files, tree, open])
+  }, [filterActive, onDiskFlat, tree, open])
   const total = items.length
   const virtual = total > VIRTUAL_AFTER
   const start = virtual ? Math.max(0, Math.floor(view.top / ROW) - 6) : 0
   const end = virtual ? Math.min(total, Math.ceil((view.top + view.height) / ROW) + 6) : total
   const renderRow = (it) => {
     const isOpen = it.isDir && open.has(it.path)
+    const showCopy = !it.isDir && hovered === it.path
     return jsxs('div', {
       className: 'group flex min-w-0 cursor-pointer items-center gap-2 rounded px-1 text-xs hover:bg-(--ui-row-hover-background)',
       style: { height: ROW, paddingLeft: 4 + it.depth * 12 },
       title: it.isDir ? it.path : `${it.path} · ${t(isBrowserFile(it.path, browserSuffixes) ? 'tip.openHtml' : 'tip.openFile')}`,
       onClick: () => (it.isDir ? toggle(it.path) : void onOpen(it.path)),
+      onMouseEnter: () => setHovered(it.isDir ? null : it.path),
+      onMouseLeave: () => setHovered((h) => (h === it.path ? null : h)),
       children: [
         it.isDir
           ? jsx('svg', {
@@ -827,14 +880,16 @@ function SearchList({ all, browserSuffixes, files, filterActive, onOpen }) {
           children: it.name
         }),
         // The row opens the file (or toggles the folder), so copying its repo-relative path
-        // needs its own door. group-hover (a real emitted rule) fades it in over the row's
-        // 24px box; the hit area follows the fade, so a click on the invisible corner still
-        // opens the file.
+        // needs its own door. Revealed from `hovered` (see above) — the hit area follows the
+        // fade, so a click on the invisible corner still opens the file.
         jsx('button', {
           type: 'button',
-          className: 'ml-1 shrink-0 cursor-pointer rounded px-1 py-0.5 opacity-0 transition-opacity pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto hover:bg-(--ui-bg-tertiary)',
+          className: 'ml-1 shrink-0 cursor-pointer rounded px-1 py-0.5',
+          style: { opacity: showCopy ? 1 : 0, pointerEvents: showCopy ? 'auto' : 'none', transition: 'opacity 120ms' },
           title: t('tip.copyPath'),
           'aria-label': t('tip.copyPath'),
+          onFocus: () => setHovered(it.path),
+          onBlur: () => setHovered((h) => (h === it.path ? null : h)),
           onClick: (e) => { e.stopPropagation(); copyPath(it.path) },
           children: jsx(CopyIcon, {})
         })
@@ -846,7 +901,7 @@ function SearchList({ all, browserSuffixes, files, filterActive, onOpen }) {
     // Read scrollTop into a local BEFORE setView: React nulls e.currentTarget once the
     // handler returns, and the functional updater may run later — dereferencing it there
     // throws 'Cannot read properties of null (reading scrollTop)' and kills the pane.
-    onScroll: (e) => { if (virtual) { const st = e.currentTarget ? e.currentTarget.scrollTop : 0; setView((v) => (v.top === st ? v : { ...v, top: st })) } },
+    onScroll: (e) => { if (virtual) { const st = e.currentTarget ? e.currentTarget.scrollTop : 0; setView((v) => (v.top === st ? v : { ...v, top: st })) } setHovered((h) => (h === null ? h : null)) },
     className: 'max-h-64 min-h-0 overflow-auto rounded border p-1',
     style: STROKE,
     children: total
@@ -1429,11 +1484,11 @@ function GitPane() {
   // refuses, a transient backend error), and a binary has no text diff at all, so the
   // editor is the door that always has the file itself to show.
   // A page goes to the browser first: it renders, and the editor adds nothing there. The one
-  // exception is a work-tree-deleted row — there is no file to hand over, so its deletion
-  // diff stays the answer.
+  // exception is a deleted row (`code` carries a 'D' in its XY pair) — there is no file to hand
+  // over, so its deletion diff stays the answer.
   const openItem = useCallback(async (path, code) => {
     if (!repo) return
-    if (code !== 'D' && isBrowserFile(path, browserSuffixes) && await openInBrowser(repo, path)) return
+    if (!isDeletedCode(code) && isBrowserFile(path, browserSuffixes) && await openInBrowser(repo, path)) return
     for (const route of ['/tgit', '/open', '/vscode']) {
       try {
         await api(route, { repo, path, cwd: base || repo })
@@ -1559,6 +1614,14 @@ function GitPane() {
   }, [repo, base, run, t, refresh])
 
   const files = (status && status.files) || []
+  // `/files` is `git ls-files --cached --others`, and --cached still lists a tracked path that
+  // was deleted from the work tree, so the search tree would draw a row for a file that is not
+  // there. That row honours neither door (the OS door reports the miss as a success), so the
+  // tree drops every path this status read reports as deleted.
+  const deletedPaths = useMemo(
+    () => new Set(files.filter((f) => isDeletedCode(f.code)).map((f) => f.path)),
+    [files]
+  )
   // One Set for the whole render: every checkbox row and the discard dialog ask "is this
   // path picked?", and `picked.includes()` answers that in O(picked) — O(files × picked)
   // for a single repaint of a repo with hundreds of selected files.
@@ -1648,6 +1711,7 @@ function GitPane() {
             jsx(SearchList, {
               all: fileList,
               browserSuffixes,
+              deleted: deletedPaths,
               files: visibleFiles,
               filterActive: Boolean(debTerm || debSuffix),
               onOpen: openInEditor

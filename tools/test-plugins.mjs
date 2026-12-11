@@ -91,6 +91,17 @@ function staticChecks(id) {
     `${(source.match(/\r\n/g) || []).length} CRLF line(s)`
   )
 
+  // A plugin only gets the utilities the app's Tailwind build already emitted, and core reveals
+  // its own hover-only controls through NAMED groups (`group-hover/tab:…`). A bare `group-hover:`
+  // utility on a plugin element is therefore a class that does not exist — it looks right in
+  // source and the element never becomes clickable in the app (measured: git-ops' copy button).
+  const groupHover = [...source.matchAll(/className: '[^']*group-hover:[^']*'/g)].map(match => match[0])
+  check(
+    'no className leans on an unemitted group-hover: utility',
+    groupHover.length === 0,
+    groupHover.join(' | ').slice(0, 160)
+  )
+
   // A forgotten probe is a shipped log line in the user's desktop.log.
   const probeLine = source
     .split('\n')
@@ -713,37 +724,157 @@ return { GIT_PANE_ID, GitStatusChip }`
 
 // ── 2f. git-ops · the browser door for page files (shipped source) ───────────
 /**
- * Three rules decide whether a click lands in the browser or the editor, and each is silent
- * when wrong: the suffix test must not catch a lookalike (`page.html.bak`), the list it tests
- * must be the SAVED setting rather than a second literal, and the string handed to
- * `ctx.os.openExternal` must be a BARE absolute path — the app routes a `file:` URL to
- * reveal-in-file-manager, which opens Explorer instead of the page.
+ * Four rules decide whether a click lands in the browser or the editor, and each fails SILENTLY:
+ * the suffix test must not catch a lookalike (`page.html.bak`), the list must be the SAVED one,
+ * a deleted row must never reach the OS (porcelain v2 reports an XY pair, so the deletion is
+ * ".D"/"D.", not "D"), and the string handed to `ctx.os.openExternal` must be a bare absolute
+ * path INSIDE the work tree (a `file:` URL is routed to reveal-in-file-manager by the app).
  *
- * The `new Function` body is built from THIS repo's own `desktop/plugin.js`, read a few lines
- * up: that source is the subject of the test, and no network, argv or user input reaches it —
- * the same shape as every other slice in this file.
+ * Two rules for the assertions themselves, both learned from a review that broke the gate:
+ *   · every wiring assertion runs on COMMENT-STRIPPED source — a `// was: …` trailing comment
+ *     otherwise satisfies a raw substring check while the code is broken;
+ *   · the `ctxRef`/`store` globals the slices need are supplied AND the shipped wiring that arms
+ *     them (`ctxRef = ctx` in register) is asserted, because a slice with an injected global
+ *     passes whether or not the real plugin ever sets it.
+ *
+ * The `new Function` bodies are built from THIS repo's own `desktop/plugin.js`, read above: the
+ * plugin source is the subject of the test and no network, argv or user input reaches them — the
+ * same shape as every other slice in this file.
  */
+function stripJsComments(text) {
+  // Quote- and escape-aware, so a `//` inside a string literal is not a comment. Only used to
+  // remove dead text from the subject before a substring assertion; nothing here is executed.
+  // Regex literals are NOT recognised: a `/` standing in for a quote can make the stripper skip
+  // the rest of that line. Harmless for the code lines these assertions target, but do not reuse
+  // this to sanitise anything that matters.
+  let out = ''
+  let i = 0
+  let quote = null
+  let block = false
+
+  while (i < text.length) {
+    const c = text[i]
+    const n = text[i + 1]
+
+    if (block) {
+      if (c === '*' && n === '/') {
+        block = false
+        i += 2
+      } else {
+        i += 1
+      }
+    } else if (quote) {
+      out += c
+
+      if (c === '\\') {
+        out += n || ''
+        i += 2
+
+        continue
+      }
+
+      if (c === quote) quote = null
+      i += 1
+    } else if (c === '/' && n === '*') {
+      block = true
+      i += 2
+    } else if (c === '/' && n === '/') {
+      while (i < text.length && text[i] !== '\n') i += 1
+    } else {
+      if (c === "'" || c === '"' || c === '`') quote = c
+      out += c
+      i += 1
+    }
+  }
+
+  return out
+}
+
 async function gitopsBrowserChecks() {
   console.log('\n[logic] git-ops · browser door for page files (shipped source)')
 
   const source = fs.readFileSync(path.join(REPO, 'git-ops', 'desktop', 'plugin.js'), 'utf8')
+  const code = stripJsComments(source)
   const line = name => {
     const at = source.indexOf(`\nconst ${name} = `)
 
     return at < 0 ? null : source.slice(at + 1, source.indexOf('\n', at + 1))
   }
   const prefLine = line('PREF_DEFAULTS')
+  const prefsSrc = extract(source, ['const PREF_KEY', "/** '.meta, *.asset'"])
   const parse = extract(source, ['function parseSuffixes(text) {', '\n// ── files a browser should show'])
-  const match = extract(source, ['function isBrowserFile(path,', '/** Open one repo-relative path'])
+  const predicate = extract(source, ['function isBrowserFile(path, suffixes', '\n// porcelain v2 reports'])
+  const deleted = extract(source, ['const isDeletedCode = (code) =>', '/** Open one repo-relative path'])
   const open = extract(source, ['async function openInBrowser(repo, path) {', '\n// ── scoped timers'])
 
-  if (!prefLine || !parse || !match || !open) {
-    fail('could not extract PREF_DEFAULTS / parseSuffixes / isBrowserFile / openInBrowser')
+  if (!prefLine || !prefsSrc || !parse || !predicate || !deleted || !open) {
+    fail('could not extract PREF_DEFAULTS / prefs / parseSuffixes / isBrowserFile / isDeletedCode / openInBrowser')
 
     return
   }
 
-  const build = () => {
+  // Every build is wrapped: a slice that stopped compiling must FAIL this section, not abort the
+  // whole gate with a stack trace that skips every later plugin.
+  const build = (label, body, params = {}) => {
+    try {
+      return new Function(...Object.keys(params), body)(...Object.values(params))
+    } catch (error) {
+      fail(`${label} — the sliced source did not evaluate: ${error.message}`)
+
+      return null
+    }
+  }
+
+  const predicates = build(
+    'isBrowserFile / isDeletedCode',
+    [
+      prefLine,
+      parse,
+      predicate,
+      deleted,
+      'return { isBrowserFile, isDeletedCode, parseSuffixes, PREF_DEFAULTS }'
+    ].join('\n')
+  )
+
+  if (predicates) {
+    const { isBrowserFile, isDeletedCode, parseSuffixes, PREF_DEFAULTS } = predicates
+    const saved = parseSuffixes(PREF_DEFAULTS.browserSuffixes)
+
+    check('the default list covers .html and .htm', saved.includes('.html') && saved.includes('.htm'), saved.join())
+    check('a .html path is a browser file', isBrowserFile('src/index.html', saved) === true)
+    check('a .htm path is a browser file', isBrowserFile('a/page.htm', saved) === true)
+    check('the suffix test ignores case', isBrowserFile('SRC/Page.HTML', saved) === true)
+    check('a lookalike suffix is NOT a page', isBrowserFile('page.html.bak', saved) === false, 'page.html.bak')
+    check('a non-page file is untouched', isBrowserFile('a/main.ts', saved) === false)
+    check('a missing path is not a page', isBrowserFile(null, saved) === false && isBrowserFile('', saved) === false)
+    check('an omitted list fails CLOSED', isBrowserFile('a/x.html') === false, 'no default argument allowed')
+
+    // The saved list is what runs, so a custom suffix takes effect and dropping .html must send
+    // pages back to the editor.
+    check('a custom suffix from the setting is honoured', isBrowserFile('a/readme.md', ['.md']) === true)
+    check('dropping .html from the setting takes effect', isBrowserFile('a/x.html', ['.md']) === false)
+    check('an empty setting sends every row to the editor', isBrowserFile('a/x.html', []) === false)
+
+    // porcelain v2 hands the pane an XY pair; comparing against a bare "D" is dead code.
+    check('a work-tree deletion is recognised', isDeletedCode('.D') === true)
+    check('a staged deletion is recognised', isDeletedCode('D.') === true)
+    // A bare D is not a shape this backend emits; it is covered so a future producer cannot make
+    // the guard silently redundant.
+    check('a bare D from another producer reads as a deletion', isDeletedCode('D') === true)
+    check('a modified file is not a deletion', isDeletedCode('.M') === false, String(isDeletedCode('.M')))
+    check('a rename is not a deletion', isDeletedCode('R.') === false, String(isDeletedCode('R.')))
+    // Conflicts: "ours deleted" reads as a deletion row (its diff is the answer), a plain
+    // both-modified conflict does not. Pinned so a later "simplify the predicate" edit cannot
+    // flip the behaviour quietly.
+    check('a conflict with our side deleted reads as a deletion', isDeletedCode('DU') === true)
+    check('a renamed-by-us conflict also reads as a deletion', isDeletedCode('UD') === true)
+    check('a both-modified conflict is not a deletion', isDeletedCode('UU') === false)
+    check('an added-by-us conflict is not a deletion', isDeletedCode('AU') === false)
+    check('an untracked file is not a deletion', isDeletedCode('??') === false)
+    check('a missing code is not a deletion', isDeletedCode(null) === false && isDeletedCode('') === false)
+  }
+
+  {
     const state = { opened: [], threw: false, answer: true }
     const osCtx = {
       os: {
@@ -755,178 +886,207 @@ async function gitopsBrowserChecks() {
         }
       }
     }
-    const body = [
-      prefLine,
-      parse,
-      'let ctxRef = null',
-      match,
-      open,
-      'return { isBrowserFile, openInBrowser, PREF_DEFAULTS, parseSuffixes, setCtx: next => { ctxRef = next } }'
-    ].join('\n')
-    const api = new Function('console', body)({ warn() {} })
-
-    // The sliced helper reads the module-level ctx, which starts null: arm it with the stub,
-    // the way the plugin's own register() does.
-    api.setCtx(osCtx)
-
-    return { ...api, state, osCtx }
-  }
-
-  {
-    const { isBrowserFile, parseSuffixes, PREF_DEFAULTS } = build()
-    const saved = parseSuffixes(PREF_DEFAULTS.browserSuffixes)
-
-    check('the default list is a saved setting', typeof PREF_DEFAULTS.browserSuffixes === 'string', String(PREF_DEFAULTS.browserSuffixes))
-    check('the default list covers .html and .htm',
-      saved.includes('.html') && saved.includes('.htm'), saved.join())
-    check('a .html path is a browser file (default list)', isBrowserFile('src/index.html') === true)
-    check('a .htm path is a browser file (default list)', isBrowserFile('a/page.htm') === true)
-    check('the suffix test ignores case', isBrowserFile('SRC/Page.HTML') === true)
-    check('a lookalike suffix is NOT a page', isBrowserFile('page.html.bak') === false, 'page.html.bak')
-    check('a non-page file is untouched', isBrowserFile('a/main.ts') === false)
-    check('a missing path is not a page', isBrowserFile(null) === false && isBrowserFile('') === false)
-
-    // The saved list is what runs: a custom suffix must take effect, and dropping .html must
-    // send pages back to the editor.
-    check('a custom suffix from the setting is honoured', isBrowserFile('a/readme.md', ['.md']) === true)
-    check('dropping .html from the setting takes effect', isBrowserFile('a/x.html', ['.md']) === false)
-    check('an empty setting sends every row to the editor', isBrowserFile('a/x.html', []) === false)
-  }
-
-  {
-    const { openInBrowser, setCtx, state, osCtx } = build()
-
-    // A trailing separator on the root must not double the join; the Windows separator is
-    // built from its code point so this file carries no escape to get wrong.
-    const winRoot = ['D:', 'repo', 'ui'].join(String.fromCharCode(92)) + String.fromCharCode(92)
-
-    check('a page opens on a Windows root', (await openInBrowser(winRoot, 'page.html')) === true)
-    check(
-      'the trailing separator is stripped',
-      state.opened[0] === ['D:', 'repo', 'ui'].join(String.fromCharCode(92)) + '/page.html',
-      state.opened[0]
+    const opened = build(
+      'openInBrowser',
+      ['let ctxRef = null', open, 'return { openInBrowser, setCtx: next => { ctxRef = next } }'].join('\n')
     )
-    check('a file: URL is never used', !String(state.opened[0]).startsWith('file:'), state.opened[0])
 
-    state.opened.length = 0
-    await openInBrowser('/home/me/repo', 'a/b.html')
-    check('a POSIX root is left alone', state.opened[0] === '/home/me/repo/a/b.html', state.opened[0])
+    if (opened) {
+      const { openInBrowser, setCtx } = opened
+      const sep = String.fromCharCode(92)
 
-    setCtx(null)
-    check('no OS door answers false', (await openInBrowser('/r', 'x.html')) === false)
+      setCtx(osCtx)
+      const winRoot = ['D:', 'repo', 'ui'].join(sep) + sep
 
-    setCtx(osCtx)
-    state.threw = true
-    check('a throwing shell answers false', (await openInBrowser('/r', 'x.html')) === false)
+      check('a page opens on a Windows root', (await openInBrowser(winRoot, 'page.html')) === true)
+      check(
+        'the trailing separator is stripped',
+        state.opened[0] === ['D:', 'repo', 'ui'].join(sep) + '/page.html',
+        state.opened[0]
+      )
+      check('a file: URL is never used', !String(state.opened[0]).startsWith('file:'), state.opened[0])
 
-    state.threw = false
-    state.answer = false
-    check('a refused open answers false', (await openInBrowser('/r', 'x.html')) === false)
+      state.opened.length = 0
+      await openInBrowser('/home/me/repo', 'a/b.html')
+      check('a POSIX root is left alone', state.opened[0] === '/home/me/repo/a/b.html', state.opened[0])
+
+      // Containment: the pane does the join itself, so it is the boundary that reaches the shell.
+      state.opened.length = 0
+      check('a parent segment is refused', (await openInBrowser('/repo', '../x.html')) === false)
+      check('a backslash parent segment is refused',
+        (await openInBrowser(['D:', 'repo'].join(sep), ['..', 'x.html'].join(sep))) === false)
+      check('an absolute path is refused', (await openInBrowser('/repo', '/etc/x.html')) === false)
+      check('a drive-qualified path is refused', (await openInBrowser(['D:', 'repo'].join(sep), 'C:/x.html')) === false)
+      check('an empty root is refused', (await openInBrowser('', 'x.html')) === false)
+      check('an empty path is refused', (await openInBrowser('/r', '')) === false)
+      check('nothing reached the OS for a refused path', state.opened.length === 0, state.opened.join())
+
+      setCtx(null)
+      check('no OS door answers false', (await openInBrowser('/r', 'x.html')) === false)
+
+      setCtx(osCtx)
+      state.threw = true
+      check('a throwing shell answers false', (await openInBrowser('/r', 'x.html')) === false)
+
+      state.threw = false
+      state.answer = false
+      check('a refused open answers false', (await openInBrowser('/r', 'x.html')) === false)
+    }
   }
 
-  // A setting nothing reads — or a door nothing calls — is the defect this section exists for.
-  // These are static reads of the shipped source, which is what makes them cheap and exact.
-  check(
-    'the pane derives the list from the saved setting',
-    source.includes('parseSuffixes(prefs.browserSuffixes)')
-  )
-  // The toggle must gate that derivation, not the stored text: flipping it off has to leave the
-  // user's own suffix list intact for the next flip back.
-  check(
-    'the toggle empties the derived list without touching the saved text',
-    source.includes('prefs.browserOpen ? parseSuffixes(prefs.browserSuffixes) : []')
-  )
-  check(
-    'both rows read the derived list',
-    (source.match(/isBrowserFile\((?:f|it)\.path, browserSuffixes\)/g) || []).length === 2
-  )
-  check(
-    'both click paths read the derived list',
-    (source.match(/isBrowserFile\(path, browserSuffixes\) && await openInBrowser\(repo, path\)/g) || []).length === 2
-  )
-  check(
-    'the changed-file row still keeps its deletion diff',
-    source.includes("code !== 'D' && isBrowserFile(path, browserSuffixes)")
-  )
-  check(
-    'both lists advertise the browser in their tooltip',
-    source.includes("isBrowserFile(f.path, browserSuffixes) ? 'tip.openHtml'")
-      && source.includes("isBrowserFile(it.path, browserSuffixes) ? 'tip.openHtml'")
-  )
-
-  // The pref reaches four places; touching three ships a setting that saves and does nothing.
-  // The record path is driven for real: readPrefs must coerce a hand-edited or partial record,
-  // and savePrefs must persist the field — the two failures no rendering test can see.
   {
-    const prefsSrc = extract(source, ['const PREF_KEY', "/** '.meta, *.asset'"])
+    let record = {}
+    let written = null
+    let atomValue = {}
+    const prefs = build(
+      'readPrefs / savePrefs',
+      ['let store = null', prefsSrc, 'return { readPrefs, savePrefs, PREF_DEFAULTS, setStore: next => { store = next } }'].join('\n'),
+      { console: { warn() {} }, atom: () => ({ get: () => atomValue, set: value => { atomValue = value } }) }
+    )
 
-    if (!prefsSrc) {
-      fail('could not extract PREF_KEY…savePrefs from the source')
-    } else {
-      let record = {}
-      let written = null
-      const body = [
-        'let store = null',
-        prefsSrc,
-        'return { readPrefs, savePrefs, PREF_DEFAULTS, setStore: next => { store = next } }'
-      ].join('\n')
-      const api = new Function('console', 'atom', body)({ warn() {} }, () => ({ set: () => {} }))
-
-      api.setStore({
+    if (prefs) {
+      prefs.setStore({
         get: (key, dflt) => ({ ...dflt, ...record }),
         set: (key, value) => {
           written = value
+          // ctx.storage persists, so the next readPrefs() must see this write: savePrefs merges
+          // over the stored record, and a store that forgets would hide a wipe.
+          record = value
         }
       })
 
       check(
         'an absent record reads the default browser list',
-        api.readPrefs().browserSuffixes === api.PREF_DEFAULTS.browserSuffixes,
-        api.readPrefs().browserSuffixes
+        prefs.readPrefs().browserSuffixes === prefs.PREF_DEFAULTS.browserSuffixes,
+        prefs.readPrefs().browserSuffixes
       )
 
       record = { browserSuffixes: '.php, .md' }
-      check('a saved browser list is read back', api.readPrefs().browserSuffixes === '.php, .md', api.readPrefs().browserSuffixes)
+      check('a saved browser list is read back', prefs.readPrefs().browserSuffixes === '.php, .md', prefs.readPrefs().browserSuffixes)
 
       record = { browserSuffixes: 42 }
       check(
         'a non-string browser list falls back to the default',
-        api.readPrefs().browserSuffixes === api.PREF_DEFAULTS.browserSuffixes,
-        String(api.readPrefs().browserSuffixes)
+        prefs.readPrefs().browserSuffixes === prefs.PREF_DEFAULTS.browserSuffixes,
+        String(prefs.readPrefs().browserSuffixes)
       )
 
       record = { browserSuffixes: '' }
-      check('clearing the browser list is allowed (every row to the editor)', api.readPrefs().browserSuffixes === '')
+      check('clearing the browser list is allowed (every row to the editor)', prefs.readPrefs().browserSuffixes === '')
 
       record = {}
-      check('the browser toggle defaults to on', api.readPrefs().browserOpen === true)
+      check('the browser toggle defaults to on', prefs.readPrefs().browserOpen === true)
       record = { browserOpen: false }
-      check('an off switch survives a read', api.readPrefs().browserOpen === false)
+      check('an off switch survives a read', prefs.readPrefs().browserOpen === false)
       record = { browserOpen: 'no' }
-      check('a non-boolean toggle falls back to the default', api.readPrefs().browserOpen === true)
+      check('a non-boolean toggle falls back to the default', prefs.readPrefs().browserOpen === true)
 
-      api.savePrefs({ browserSuffixes: '.xhtml', pollSeconds: 5, scanDepth: 6 })
+      // `savePrefs` merges over the stored record: one field in must not wipe the rest.
+      record = {}
+      atomValue = {}
+      const first = prefs.savePrefs({ browserSuffixes: '.xhtml', browserOpen: false })
       check('savePrefs persists the browser list', written && written.browserSuffixes === '.xhtml', String(written && written.browserSuffixes))
+      check('savePrefs writes the toggle as a boolean', first.browserOpen === false, String(first.browserOpen))
 
-      api.savePrefs({})
-      check('savePrefs never writes undefined', written && written.browserSuffixes === '', String(written && written.browserSuffixes))
-      check('savePrefs writes the toggle as a boolean', written && written.browserOpen === true, String(written && written.browserOpen))
+      const partial = prefs.savePrefs({ pollSeconds: 30 })
+      check('a partial save keeps the suffix list', partial.browserSuffixes === '.xhtml', partial.browserSuffixes)
+      check('a partial save keeps the toggle off', partial.browserOpen === false, String(partial.browserOpen))
+      check('a partial save applies its own field', partial.pollSeconds === 30, String(partial.pollSeconds))
 
-      api.savePrefs({ browserOpen: false })
-      check('savePrefs keeps an off switch off', written && written.browserOpen === false, String(written && written.browserOpen))
+      const reset = prefs.savePrefs(prefs.PREF_DEFAULTS)
+      check('the reset path still resets', reset.browserSuffixes === prefs.PREF_DEFAULTS.browserSuffixes && reset.browserOpen === true, reset.browserSuffixes)
+      check('savePrefs never writes undefined', written && written.browserSuffixes === prefs.PREF_DEFAULTS.browserSuffixes)
     }
   }
 
-  check('the settings page edits the setting', source.includes('draft.browserSuffixes'))
-  check('the settings page offers the toggle', source.includes('checked: Boolean(draft.browserOpen)'))
-  check('the suffix box is disabled while the toggle is off', source.includes('disabled: !draft.browserOpen'))
+  // Wiring, on comment-stripped source: a `// was: …` comment must not satisfy any of these.
   check(
-    'both i18n bundles carry the setting labels',
-    (source.match(/browserLabel:/g) || []).length === 2 && (source.match(/browserHint:/g) || []).length === 2
+    'the pane derives the list from the saved setting',
+    code.includes('prefs.browserOpen ? parseSuffixes(prefs.browserSuffixes) : []')
+  )
+  check('the predicate takes its list as an argument', code.includes('function isBrowserFile(path, suffixes) {'))
+  check('the predicate has no fail-open default', !code.includes('function isBrowserFile(path, suffixes ='))
+  check(
+    'both click paths read the derived list',
+    (code.match(/isBrowserFile\(path, browserSuffixes\) && await openInBrowser\(repo, path\)/g) || []).length === 2
+  )
+  {
+    // Per piece, inside the handler: assert the guard and the browser call live in the
+    // changed-file row, without pinning one exact spelling that any reformat would red.
+    const at = code.indexOf('const openItem = useCallback(')
+    const openBody = at < 0 ? '' : code.slice(at, code.indexOf('}, [repo, base', at))
+
+    check('the changed-file row is found for the wiring check', Boolean(openBody))
+    check('the changed-file row guards on the deletion code', openBody.includes('isDeletedCode(code)'))
+    check('the changed-file row keeps its browser door', openBody.includes('isBrowserFile(path, browserSuffixes)'))
+    check('the changed-file row still calls the opener', openBody.includes('openInBrowser(repo, path)'))
+  }
+  {
+    // The search tree lists whatever /files returns, and that answer keeps a tracked path deleted
+    // from the work tree. The pane therefore subtracts the status-reported deletions before the
+    // tree is built, or a deleted .html row promises the browser and opens nothing.
+    const at = code.indexOf('const deletedPaths = useMemo(')
+    const memo = at < 0 ? '' : code.slice(at, code.indexOf('const repoReady', at))
+
+    check('the pane collects the deleted paths', Boolean(memo))
+    check('the deleted set comes from the status codes', memo.includes('isDeletedCode(f.code)'))
+    check('the tree drops those paths', code.includes('all.filter((p) => !deleted.has(p))'))
+    check('the flat filtered list drops them too', code.includes('files.filter((p) => !deleted.has(p))'))
+    check('both are fed to the tree widget', code.includes('deleted: deletedPaths'))
+  }
+  check(
+    'both row tooltips read the same predicate as the click',
+    code.includes("isBrowserFile(f.path, browserSuffixes) && !isDeletedCode(f.code) ? 'tip.openHtml'")
+      && code.includes("isBrowserFile(it.path, browserSuffixes) ? 'tip.openHtml'")
+  )
+
+  // The globals the slices inject must be armed by the shipped plugin, or the browser door is
+  // dead in production while every behavioural test above still passes.
+  check('register() arms the ctx the slices read', /register\(ctx\) \{[\s\S]*?ctxRef = ctx/.test(code))
+  check('register() arms the prefs store', /register\(ctx\) \{[\s\S]*?store = /.test(code))
+
+  check('the settings page edits the setting', code.includes('draft.browserSuffixes'))
+  check('the settings page offers the toggle', code.includes('checked: Boolean(draft.browserOpen)'))
+  check('the suffix box is disabled while the toggle is off', code.includes('disabled: !draft.browserOpen'))
+
+  // Each bundle on its own: counting key names across the whole file lets one bundle carry a key
+  // twice and the other none.
+  {
+    const enAt = source.indexOf('\n  en: {')
+    const zh = enAt < 0 ? '' : source.slice(source.indexOf('  zh: {'), enAt)
+    const en = enAt < 0 ? '' : source.slice(enAt)
+    const has = (bundle, key) => new RegExp(`\\b${key}:`).test(bundle)
+
+    for (const [label, bundle] of [['zh', zh], ['en', en]]) {
+      check(
+        `the ${label} bundle carries all three browser labels`,
+        has(bundle, 'browserToggle') && has(bundle, 'browserLabel') && has(bundle, 'browserHint')
+      )
+    }
+  }
+}
+
+/** The two copy buttons (changed-file rows and the search tree) reveal from React state, so the
+ *  hit area follows the fade. A CSS-only reveal is what silently broke them: `group-hover:` is not
+ *  an emitted utility for a plugin, so the button looked right, faded in, and never took a click
+ *  (the row underneath opened the file instead). */
+function gitopsCopyChecks() {
+  console.log('\n[logic] git-ops · copy button (shipped source)')
+
+  const source = fs.readFileSync(path.join(REPO, 'git-ops', 'desktop', 'plugin.js'), 'utf8')
+  const stateDriven = [...source.matchAll(/pointerEvents: showCopy \? 'auto' : 'none'/g)].length
+  const hoverFeeds = [...source.matchAll(/onMouseEnter: \(\) => setHovered\(/g)].length
+
+  check('both copy buttons take their hit area from state', stateDriven === 2, `found ${stateDriven}`)
+  check('both rows feed that state on hover', hoverFeeds === 2, `found ${hoverFeeds}`)
+  check(
+    'no copy button relies on a CSS-only reveal',
+    !/opacity-0[^']*group-hover/.test(source),
+    'a group-hover reveal is dead in the app'
   )
   check(
-    'both i18n bundles carry the toggle label',
-    (source.match(/browserToggle:/g) || []).length === 2
+    'copyPath still writes through the SDK clipboard helper',
+    /function copyPath\(path\)[\s\S]{0,300}writeClipboardText\(path\)/.test(source)
   )
 }
 
@@ -950,6 +1110,7 @@ if (targets.includes('turn-indicator')) {
 
 if (targets.includes('git-ops')) {
   gitopsChipChecks()
+  gitopsCopyChecks()
   await gitopsBrowserChecks()
 }
 
