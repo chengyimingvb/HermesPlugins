@@ -1,7 +1,7 @@
 {
   "name": "git-ops",
   "label": "Git Ops",
-  "description": "Repo discovery, status, diffs, generated commit messages, commit, push, pull, discard and finishing a conflicted operation — backed by the git-ops agent plugin, with the git trace of every mutation in a collapsible log drawer, and a status-bar chip that opens the pane in one click. Rows whose suffix is in the configurable browser list (default .html, .htm) open in the OS default browser instead of the editor.",
-  "version": "0.16.0",
+  "description": "Repo discovery, status, diffs, generated commit messages, commit, push, pull, discard and finishing a conflicted operation — backed by the git-ops agent plugin, with the git trace of every mutation in a collapsible log drawer, and a status-bar chip that opens the pane in one click. Rows whose suffix is in the configurable browser list (default .html, .htm), behind an on/off switch, open in the OS default browser instead of the editor.",
+  "version": "0.17.0",
   "api": "plugin_api.py"
 }

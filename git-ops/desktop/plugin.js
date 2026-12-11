@@ -2,7 +2,7 @@
 // Plain ESM, no JSX: UI is built with jsx()/jsxs() from react/jsx-runtime.
 
 import {
-  atom, host, useValue, usePluginI18n, Button, Textarea, Input, Codicon,
+  atom, host, useValue, usePluginI18n, Button, Textarea, Input, Codicon, Switch,
   Dialog, DialogContent, DialogHeader, DialogTitle, writeClipboardText,
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger
 } from '@hermes/plugin-sdk'
@@ -94,7 +94,7 @@ const VIRTUAL_AFTER = 150
 // Settings ▸ Plugins ▸ Git Ops.
 
 const PREF_KEY = 'prefs'
-const PREF_DEFAULTS = { ignoreSuffixes: '.meta', browserSuffixes: '.html, .htm', pollSeconds: 5, scanDepth: 6 }
+const PREF_DEFAULTS = { ignoreSuffixes: '.meta', browserOpen: true, browserSuffixes: '.html, .htm', pollSeconds: 5, scanDepth: 6 }
 const POLL_MIN_S = 2
 const POLL_MAX_S = 120
 const DEPTH_MIN = 1
@@ -120,6 +120,7 @@ function readPrefs() {
     ignoreSuffixes: typeof raw.ignoreSuffixes === 'string'
       ? raw.ignoreSuffixes
       : PREF_DEFAULTS.ignoreSuffixes,
+    browserOpen: typeof raw.browserOpen === 'boolean' ? raw.browserOpen : PREF_DEFAULTS.browserOpen,
     browserSuffixes: typeof raw.browserSuffixes === 'string'
       ? raw.browserSuffixes
       : PREF_DEFAULTS.browserSuffixes,
@@ -133,6 +134,7 @@ const $prefs = atom(PREF_DEFAULTS)
 function savePrefs(next) {
   const clean = {
     ignoreSuffixes: String(next.ignoreSuffixes || ''),
+    browserOpen: typeof next.browserOpen === 'boolean' ? next.browserOpen : PREF_DEFAULTS.browserOpen,
     browserSuffixes: String(next.browserSuffixes || ''),
     pollSeconds: clampInt(next.pollSeconds, POLL_MIN_S, POLL_MAX_S, PREF_DEFAULTS.pollSeconds),
     scanDepth: clampInt(next.scanDepth, DEPTH_MIN, DEPTH_MAX, PREF_DEFAULTS.scanDepth)
@@ -351,6 +353,7 @@ const MESSAGES = {
       intro: '面板行为。保存后立即生效。',
       ignoreLabel: '忽略的后缀（逗号分隔）',
       ignoreHint: '文件搜索里隐藏这些后缀，如 .meta 用于 Unity 工程',
+      browserToggle: '点击时用浏览器打开',
       browserLabel: '用浏览器打开的后缀（逗号分隔）',
       browserHint: '这些后缀的文件行点击改用系统默认浏览器打开，留空则全部走编辑器',
       pollLabel: '轮询间隔（秒）',
@@ -467,6 +470,7 @@ const MESSAGES = {
       intro: 'Pane behaviour. Changes apply as soon as they are saved.',
       ignoreLabel: 'Ignored suffixes (comma separated)',
       ignoreHint: 'Hidden from file search, e.g. .meta for Unity projects',
+      browserToggle: 'Open in the browser on click',
       browserLabel: 'Opened in the default browser (comma separated)',
       browserHint: 'Rows with these suffixes open in the OS default browser; empty sends every row to the editor',
       pollLabel: 'Poll interval (seconds)',
@@ -1033,8 +1037,13 @@ function GitPane() {
   const prefs = useValue($prefs)
   const suffixes = useMemo(() => parseSuffixes(prefs.ignoreSuffixes), [prefs.ignoreSuffixes])
   // Which rows hand the file to the OS default app (the browser) instead of the editor.
-  // Derived from the saved setting, so a suffix saved in Settings reaches both lists.
-  const browserSuffixes = useMemo(() => parseSuffixes(prefs.browserSuffixes), [prefs.browserSuffixes])
+  // Derived from the saved setting, so a suffix saved in Settings reaches both lists; the
+  // toggle off empties the list — one code path serves both states, and the user's own
+  // suffix text survives a flip instead of being overwritten with ''.
+  const browserSuffixes = useMemo(
+    () => (prefs.browserOpen ? parseSuffixes(prefs.browserSuffixes) : []),
+    [prefs.browserOpen, prefs.browserSuffixes]
+  )
   const pollMs = Math.min(POLL_MAX_S, Math.max(POLL_MIN_S, prefs.pollSeconds)) * 1000
 
   const cwd = useValue(host.state.cwd)
@@ -1827,9 +1836,20 @@ function SettingsPage() {
         jsx(Input, { value: draft.ignoreSuffixes, onChange: set('ignoreSuffixes') }),
         jsx('span', { className: 'text-xs', style: MUTED, children: t('settings.ignoreHint') })
       ] }),
+      jsxs('div', { className: 'flex items-center justify-between gap-2', children: [
+        jsx('span', { className: 'text-xs font-medium', children: t('settings.browserToggle') }),
+        jsx(Switch, {
+          checked: Boolean(draft.browserOpen),
+          onCheckedChange: (on) => setDraft((prev) => ({ ...prev, browserOpen: Boolean(on) }))
+        })
+      ] }),
       jsxs('label', { className: 'flex flex-col gap-1', children: [
         jsx('span', { className: 'text-xs font-medium', children: t('settings.browserLabel') }),
-        jsx(Input, { value: draft.browserSuffixes, onChange: set('browserSuffixes') }),
+        jsx(Input, {
+          value: draft.browserSuffixes,
+          disabled: !draft.browserOpen,
+          onChange: set('browserSuffixes')
+        }),
         jsx('span', { className: 'text-xs', style: MUTED, children: t('settings.browserHint') })
       ] }),
       jsxs('label', { className: 'flex flex-col gap-1', children: [

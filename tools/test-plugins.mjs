@@ -830,6 +830,12 @@ async function gitopsBrowserChecks() {
     'the pane derives the list from the saved setting',
     source.includes('parseSuffixes(prefs.browserSuffixes)')
   )
+  // The toggle must gate that derivation, not the stored text: flipping it off has to leave the
+  // user's own suffix list intact for the next flip back.
+  check(
+    'the toggle empties the derived list without touching the saved text',
+    source.includes('prefs.browserOpen ? parseSuffixes(prefs.browserSuffixes) : []')
+  )
   check(
     'both rows read the derived list',
     (source.match(/isBrowserFile\((?:f|it)\.path, browserSuffixes\)/g) || []).length === 2
@@ -892,18 +898,35 @@ async function gitopsBrowserChecks() {
       record = { browserSuffixes: '' }
       check('clearing the browser list is allowed (every row to the editor)', api.readPrefs().browserSuffixes === '')
 
+      record = {}
+      check('the browser toggle defaults to on', api.readPrefs().browserOpen === true)
+      record = { browserOpen: false }
+      check('an off switch survives a read', api.readPrefs().browserOpen === false)
+      record = { browserOpen: 'no' }
+      check('a non-boolean toggle falls back to the default', api.readPrefs().browserOpen === true)
+
       api.savePrefs({ browserSuffixes: '.xhtml', pollSeconds: 5, scanDepth: 6 })
       check('savePrefs persists the browser list', written && written.browserSuffixes === '.xhtml', String(written && written.browserSuffixes))
 
       api.savePrefs({})
       check('savePrefs never writes undefined', written && written.browserSuffixes === '', String(written && written.browserSuffixes))
+      check('savePrefs writes the toggle as a boolean', written && written.browserOpen === true, String(written && written.browserOpen))
+
+      api.savePrefs({ browserOpen: false })
+      check('savePrefs keeps an off switch off', written && written.browserOpen === false, String(written && written.browserOpen))
     }
   }
 
   check('the settings page edits the setting', source.includes('draft.browserSuffixes'))
+  check('the settings page offers the toggle', source.includes('checked: Boolean(draft.browserOpen)'))
+  check('the suffix box is disabled while the toggle is off', source.includes('disabled: !draft.browserOpen'))
   check(
     'both i18n bundles carry the setting labels',
     (source.match(/browserLabel:/g) || []).length === 2 && (source.match(/browserHint:/g) || []).length === 2
+  )
+  check(
+    'both i18n bundles carry the toggle label',
+    (source.match(/browserToggle:/g) || []).length === 2
   )
 }
 
