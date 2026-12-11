@@ -264,8 +264,13 @@ def tgit(payload: dict = Body(...)) -> dict[str, Any]:
                      _base(payload.get("cwd")))
 
 
-def launch_editor(repo: str, path: str, cwd: str) -> dict[str, Any]:
-    """Open one work-tree file: Winc when it is installed, else VS Code.
+def launch_editor(repo: str, path: str, cwd: str, editor: str = "auto") -> dict[str, Any]:
+    """Open one work-tree file in the editor the pane asked for.
+
+    ``editor`` is the Settings ▸ Plugins choice: ``"vscode"`` skips Winc entirely, while
+    ``"winc"`` and the default ``"auto"`` both try Winc first and fall back to VS Code when
+    it is absent — or registered but unable to start — so one preference can never leave a
+    click with no editor.
 
     No tracking check: this door exists for the paths TortoiseGit refuses (untracked,
     binary) and for files whose diff is empty. A deleted file has nothing on disk to
@@ -276,17 +281,18 @@ def launch_editor(repo: str, path: str, cwd: str) -> dict[str, Any]:
     if not os.path.isfile(target):
         raise gitops.GitOpsError(f"no such file on disk: {path}")
     bridge = _bridge()
-    winc = bridge.winc_exe()
-    # Winc's --launcher returns once its window is up, so the pid here is not the GUI's
-    # and only VS Code (``-g``, its gutter shows what changed) can be raised by pid.
-    # A registered Winc that cannot start (corrupt, blocked by AV) is still no editor,
-    # so this door hands the file to VS Code rather than reporting a failure.
-    if winc:
-        try:
-            bridge.spawn_editor(winc, ["--launcher", target], top, front=False)
-            return {"launched": True, "editor": "winc", "exe": winc, "path": target}
-        except OSError:
-            pass
+    if editor != "vscode":
+        winc = bridge.winc_exe()
+        # Winc's --launcher returns once its window is up, so the pid here is not the GUI's
+        # and only VS Code (``-g``, its gutter shows what changed) can be raised by pid.
+        # A registered Winc that cannot start (corrupt, blocked by AV) is still no editor,
+        # so this door hands the file to VS Code rather than reporting a failure.
+        if winc:
+            try:
+                bridge.spawn_editor(winc, ["--launcher", target], top, front=False)
+                return {"launched": True, "editor": "winc", "exe": winc, "path": target}
+            except OSError:
+                pass
     exe = bridge.code_exe()
     bridge.spawn_editor(exe, ["-g", target], top, front=True)
     return {"launched": True, "editor": "vscode", "exe": exe, "path": target}
@@ -294,10 +300,13 @@ def launch_editor(repo: str, path: str, cwd: str) -> dict[str, Any]:
 
 @router.post("/open")
 def open_file(payload: dict = Body(...)) -> dict[str, Any]:
-    """Open the path in Winc, or VS Code when Winc is absent. Any error here means the
-    UI falls back to ``/diff``."""
+    """Open the path in the chosen editor (Winc unless VS Code is picked). Any error here
+    means the UI falls back to ``/diff``."""
+    # An unknown value resolves to "auto": a hand-written body must never be able to pick
+    # a third door, and the pane's stored pref is validated in the same spirit.
+    editor = payload.get("editor") if payload.get("editor") in ("winc", "vscode") else "auto"
     return _envelope(launch_editor, payload.get("repo") or ".", payload.get("path") or "",
-                     _base(payload.get("cwd")))
+                     _base(payload.get("cwd")), editor)
 
 
 @router.post("/vscode")

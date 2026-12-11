@@ -981,6 +981,15 @@ async function gitopsBrowserChecks() {
       record = { browserOpen: 'no' }
       check('a non-boolean toggle falls back to the default', prefs.readPrefs().browserOpen === true)
 
+      // The editor choice is a closed set: the backend refuses anything else, so a junk
+      // value must never leave the pane sending a door that does not exist.
+      record = {}
+      check('the editor choice defaults to auto', prefs.readPrefs().editor === prefs.PREF_DEFAULTS.editor, prefs.readPrefs().editor)
+      record = { editor: 'vscode' }
+      check('a saved editor choice is read back', prefs.readPrefs().editor === 'vscode', prefs.readPrefs().editor)
+      record = { editor: 'vim' }
+      check('an unknown editor choice falls back to the default', prefs.readPrefs().editor === prefs.PREF_DEFAULTS.editor, prefs.readPrefs().editor)
+
       // `savePrefs` merges over the stored record: one field in must not wipe the rest.
       record = {}
       atomValue = {}
@@ -992,6 +1001,11 @@ async function gitopsBrowserChecks() {
       check('a partial save keeps the suffix list', partial.browserSuffixes === '.xhtml', partial.browserSuffixes)
       check('a partial save keeps the toggle off', partial.browserOpen === false, String(partial.browserOpen))
       check('a partial save applies its own field', partial.pollSeconds === 30, String(partial.pollSeconds))
+
+      check('savePrefs keeps a valid editor choice', prefs.savePrefs({ editor: 'winc' }).editor === 'winc')
+      check('savePrefs rejects an unknown editor choice',
+            prefs.savePrefs({ editor: 'nope' }).editor === prefs.PREF_DEFAULTS.editor,
+            String(prefs.savePrefs({ editor: 'nope' }).editor))
 
       const reset = prefs.savePrefs(prefs.PREF_DEFAULTS)
       check('the reset path still resets', reset.browserSuffixes === prefs.PREF_DEFAULTS.browserSuffixes && reset.browserOpen === true, reset.browserSuffixes)
@@ -1037,7 +1051,13 @@ async function gitopsBrowserChecks() {
   check(
     'both row tooltips read the same predicate as the click',
     code.includes("isBrowserFile(f.path, browserSuffixes) && !isDeletedCode(f.code) ? 'tip.openHtml'")
-      && code.includes("isBrowserFile(it.path, browserSuffixes) ? 'tip.openHtml'")
+      && code.includes('const fileTip = (path) => (isBrowserFile(path, browserSuffixes)')
+  )
+  // The editor choice must reach the door that acts on it: a stored pref the request never
+  // carries is a setting that does nothing.
+  check(
+    'both /open bodies carry the editor choice',
+    (code.match(/await api\(route, \{ repo, path, cwd: base \|\| repo, editor: prefs\.editor \}\)/g) || []).length === 2
   )
 
   // The globals the slices inject must be armed by the shipped plugin, or the browser door is

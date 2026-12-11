@@ -326,6 +326,43 @@ def main() -> int:
             check("POST /open spawns exactly one editor and does not raise Winc's pid",
                   len(calls) == 1 and raised == [], f"calls={calls} raised={raised}")
 
+            # Settings ▸ Plugins ▸ Open files with: an explicit VS Code choice must skip the
+            # Winc probe entirely, or that setting only pretends to be honoured.
+            calls.clear()
+            raised.clear()
+            bridge.code_exe = lambda: r"C:\Program Files\Microsoft VS Code\Code.exe"
+            bridge.winc_exe = lambda: (_ for _ in ()).throw(AssertionError("Winc must not be asked"))
+            r = client.post(f"{BASE}/open",
+                            json={"repo": ".", "path": "readme.txt", "cwd": work,
+                                  "editor": "vscode"}).json()
+            check("POST /open with editor=vscode never probes Winc",
+                  r.get("ok") and r["data"]["editor"] == "vscode", r)
+            args = calls[0] if calls else []
+            check("POST /open with editor=vscode still asks for -g", args[1:2] == ["-g"], args)
+
+            # An explicit Winc choice is not a hard wall: a missing Winc still opens the file
+            # with VS Code, exactly like 'auto'.
+            calls.clear()
+            bridge.winc_exe = lambda: None
+            r = client.post(f"{BASE}/open",
+                            json={"repo": ".", "path": "readme.txt", "cwd": work,
+                                  "editor": "winc"}).json()
+            check("POST /open with editor=winc falls back to VS Code when Winc is absent",
+                  r.get("ok") and r["data"]["editor"] == "vscode", r)
+
+            # An unknown value resolves to 'auto': a hand-written body must never pick a
+            # third door.
+            calls.clear()
+            bridge.winc_exe = lambda: r"D:\Program Files\winc\winc.exe"
+            r = client.post(f"{BASE}/open",
+                            json={"repo": ".", "path": "readme.txt", "cwd": work,
+                                  "editor": "emacs"}).json()
+            check("POST /open treats an unknown editor as auto (Winc preferred)",
+                  r.get("ok") and r["data"]["editor"] == "winc", r)
+            # The checks below count window raises from an EMPTY start: VSCode-forced opens
+            # above raised the stub pid, so hand them a clean list.
+            raised.clear()
+
             calls.clear()
             bridge.winc_exe = lambda: None
             bridge.code_exe = lambda: r"C:\Program Files\Microsoft VS Code\Code.exe"

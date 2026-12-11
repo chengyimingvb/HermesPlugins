@@ -97,7 +97,14 @@ const VIRTUAL_AFTER = 150
 // Settings ▸ Plugins ▸ Git Ops.
 
 const PREF_KEY = 'prefs'
-const PREF_DEFAULTS = { ignoreSuffixes: '.meta', browserOpen: true, browserSuffixes: '.html, .htm', pollSeconds: 5, scanDepth: 6 }
+// `editor` is the Settings ▸ Plugins choice for the /open door. 'auto' and 'winc' both
+// prefer Winc and fall back to VS Code (absent, or unable to start), so neither can leave a
+// click with no editor; 'vscode' skips Winc entirely. The backend validates the same set.
+const EDITOR_CHOICES = ['auto', 'winc', 'vscode']
+// The dropdown's label keys, in EDITOR_CHOICES order — one map, so the menu and the stored
+// record can never disagree about which choice is listed or in effect.
+const EDITOR_LABELS = { auto: 'settings.editorAuto', winc: 'settings.editorWinc', vscode: 'settings.editorVscode' }
+const PREF_DEFAULTS = { ignoreSuffixes: '.meta', editor: 'auto', browserOpen: true, browserSuffixes: '.html, .htm', pollSeconds: 5, scanDepth: 6 }
 const POLL_MIN_S = 2
 const POLL_MAX_S = 120
 const DEPTH_MIN = 1
@@ -123,6 +130,7 @@ function readPrefs() {
     ignoreSuffixes: typeof raw.ignoreSuffixes === 'string'
       ? raw.ignoreSuffixes
       : PREF_DEFAULTS.ignoreSuffixes,
+    editor: EDITOR_CHOICES.includes(raw.editor) ? raw.editor : PREF_DEFAULTS.editor,
     browserOpen: typeof raw.browserOpen === 'boolean' ? raw.browserOpen : PREF_DEFAULTS.browserOpen,
     browserSuffixes: typeof raw.browserSuffixes === 'string'
       ? raw.browserSuffixes
@@ -145,6 +153,7 @@ function savePrefs(next) {
   }
   const clean = {
     ignoreSuffixes: String(merged.ignoreSuffixes || ''),
+    editor: EDITOR_CHOICES.includes(merged.editor) ? merged.editor : PREF_DEFAULTS.editor,
     browserOpen: typeof merged.browserOpen === 'boolean' ? merged.browserOpen : PREF_DEFAULTS.browserOpen,
     browserSuffixes: String(merged.browserSuffixes || ''),
     pollSeconds: clampInt(merged.pollSeconds, POLL_MIN_S, POLL_MAX_S, PREF_DEFAULTS.pollSeconds),
@@ -192,6 +201,9 @@ function isBrowserFile(path, suffixes) {
 // the shell fails and raises the app's open-failed dialog for a row the user knows is gone.
 // Conflicts in general ('UU', 'AU') keep going to the editor/diff chain as before.
 const isDeletedCode = (code) => String(code || '').includes('D')
+
+/** The label a tooltip quotes: the editor a click actually tries first. */
+const editorName = (editor) => (editor === 'vscode' ? 'VS Code' : 'Winc')
 
 /** Open one repo-relative path with the OS default app. False when this host has no OS door
  *  (the browser-hosted webapp), when the path is not one this pane may hand over, or when the
@@ -291,7 +303,7 @@ const MESSAGES = {
     },
     tip: {
       row: '点击打开 diff（TortoiseGit / Winc / VS Code）',
-      openFile: '点击用编辑器打开（Winc / VS Code）',
+      openFile: (name) => `点击用编辑器打开（${name}）`,
       openHtml: '点击用默认浏览器打开',
       copyPath: '复制工程内路径',
       untracked: '新文件：放弃修改不会删除它'
@@ -378,6 +390,11 @@ const MESSAGES = {
     },
     settings: {
       intro: '面板行为。保存后立即生效。',
+      editorLabel: '打开文件的软件',
+      editorHint: '自动 / Winc 都优先 Winc，未安装或启动失败时回退 VS Code；选 VS Code 则完全不走 Winc',
+      editorAuto: '自动（Winc 优先）',
+      editorWinc: 'Winc',
+      editorVscode: 'VS Code',
       ignoreLabel: '忽略的后缀（逗号分隔）',
       ignoreHint: '文件搜索里隐藏这些后缀，如 .meta 用于 Unity 工程',
       browserToggle: '点击时用浏览器打开',
@@ -411,7 +428,7 @@ const MESSAGES = {
     },
     tip: {
       row: 'Click to open the diff (TortoiseGit / Winc / VS Code)',
-      openFile: 'Click to open in the editor (Winc / VS Code)',
+      openFile: (name) => `Click to open in the editor (${name})`,
       openHtml: 'Click to open in the default browser',
       copyPath: 'Copy the repo-relative path',
       untracked: 'New file: discarding never deletes it'
@@ -496,6 +513,11 @@ const MESSAGES = {
     },
     settings: {
       intro: 'Pane behaviour. Changes apply as soon as they are saved.',
+      editorLabel: 'Editor for opening files',
+      editorHint: 'Auto and Winc both prefer Winc and fall back to VS Code when it is missing or fails to start; VS Code never touches Winc',
+      editorAuto: 'Auto (Winc first)',
+      editorWinc: 'Winc',
+      editorVscode: 'VS Code',
       ignoreLabel: 'Ignored suffixes (comma separated)',
       ignoreHint: 'Hidden from file search, e.g. .meta for Unity projects',
       browserToggle: 'Open in the browser on click',
@@ -784,6 +806,9 @@ function FileList({ browserSuffixes, files, pickedSet, onPick, onOpen }) {
 // hover = reveal the copy button.
 function SearchList({ all, browserSuffixes, deleted, files, filterActive, onOpen }) {
   const t = usePluginI18n(ID)
+  // Only the tooltip needs it: which editor a file row opens comes from the /open door the
+  // pane sends, so the tree quotes that same preference instead of a fixed "Winc / VS Code".
+  const editor = useValue($prefs).editor
   const ref = useRef(null)
   const [view, setView] = useState({ top: 0, height: 320 })
   // null = "user hasn't expanded anything yet" → all dirs start collapsed;
@@ -859,13 +884,18 @@ function SearchList({ all, browserSuffixes, deleted, files, filterActive, onOpen
   const virtual = total > VIRTUAL_AFTER
   const start = virtual ? Math.max(0, Math.floor(view.top / ROW) - 6) : 0
   const end = virtual ? Math.min(total, Math.ceil((view.top + view.height) / ROW) + 6) : total
+  // A plain-string key takes no arguments, so only the editor tip is parameterised: the row
+  // tooltip names the editor this click will actually try first.
+  const fileTip = (path) => (isBrowserFile(path, browserSuffixes)
+    ? t('tip.openHtml')
+    : t('tip.openFile', editorName(editor)))
   const renderRow = (it) => {
     const isOpen = it.isDir && open.has(it.path)
     const showCopy = !it.isDir && hovered === it.path
     return jsxs('div', {
       className: 'group flex min-w-0 cursor-pointer items-center gap-2 rounded px-1 text-xs hover:bg-(--ui-row-hover-background)',
       style: { height: ROW, paddingLeft: 4 + it.depth * 12 },
-      title: it.isDir ? it.path : `${it.path} · ${t(isBrowserFile(it.path, browserSuffixes) ? 'tip.openHtml' : 'tip.openFile')}`,
+      title: it.isDir ? it.path : `${it.path} · ${fileTip(it.path)}`,
       onClick: () => (it.isDir ? toggle(it.path) : void onOpen(it.path)),
       onMouseEnter: () => setHovered(it.isDir ? null : it.path),
       onMouseLeave: () => setHovered((h) => (h === it.path ? null : h)),
@@ -1463,9 +1493,10 @@ function GitPane() {
   // File-tree row click: the editor only. The tree navigates the work tree (no diff to
   // show for a clean file), and /open takes every path that exists on disk — a tracked
   // file deleted from the work tree is the one failure, and its reason is reported.
-  // `/open` is the current editor door (Winc when installed, VS Code otherwise). A backend
-  // that has not been restarted since the route rename still serves only `/vscode`, so a 404
-  // retries there instead of failing the click; any other error is the real answer.
+  // `/open` is the current editor door (the Settings ▸ Plugins choice: Winc first, or VS
+  // Code alone). A backend that has not been restarted since the route rename still serves
+  // only `/vscode`, so a 404 retries there instead of failing the click; any other error is
+  // the real answer.
   // A page goes to the browser instead — the tree only lists files that exist, and a host
   // without an OS door answers false, so the editor chain still runs as the fallback.
   const openInEditor = useCallback(async (path) => {
@@ -1474,15 +1505,15 @@ function GitPane() {
     let lastError = null
     for (const route of ['/open', '/vscode']) {
       try {
-        await api(route, { repo, path, cwd: base || repo })
+        await api(route, { repo, path, cwd: base || repo, editor: prefs.editor })
         return
       } catch (err) {
         lastError = err
-        if (!/^404/.test(err.message || '')) break
+        if (!/^404\b/.test(err.message || '')) break
       }
     }
     toast(t('toast.openFailed', lastError ? lastError.message : 'unknown'), 'error')
-  }, [repo, base, browserSuffixes, t, toast])
+  }, [repo, base, browserSuffixes, prefs.editor, t, toast])
 
   // Row click: TortoiseGit's own window → the file in the editor (Winc, else VS Code)
   // → the in-pane dialog. Any /tgit failure falls through (not installed, a path it
@@ -1496,14 +1527,14 @@ function GitPane() {
     if (!isDeletedCode(code) && isBrowserFile(path, browserSuffixes) && await openInBrowser(repo, path)) return
     for (const route of ['/tgit', '/open', '/vscode']) {
       try {
-        await api(route, { repo, path, cwd: base || repo })
+        await api(route, { repo, path, cwd: base || repo, editor: prefs.editor })
         return
       } catch (err) {
         console.warn(`[git-ops] ${route} unavailable:`, err.message)
       }
     }
     await openDiff(path, code === '??')
-  }, [repo, base, browserSuffixes, openDiff])
+  }, [repo, base, browserSuffixes, prefs.editor, openDiff])
 
   const run = useCallback(async (kind, path, body, describe, notify = false, poke = true) => {
     setBusy(kind)
@@ -1900,6 +1931,37 @@ function SettingsPage() {
     className: 'flex flex-col gap-3 text-sm',
     children: [
       jsx('div', { className: 'text-xs', style: MUTED, children: t('settings.intro') }),
+      jsxs('div', { className: 'flex flex-col gap-1', children: [
+        jsx('span', { className: 'text-xs font-medium', children: t('settings.editorLabel') }),
+        jsxs(DropdownMenu, { children: [
+          jsx(DropdownMenuTrigger, {
+            asChild: true,
+            children: jsx(Button, {
+              size: 'sm',
+              variant: 'secondary',
+              className: 'min-w-40 justify-between',
+              children: [
+                jsx('span', { children: t(EDITOR_LABELS[draft.editor] || EDITOR_LABELS.auto) }),
+                jsx(Codicon, { name: 'chevron-down', size: '0.7rem' })
+              ]
+            })
+          }),
+          jsx(DropdownMenuContent, {
+            align: 'start',
+            className: 'min-w-44',
+            children: EDITOR_CHOICES.map((id) => jsxs(DropdownMenuItem, {
+              onSelect: () => setDraft((prev) => ({ ...prev, editor: id })),
+              children: [
+                jsx('span', { className: 'flex-1 truncate', children: t(EDITOR_LABELS[id]) }),
+                id === draft.editor
+                  ? jsx(Codicon, { name: 'check', size: '0.75rem', className: 'text-(--ui-text-tertiary)' })
+                  : null
+              ]
+            }, id))
+          })
+        ] }),
+        jsx('span', { className: 'text-xs', style: MUTED, children: t('settings.editorHint') })
+      ] }),
       jsxs('label', { className: 'flex flex-col gap-1', children: [
         jsx('span', { className: 'text-xs font-medium', children: t('settings.ignoreLabel') }),
         jsx(Input, { value: draft.ignoreSuffixes, onChange: set('ignoreSuffixes') }),
