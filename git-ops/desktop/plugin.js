@@ -35,8 +35,10 @@ const $paneStatus = atom(null)
 const GIT_EVENTS = ['commit', 'push', 'pull', 'discard', 'operation']
 // Mirrors gitops.BLOCKING_OPERATIONS: these own the repo until finished, so the pane has to
 // disable its mutations exactly where the backend refuses them. A bisect is reported by the
-// backend but never stops ordinary work, so it must not disable anything here.
-const BLOCKING_OPERATIONS = ['rebase', 'merge', 'cherry-pick', 'revert']
+// backend but never stops ordinary work, so it must not disable anything here. `am` (a
+// conflicted `git am` patch series) blocks like a rebase: only `git am --continue/--abort`
+// clears it.
+const BLOCKING_OPERATIONS = ['rebase', 'merge', 'cherry-pick', 'revert', 'am']
 // Last change this session was told about; the pane reads it with useValue and refreshes
 // when the count moves. `repo` is the resolved work-tree root the backend acted on.
 const $gitChange = atom({ seq: 0, kind: '', repo: '' })
@@ -77,9 +79,10 @@ const foldRow = (row, st) => ({ ...row, branch: st.branch, upstream: st.upstream
   ahead: st.ahead, behind: st.behind, dirty: (st.files || []).length })
 
 const GET_TIMEOUT = 150000
-// POST /push and /pull may hold the repo for 300s server-side (GIT_TIMEOUT in gitops.py);
-// a shorter client timeout aborted a slow push while git kept running, so the pane
-// reported a failure for an operation that had in fact landed.
+// Every mutating POST is budgeted server-side (REST_BUDGET = 300s in gitops.py: the call
+// cuts its own git commands to answer before this client gives up). This value is the
+// BACKSTOP for a backend that died or never answered — a shorter one aborted a slow push
+// while git kept running, so the pane reported a failure for an operation that had landed.
 const POST_TIMEOUT = 330000
 const SEARCH_DEBOUNCE_MS = 150
 // A mutation's own /status lands within milliseconds of the event it fires; anything that
@@ -333,6 +336,7 @@ const MESSAGES = {
       merge: '合并',
       'cherry-pick': '拣选',
       revert: '回退',
+      am: '应用补丁',
       bisect: '二分'
     },
     toast: {
@@ -450,6 +454,7 @@ const MESSAGES = {
       merge: 'Merge',
       'cherry-pick': 'Cherry-pick',
       revert: 'Revert',
+      am: 'Patch apply',
       bisect: 'Bisect'
     },
     toast: {

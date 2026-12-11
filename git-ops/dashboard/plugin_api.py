@@ -114,7 +114,11 @@ def _mutating(kind: str, name: str, *args, **kwargs) -> dict[str, Any]:
     """
     core = _load_gitops()
     fn = getattr(core, name, None)
-    with core.traced() as log:
+    # The REST door is the only one with a client that gives up: the pane abandons a POST
+    # after POST_TIMEOUT, so this call must answer inside REST_BUDGET instead of letting git
+    # outlive the request and report a failure for work that then landed. An agent tool call
+    # has no such client and stays unbudgeted.
+    with core.budget(kind), core.traced() as log:
         # A name the core does not carry answers like any other refusal: a raw AttributeError
         # would escape the envelope and become a 500 with no body the pane can read.
         answer = ({"ok": False, "error": f"git-ops core has no {name!r}"} if fn is None

@@ -390,19 +390,22 @@ class GitOpsTests(unittest.TestCase):
     def test_run_never_reads_stdin_or_flashes_a_console(self):
         """GUI 宿主里每次 git 都不能等 stdin，Windows 上也不许弹控制台窗。"""
         seen = {}
-        real = subprocess.run
+        real = subprocess.Popen
 
         def capture(*a, **kw):
             seen.update(kw)
             return real(*a, **kw)
 
-        subprocess.run = capture
+        setattr(subprocess, "Popen", capture)
         try:
             gitops._run(["rev-parse", "--git-dir"], cwd=str(self.fx.work))
         finally:
-            subprocess.run = real
+            setattr(subprocess, "Popen", real)
         self.assertIs(seen.get("stdin"), subprocess.DEVNULL)
         self.assertEqual(seen.get("creationflags"), gitops.NO_WINDOW)
+        # Both pipes are captured by us, never inherited by the GUI host's console.
+        self.assertIs(seen.get("stdout"), subprocess.PIPE)
+        self.assertIs(seen.get("stderr"), subprocess.PIPE)
         if os.name == "nt":
             self.assertNotEqual(gitops.NO_WINDOW, 0)
 
@@ -1824,6 +1827,205 @@ class GitOpsTests(unittest.TestCase):
         finally:
             setattr(plugin, "_GITOPS_PATH", real_path)
             plugin._gitops_mtime[0] = real_mtime
+
+    # ── regression: the four bugs a full read found ────────────────────────
+
+    def test_a_conflicted_git_am_is_named_and_aborted_with_its_own_command(self):
+        """`git am` 冲突不是 rebase：报 am，并且只有 git am --abort 能收尾。"""
+        repo = self._am_conflict_repo("am-abort")
+        self.assertEqual(gitops.status(".", str(repo))["operation"], "am")
+        for verb in (lambda: gitops.commit(".", ["f.txt"], "fix: mid-am", str(repo)),
+                     lambda: gitops.push(".", str(repo)),
+                     lambda: gitops.pull(".", str(repo), "ff"),
+                     lambda: gitops.discard(".", ["f.txt"], str(repo))):
+            with self.assertRaises(gitops.GitOpsError) as ctx:
+                verb()
+            self.assertIn("git am in progress", str(ctx.exception))
+        # 补丁还没解决时 continue 会被 git 拒绝，操作仍在 —— `git am` 失败不产生 unmerged
+        # 索引项，所以这里不能像 rebase 那样按名字报路径，git 自己的 hint 就是理由。
+        with self.assertRaises(gitops.GitOpsError) as ctx:
+            gitops.git_operation(".", "continue", str(repo))
+        self.assertIn("still in progress", str(ctx.exception))
+        self.assertEqual(gitops.status(".", str(repo))["operation"], "am")
+
+        aborted = gitops.git_operation(".", "abort", str(repo))
+        self.assertTrue(aborted["done"], aborted)
+        self.assertEqual(aborted["operation"], "am")
+        self.assertEqual(gitops.status(".", str(repo))["operation"], "")
+        self.assertEqual((repo / "f.txt").read_text(encoding="utf-8").replace("\r\n", "\n"),
+                         "main\n")
+
+    def test_a_conflicted_git_am_continues_after_the_patch_is_resolved(self):
+        """冲突解决并 git add 之后，git am --continue 把补丁应用完。"""
+        repo = self._am_conflict_repo("am-continue")
+        self.fx.write(repo, "f.txt", "both\n")
+        run("add", "f.txt", cwd=repo, env=self.fx.env)
+        done = gitops.git_operation(".", "continue", str(repo))
+        self.assertTrue(done["done"], done)
+        self.assertEqual(gitops.status(".", str(repo))["operation"], "")
+        self.assertEqual(run("log", "-1", "--format=%s", cwd=repo, env=self.fx.env).stdout.strip(),
+                         "feat: topic")
+
+    def _am_conflict_repo(self, name):
+        """A repo stopped mid-`git am` by a patch that touches an already-changed line."""
+        repo = self.fx.root / name
+        run("init", "-b", "main", str(repo), env=self.fx.env)
+        self.fx.write(repo, "f.txt", "base\n")
+        run("add", "f.txt", cwd=repo, env=self.fx.env)
+        run("commit", "-m", "feat: seed", cwd=repo, env=self.fx.env)
+        run("checkout", "-b", "topic", cwd=repo, env=self.fx.env)
+        self.fx.write(repo, "f.txt", "topic\n")
+        run("commit", "-am", "feat: topic", cwd=repo, env=self.fx.env)
+        patches = self.fx.root / f"{name}-patches"
+        patches.mkdir(parents=True, exist_ok=True)
+        run("format-patch", "-1", "-o", str(patches), cwd=repo, env=self.fx.env)
+        run("checkout", "main", cwd=repo, env=self.fx.env)
+        self.fx.write(repo, "f.txt", "main\n")
+        run("commit", "-am", "feat: main", cwd=repo, env=self.fx.env)
+        patch = next(patches.glob("*.patch"))
+        stopped = run("am", str(patch), cwd=repo, env=self.fx.env, check=False)
+        self.assertNotEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
+        return repo
+
+    def test_a_refused_commit_leaves_the_index_untouched(self):
+        """拒绝必须发生在第一次写之前：失败的提交不许把选中的路径暂存掉。"""
+        repo = self.fx.root / "index-guard"
+        run("init", "-b", "main", str(repo), env=self.fx.env)
+        self.fx.write(repo, "a.txt", "one\n")
+        self.fx.write(repo, "b.txt", "one\n")
+        run("add", ".", cwd=repo, env=self.fx.env)
+        run("commit", "-m", "feat: seed", cwd=repo, env=self.fx.env)
+        self.fx.write(repo, "a.txt", "a changed\n")
+        self.fx.write(repo, "b.txt", "b changed\n")
+        run("add", "b.txt", cwd=repo, env=self.fx.env)  # staged by hand, outside the selection
+        before = [(entry["code"], entry["path"]) for entry in gitops._dirty(repo)]
+        before_staged = gitops._staged_paths(repo)
+        with self.assertRaises(gitops.GitOpsError) as ctx:
+            gitops.commit(".", ["a.txt"], "fix(a): 改 a", str(repo))
+        self.assertIn("outside the selected paths", str(ctx.exception))
+        self.assertEqual([(entry["code"], entry["path"]) for entry in gitops._dirty(repo)], before,
+                         "被拒绝的提交改动了索引")
+        self.assertEqual(gitops._staged_paths(repo), before_staged)
+
+    def test_a_trailing_slash_is_the_same_selection(self):
+        """`dir/` 是 git 的目录写法：它同样要匹配 `dir` 这个条目本身，不只是它下面的文件。"""
+        self.assertTrue(gitops._in_scope("subs/lib", ["subs/lib/"]))
+        self.assertTrue(gitops._in_scope("subs/lib/a.txt", ["subs/lib/"]))
+        self.assertTrue(gitops._in_scope("subs/lib/", ["subs/lib"]))
+        self.assertFalse(gitops._in_scope("subs/libx", ["subs/lib/"]))
+
+    def test_commit_a_gitlink_selected_with_a_trailing_slash(self):
+        """尾斜杠的 gitlink 选择也要先提交子模块，再记录父指针。"""
+        probe = self.fx._clone(self.fx.origin, "slash-gitlink")
+        run("submodule", "update", "--init", "--recursive", cwd=probe, env=self.fx.env)
+        sub = probe / "subs" / "lib"
+        run("checkout", "-B", "main", cwd=sub, env=self.fx.env)
+        self.fx.write(sub, "sub.txt", "slash\n")
+        result = gitops.commit(".", ["subs/lib/"], "", str(probe), FakeLlm())
+        self.assertEqual(result["header"], "chore(submodule): 更新 lib 子模块指针")
+        self.assertEqual([entry["path"] for entry in result["submodules"]], ["subs/lib"], result)
+        self.assertEqual(run("status", "--porcelain", cwd=sub, env=self.fx.env).stdout.strip(), "")
+        self.assertEqual(run("status", "--porcelain", cwd=probe, env=self.fx.env).stdout.strip(), "")
+
+    def test_every_loaded_copy_shares_one_repo_lock_table(self):
+        """面板后端按路径再执行一次 gitops.py：锁表必须是同一份，否则并发提交照样撞 index.lock。"""
+        spec = importlib.util.spec_from_file_location(
+            "hermes_gitops_core_probe", Path(PLUGIN_DIR) / "gitops.py")
+        assert spec is not None and spec.loader is not None
+        second = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = second
+        spec.loader.exec_module(second)
+        self.assertIs(second._REPO_LOCKS, gitops._REPO_LOCKS)
+        self.assertIs(second._SCAN_CACHE, gitops._SCAN_CACHE)
+        self.assertIs(second.ENV_OVERRIDES, gitops.ENV_OVERRIDES)
+
+        top, claimed = str(self.fx.work), []
+
+        def contend():
+            try:
+                with second._repo_lock(top):
+                    claimed.append("acquired")
+            except gitops.GitOpsError:
+                claimed.append("refused")
+
+        with gitops._repo_lock(top):
+            worker = threading.Thread(target=contend)
+            worker.start()
+            worker.join(0.4)
+            self.assertEqual(claimed, [], "第二份模块必须等同一把锁")
+        worker.join(5)
+        self.assertEqual(claimed, ["acquired"])
+
+    # ── regression: the two remaining findings (push probe, REST budget) ──
+
+    def test_a_published_submodule_never_asks_for_its_remote(self):
+        """已发布的子模块没有东西可推：不该再为它付一个 `git remote` 探测（N 个模块 × 每次推送）。"""
+        work = str(self.fx.work)
+        run("submodule", "update", "--init", "--recursive", cwd=work, env=self.fx.env)
+        sub = self.fx.work / "subs" / "lib"
+        run("checkout", "main", cwd=sub, env=self.fx.env)
+        run("branch", "--set-upstream-to=origin/main", "main", cwd=sub, env=self.fx.env)
+
+        calls = []
+        real = gitops._run
+
+        def spy(args, cwd=None, timeout=60):
+            calls.append(args[0])
+            return real(args, cwd, timeout)
+
+        gitops._run = spy
+        try:
+            out = gitops._push_submodules(work)
+        finally:
+            gitops._run = real
+        entry = [e for e in out if e["path"] == "subs/lib"][0]
+        # already published: answered from the status read alone
+        self.assertEqual(entry, {"path": "subs/lib", "branch": "main"}, out)
+        self.assertNotIn("remote", calls, calls)
+
+    def test_a_rest_budget_never_starts_a_command_it_cannot_wait_for(self):
+        """REST 门有总预算：时间用完就不再起新的 git 进程，而是返回一个能读懂的失败。"""
+        work = str(self.fx.work)
+        gitops.status(".", work)  # warm the toplevel cache, so the refusal comes from the budget
+        with self.assertRaises(gitops.GitOpsError) as ctx:
+            with gitops.budget("status", 0.01):
+                gitops.status(".", work)
+        self.assertIn("budget", str(ctx.exception))
+        self.assertIn("retry", str(ctx.exception))
+
+    def test_a_budgeted_command_returns_when_the_budget_expires(self):
+        """预算到点就要返回：杀掉 git 后不能等管道 EOF，否则一个卡住的传输子进程会把调用拖过期限。"""
+        repo = self.fx.root / "budget-return"
+        run("init", "-b", "main", str(repo), env=self.fx.env)
+        self.fx.write(repo, "f.txt", "x\n")
+        run("add", "f.txt", cwd=repo, env=self.fx.env)
+        run("commit", "-m", "feat: seed", cwd=repo, env=self.fx.env)
+        run("config", "alias.slow", "!sleep 5", cwd=repo, env=self.fx.env)  # a grandchild holds the pipes
+        started = time.monotonic()
+        with self.assertRaises(gitops.GitOpsError) as ctx:
+            with gitops.budget("push", 0.6):
+                gitops._run(["slow"], cwd=str(repo), timeout=60)
+        spent = time.monotonic() - started
+        self.assertIn("budget", str(ctx.exception))
+        self.assertLess(spent, 3.0, f"预算到点后必须马上返回（实际 {spent:.1f}s）")
+
+    def test_a_nested_budget_never_extends_the_outer_one(self):
+        """嵌套的作用域只能收紧期限：内层拿到更长的秒数也不能把外层延后。"""
+        with gitops.budget("outer", 5):
+            deadline = gitops._DEADLINE.scope["at"]
+            with gitops.budget("inner", 60):
+                self.assertEqual(gitops._DEADLINE.scope["at"], deadline)
+                self.assertEqual(gitops._DEADLINE.scope["label"], "outer")
+        self.assertIsNone(getattr(gitops._DEADLINE, "scope", None))
+
+    def test_the_pane_waits_longer_than_the_rest_budget(self):
+        """面板的 POST 超时是后端预算的兜底：必须严格更长，否则又会把还在跑的操作报成失败。"""
+        import re
+        js = (PLUGIN_DIR / "desktop" / "plugin.js").read_text(encoding="utf-8")
+        post_ms = int(re.findall(r"^const POST_TIMEOUT = (\d+)$", js, re.M)[0])
+        self.assertGreater(post_ms, gitops.REST_BUDGET * 1000)
+        self.assertGreaterEqual(post_ms - gitops.REST_BUDGET * 1000, 10_000,
+                                "留出回程与 JSON 的余量")
 
 
 if __name__ == "__main__":

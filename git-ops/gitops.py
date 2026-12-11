@@ -11,11 +11,13 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import importlib.util
 import json
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -29,6 +31,13 @@ SKIP_DIRS = {
     ".mypy_cache", "coverage", ".gradle", "DerivedData", "Pods", "dist", "target",
 }
 GIT_TIMEOUT = {"status": 30, "commit": 120, "push": 300, "pull": 300, "scan": 120}
+# How long one REST mutation may run: the desktop pane abandons a POST after POST_TIMEOUT
+# (330s, plugin.js) and reports a failure, while git kept running and could still land — the
+# pane then showed "failed" for a push that succeeded. The dashboard backend opens this
+# budget around every mutating call and each git command clips its own timeout to what is
+# left, so the answer always arrives before the client stops listening. Only that door is
+# budgeted: an agent tool call has no HTTP client waiting on it.
+REST_BUDGET = 300.0
 MAX_SCAN_DEPTH = 8
 SCAN_WORKERS = 16
 # A short-name resolve walks the whole session cwd (4.6s on a 56-repo tree, measured) on
@@ -75,17 +84,42 @@ SECRET_ASSIGNMENT = re.compile(
     r"(?i)(\b[a-z0-9_.-]{0,32}(?:password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?token|refresh[_-]?token|token)"
     r"\b\s*[=:]\s*)"
     r"(\"[^\"]{4,}\"|'[^']{4,}'|[A-Za-z0-9+/_\-]{16,})")
-# Tests and embedders point git at a sandboxed config without touching os.environ.
-ENV_OVERRIDES: dict[str, str] = {}
-# Absolute path -> toplevel cache. Keyed by normcase so drive-letter case drift folds back
-# to one spelling; a live .git check keeps a re-created repo from serving a stale answer.
-# Bounded: a long-lived gateway asks about every repo it ever sees, one key each.
-_TOPLEVEL_CACHE: dict[str, str] = {}
+# ── shared state ─────────────────────────────────────────────────────────
+# Locks, caches and the trace live in gitops_state.py, executed once per process: this file
+# is loaded twice in one gateway (plugin package + dashboard/plugin_api.py, which re-executes
+# it by path for hot reload), and two tables would let a pane commit and an agent commit take
+# different locks for one work tree. The names below stay module attributes so callers,
+# tests and the hot-reload preservation in __init__ keep working; they are aliases, not copies.
+def _shared_state():
+    """The process-wide state module, found in ``sys.modules`` or built exactly once.
+
+    The insert is atomic and happens AFTER the file ran, so a racing first import cannot
+    leave two states: the loser's module object is dropped and the winner's returned. No
+    mutable table exists before that point, so discarding it is safe.
+    """
+    name = "hermes_gitops_state"
+    found = sys.modules.get(name)
+    if found is not None:
+        return found
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gitops_state.py")
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:  # the file vanished: fail loud, never run half a core
+        raise RuntimeError(f"git-ops shared state is missing: {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return sys.modules.setdefault(name, module)
+
+
+_SHARED = _shared_state()
+ENV_OVERRIDES: dict[str, str] = _SHARED.ENV_OVERRIDES
+_REPO_LOCKS: dict[str, threading.Lock] = _SHARED.REPO_LOCKS
+_LOCKS_GUARD = _SHARED.LOCKS_GUARD
+_TOPLEVEL_CACHE: dict[str, str] = _SHARED.TOPLEVEL_CACHE
 _TOPLEVEL_CACHE_MAX = 256
-# (roots, depth) -> (monotonic stamp, hits). Bounded by the shape of a session: a handful of
-# roots, one depth each. See SCAN_CACHE_TTL for why this exists at all.
-_SCAN_CACHE: dict[tuple, tuple[float, list[str]]] = {}
-_SCAN_GUARD = threading.Lock()
+_SCAN_CACHE: dict[tuple, tuple[float, list[str]]] = _SHARED.SCAN_CACHE
+_SCAN_GUARD = _SHARED.SCAN_GUARD
+_TRACE = _SHARED.TRACE
+_DEADLINE = _SHARED.DEADLINE
 
 
 class GitOpsError(Exception):
@@ -136,7 +170,8 @@ TRACE_TEXT = 1200
 # otherwise pay five regexes over the whole body to answer with 1200 characters.
 REDACT_BUDGET = 16384
 
-_TRACE = threading.local()
+# Thread-local and shared across loaded copies (gitops_state.TRACE), so a trace opened by one
+# door also collects the commands the other door's module object runs.
 _MISSING = object()
 
 
@@ -181,6 +216,64 @@ def _muted():
         yield
     finally:
         _restore_trace(previous)
+
+
+@contextlib.contextmanager
+def budget(label: str, seconds: float = REST_BUDGET):
+    """Answer inside the time a REST client waits — see REST_BUDGET.
+
+    Every ``_run`` inside the block clips its own timeout to what is left, so a slow push or
+    pull is CUT and reported here instead of outliving the request. A nested scope keeps the
+    earliest deadline — an inner step can never buy more time — and the outer label.
+    """
+    previous = getattr(_DEADLINE, "scope", _MISSING)
+    total = max(0.0, float(seconds))
+    scope = {"at": time.monotonic() + total, "total": total, "label": label}
+    if isinstance(previous, dict):
+        scope["at"] = min(scope["at"], previous["at"])
+        scope["total"] = previous["total"]
+        scope["label"] = previous["label"]
+    _DEADLINE.scope = scope
+    try:
+        yield scope
+    finally:
+        if previous is _MISSING:
+            try:
+                del _DEADLINE.scope
+            except AttributeError:
+                pass
+        else:
+            _DEADLINE.scope = previous
+
+
+def _budget_note() -> str:
+    """``"300s push budget"`` for an error message; empty outside a budget."""
+    scope = getattr(_DEADLINE, "scope", None)
+    if not isinstance(scope, dict):
+        return ""
+    return f"{scope['total']:.0f}s {scope['label']} budget"
+
+
+def _clip_timeout(args: list, cwd: Optional[str], started: float,
+                  timeout: float) -> tuple[float, bool]:
+    """Clip one command's timeout to this thread's budget; ``(timeout, cut_by_budget)``.
+
+    Out of time raises HERE, before git starts, so a budgeted call never spawns a command it
+    cannot wait for. The refusal is traced like any other, so the pane's log drawer shows
+    what was about to run when the budget ran out.
+    """
+    scope = getattr(_DEADLINE, "scope", None)
+    if not isinstance(scope, dict):
+        return timeout, False
+    left = scope["at"] - time.monotonic()
+    if left <= 0.05:
+        message = (f"{scope['label']} ran out of its {scope['total']:.0f}s budget before "
+                   f"'git {args[0]}' could start — retry to continue where it stopped")
+        _record(args, cwd, started, error=message)
+        raise GitOpsError(message)
+    if left < timeout:
+        return left, True
+    return timeout, False
 
 
 def _trace_text(raw: str) -> str:
@@ -260,32 +353,59 @@ def _record(args: list, cwd: Optional[str], started: float,
     entries.append(entry)
 
 
+def _abandon(proc: subprocess.Popen) -> None:
+    """Kill a timed-out command WITHOUT waiting for its pipes.
+
+    ``subprocess.run`` kills the direct child and then reads both pipes to EOF. A killed
+    git.exe can leave a transport child (ssh, git-remote-https) holding those pipes, so that
+    read waited out the grandchild's own lifetime — a 5s alias measured 5.1s under a 1s
+    timeout, and a wedged fetch could outlive its budget the same way. Closing the streams
+    from here is no better: the reader thread holds them, and close() blocks behind that
+    read. So: kill, reap the child, return. The readers are daemon threads that drain the
+    leftovers in the background and are gone with the process.
+    """
+    with contextlib.suppress(Exception):
+        proc.kill()
+    with contextlib.suppress(Exception):
+        proc.wait(timeout=5)
+
+
 def _run(args: list, cwd: Optional[str] = None, timeout: int = 60) -> subprocess.CompletedProcess:
     if not GIT:
         raise GitOpsError("git executable not found")
     cmd = [GIT, *(["-C", cwd] if cwd else []), *args]
     started = time.monotonic()
+    run_timeout, cut = _clip_timeout(args, cwd, started, timeout)
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
-                              errors="replace", timeout=timeout, env=_env(),
-                              # CREATE_NO_WINDOW: git.exe is a console program and the plugin
-                              # host is a GUI process, so without it every call flashes a
-                              # console window. stdio on /dev/null: a credential helper that
-                              # still asks gets EOF instead of hanging out the full timeout.
-                              stdin=subprocess.DEVNULL, creationflags=NO_WINDOW)
-    except subprocess.TimeoutExpired as exc:
-        # Partial output is the only thing that explains a WEDGED fetch; a bare "timed out"
-        # tells the reader nothing they did not already know.
-        _record(args, cwd, started,
-                subprocess.CompletedProcess(args, -1, _as_text(exc.stdout), _as_text(exc.stderr)),
-                error=f"timed out after {timeout}s")
-        raise GitOpsError(f"git {args[0]} timed out after {timeout}s") from exc
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                # stdio on /dev/null: a credential helper that still asks gets
+                                # EOF instead of hanging out the full timeout.
+                                stdin=subprocess.DEVNULL, text=True, encoding="utf-8",
+                                errors="replace", env=_env(),
+                                # CREATE_NO_WINDOW: git.exe is a console program and the plugin
+                                # host is a GUI process, so without it every call flashes a
+                                # console window.
+                                creationflags=NO_WINDOW)
     except OSError as exc:
         failure, _ = _redact(str(exc))
         _record(args, cwd, started, error=failure)
         raise
-    _record(args, cwd, started, proc)
-    return proc
+    try:
+        stdout, stderr = proc.communicate(timeout=run_timeout)
+    except subprocess.TimeoutExpired as exc:
+        # Partial output is the only thing that explains a WEDGED fetch; a bare "timed out"
+        # tells the reader nothing they did not already know. A call cut by the REST budget
+        # says so: the retry continues from where this one stopped.
+        _abandon(proc)
+        message = (f"git {args[0]} hit the {_budget_note()} — retry to continue where it stopped"
+                   if cut else f"git {args[0]} timed out after {timeout}s")
+        _record(args, cwd, started,
+                subprocess.CompletedProcess(args, -1, _as_text(exc.stdout), _as_text(exc.stderr)),
+                error=message)
+        raise GitOpsError(message) from exc
+    done = subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+    _record(args, cwd, started, done)
+    return done
 
 
 def _ok(repo: str, *args, timeout: int = 60) -> str:
@@ -469,9 +589,9 @@ def resolve_repo(repo: Optional[str], cwd: str) -> str:
 # rebase during a pull) then dies on index.lock. One lock per work tree serialises the
 # mutating verbs instead of failing them. Submodules are their own key, so a parent commit
 # that steps into one (``_commit_submodules``) locks two different repos, never the same.
+# The table itself lives in gitops_state (see the shared-state block above): the pane's copy
+# of this module and the agent's copy must hand out the SAME lock for one work tree.
 
-_LOCKS_GUARD = threading.Lock()
-_REPO_LOCKS: dict[str, threading.Lock] = {}
 LOCK_WAIT = 300  # a running push/pull may hold the repo this long
 
 
@@ -607,8 +727,6 @@ def _lock(top: str) -> str:
 # the operation's throwaway HEAD (verified against a real conflicted rebase). The git dir
 # names the operation, so one filesystem probe answers it before any caller decides.
 OPERATION_MARKERS = (
-    ("rebase-merge", "rebase"),   # merge backend: interactive/rebase, git >= 2.26 default
-    ("rebase-apply", "rebase"),   # am backend (git rebase --apply, git am)
     ("MERGE_HEAD", "merge"),
     ("CHERRY_PICK_HEAD", "cherry-pick"),
     ("REVERT_HEAD", "revert"),
@@ -617,15 +735,30 @@ OPERATION_MARKERS = (
 OPERATION_ACTIONS = ("continue", "abort", "skip")
 # Operations that hold the repository hostage: each one parks the real branch somewhere the
 # ordinary verbs would act on behind the caller's back. `bisect` is reported but never
-# blocking — it can run for hours while normal work continues.
-BLOCKING_OPERATIONS = ("rebase", "merge", "cherry-pick", "revert")
+# blocking — it can run for hours while normal work continues. `am` blocks like the rest: the
+# patch series owns the branch until it is continued or aborted.
+BLOCKING_OPERATIONS = ("rebase", "merge", "cherry-pick", "revert", "am")
+# How a kind is named in a refusal: "git am in progress" reads better than "am in progress".
+OPERATION_LABELS = {"am": "git am"}
 
 
 def operation(top: str) -> str:
-    """The operation the git dir says is unfinished, or ``""`` — a pure filesystem read."""
+    """The operation the git dir says is unfinished, or ``""`` — a pure filesystem read.
+
+    ``git am`` and ``git rebase --apply`` share ``.git/rebase-apply`` and each can only be
+    finished by its OWN command ("It looks like 'git am' is in progress. Cannot rebase."),
+    so the marker inside the directory decides which one it is: ``applying`` for am,
+    ``rebasing`` for rebase (both verified against git). Anything else in there is reported
+    as a rebase, which is what older git wrote.
+    """
     gitdir = _git_dir(top)
     if not gitdir:
         return ""
+    if (gitdir / "rebase-merge").exists():  # merge backend: interactive rebase, git >= 2.26 default
+        return "rebase"
+    applying = gitdir / "rebase-apply"
+    if applying.exists():
+        return "am" if (applying / "applying").exists() else "rebase"
     for marker, kind in OPERATION_MARKERS:
         if (gitdir / marker).exists():
             return kind
@@ -642,15 +775,19 @@ def _refuse_in_flight(top: str, verb: str) -> None:
     if kind not in BLOCKING_OPERATIONS:
         return
     raise GitOpsError(
-        f"{kind} in progress: '{verb}' is refused until it is finished — "
+        f"{OPERATION_LABELS.get(kind, kind)} in progress: '{verb}' is refused until it is finished — "
         "call git_operation with action='continue' or action='abort'")
 
 
 def _operation_args(kind: str, action: str) -> list[str]:
-    """git's own command for one continuation. A merge has no 'skip'."""
+    """git's own command for one continuation. A merge has no 'skip'.
+
+    The kind IS the subcommand: rebase, merge, cherry-pick, revert and am all take
+    ``--continue`` / ``--abort`` and (except merge) ``--skip``, so one shape covers them.
+    """
     if kind == "bisect":
         raise GitOpsError("bisect in progress: finish it with 'git bisect reset' in a shell")
-    if action == "skip" and kind not in ("rebase", "cherry-pick", "revert"):
+    if action == "skip" and kind not in ("rebase", "cherry-pick", "revert", "am"):
         raise GitOpsError(f"a {kind} has no 'skip' — use action='continue' or action='abort'")
     return [kind, f"--{action}"]
 
@@ -663,13 +800,14 @@ def _unmerged(top: str) -> list[str]:
 
 
 def git_operation(repo: str, action: str, cwd: str) -> dict:
-    """Finish the operation a conflicted pull or merge left behind.
+    """Finish the operation a conflicted pull, merge, rebase or `git am` left behind.
 
     ``continue`` requires the conflicts already resolved and STAGED: git refuses it
     otherwise, and auto-staging would turn a half-resolved file into a commit, so the
     unmerged paths are named instead. ``abort`` puts the branch back where it was and
-    ``skip`` drops the one commit being replayed. The reply carries the state afterwards,
-    so a caller can prove the operation is really gone.
+    ``skip`` drops the one commit (or patch) being replayed. Each kind runs its OWN git
+    command — a `git am` cannot be continued with `git rebase --continue`. The reply carries
+    the state afterwards, so a caller can prove the operation is really gone.
     """
     if action not in OPERATION_ACTIONS:
         raise GitOpsError("action must be 'continue', 'abort' or 'skip'")
@@ -822,8 +960,15 @@ def check_paths(top: str, paths: list[str], files: Optional[list[dict]] = None) 
 
 
 def _in_scope(path: str, paths: list[str]) -> bool:
-    """True when ``path`` is one of ``paths`` or lives under one of them (a listed directory)."""
-    return any(path == p or path.startswith(p.rstrip("/") + "/") for p in paths)
+    """True when ``path`` is one of ``paths`` or lives under one of them (a listed directory).
+
+    A trailing slash is not a different path: ``dir/`` is how git spells a directory
+    pathspec, and a selection written that way must still match the entry ``dir`` itself —
+    a gitlink, a deleted file — not only the files under it.
+    """
+    candidate = path.rstrip("/") if path else path
+    return any(candidate == p.rstrip("/") or candidate.startswith(p.rstrip("/") + "/")
+               for p in paths if p)
 
 
 def _restore(top: str, args: list[str], paths: list[str], strict: bool = False) -> None:
@@ -879,6 +1024,17 @@ def _addable(paths: list[str], missing: list[str], gone: set[str]) -> list[str]:
     return [p for p in paths if p not in missing or p in gone]
 
 
+def _index_holds_changes(files: list[dict]) -> bool:
+    """True when the status says the index itself carries a change.
+
+    The X column of a porcelain entry IS the index state: a space means nothing is staged,
+    and '?'/'!' are the untracked/ignored tokens. So a listing whose first column is blank
+    everywhere proves the index is empty — the extra guard can then skip its own
+    ``git diff --cached`` probe, which is the common case for a commit.
+    """
+    return any(entry["code"][:1] not in (" ", "?", "!") for entry in files)
+
+
 def _refuse_index_extras(top: str, paths: list[str], files: list[dict],
                          staged: Optional[list[str]] = None) -> None:
     """Refuse when the index holds a change outside ``paths`` — never fold it into this commit."""
@@ -932,6 +1088,13 @@ def _stage(top: str, paths: list[str], files: Optional[list[dict]] = None) -> li
     _guard_paths(paths)
     files = _dirty(top) if files is None else files
     missing, gone = _stage_gaps(top, paths, files)
+    # The index must not already hold a change outside the selection, and that refusal has to
+    # come BEFORE the first write: `git add` ran first otherwise, so a refused commit left the
+    # selection staged and the next attempt met its own leftovers. A status with a blank index
+    # column everywhere proves the index is empty (the common case), so the guard only asks git
+    # for the staged list when there is something to ask about.
+    if _index_holds_changes(files):
+        _refuse_index_extras(top, paths, files)
     addable = _addable(paths, missing, gone)
     if addable:
         try:
@@ -952,7 +1115,8 @@ def _stage(top: str, paths: list[str], files: Optional[list[dict]] = None) -> li
                 "nothing staged in the parent: the selected change lives inside submodule "
                 + ", ".join(dirty_subs) + " and did not commit there")
         raise GitOpsError("nothing staged after 'git add' — paths matched no change")
-    _refuse_index_extras(top, paths, files, staged)
+    # No second extras check here: the guard above ran before the write, and `git add` can only
+    # stage paths the selection names, so nothing out of scope can appear in between.
     # The mirror of ``extras``: every change a selected path carries (the target of a
     # rename, never its source) must be in the index, so a selection can never be dropped
     # from the commit without an error. Scope test, not equality: a selected directory —
@@ -979,7 +1143,8 @@ def _preflight(top: str, paths: list[str], files: list[dict]) -> None:
     one, and it writes nothing.
     """
     missing, gone = _stage_gaps(top, paths, files)
-    _refuse_index_extras(top, paths, files)
+    if _index_holds_changes(files):
+        _refuse_index_extras(top, paths, files)
     addable = _addable(paths, missing, gone)
     if not addable:
         return
@@ -1498,7 +1663,10 @@ def _push_submodules(top: str) -> list[dict]:
     the parent gets a broken submodule. The pane already pushed submodules first; the tool
     did not, so the same commit shipped from an agent was unfetchable. Only a module that is
     on a branch, has a remote and is ahead (or has no upstream yet) is pushed — a detached
-    module is reported and left alone, and a module with no remote is skipped by name.
+    module is reported and left alone, and a module with no remote is skipped by name. A
+    module with nothing to send answers from the status read alone: its ``git remote`` probe
+    used to run first, so a tree of forty published submodules paid forty process launches
+    on every push for an answer nobody needs.
     Runs under the parent's lock: nesting a per-submodule lock would let two pushes take a
     parent/child pair in opposite orders.
     """
@@ -1519,11 +1687,11 @@ def _push_submodules(top: str) -> list[dict]:
         if state["branch"] == "DETACHED":
             out.append({**entry, "skipped": "detached HEAD"})
             continue
+        if state["upstream"] and state["ahead"] == 0:
+            out.append(entry)  # already published: nothing to send, and no remote probe needed
+            continue
         if not [r for r in _run(["remote"], cwd=sub, timeout=20).stdout.split() if r]:
             out.append({**entry, "skipped": "no remote"})
-            continue
-        if state["upstream"] and state["ahead"] == 0:
-            out.append(entry)  # already published: nothing to send
             continue
         try:
             pushed = _push(sub)

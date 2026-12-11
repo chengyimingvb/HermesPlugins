@@ -4,8 +4,8 @@ Ten tools, one repo per call. Discovery (`git_repos`) lists every work tree unde
 root including submodules; commit/push/pull/discard act on the repo you name — a commit
 also steps into a selected submodule to commit its work before recording the gitlink, and
 a push sends a selected submodule's commits before the parent's gitlink. `git_operation`
-finishes what a conflicted pull or merge left in flight; every other verb refuses while
-an operation is unfinished.
+finishes what a conflicted pull, merge, rebase or `git am` left in flight; every other verb
+refuses while an operation is unfinished.
 """
 
 from __future__ import annotations
@@ -27,7 +27,9 @@ logger = logging.getLogger(__name__)
 _GITOPS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gitops.py")
 _gitops_mtime = [os.stat(_GITOPS_PATH).st_mtime if os.path.isfile(_GITOPS_PATH) else 0.0]
 # Module state a reload must not throw away: live repo locks, both caches, and the sandbox
-# hook tests and embedders use to point git at a throwaway config.
+# hook tests and embedders use. They are aliases of gitops_state.py now — shared by every
+# loaded copy of gitops.py — so this restore is a no-op for a current module and keeps a
+# pre-state-module copy working.
 _GITOPS_STATE = ("_REPO_LOCKS", "_LOCKS_GUARD", "_TOPLEVEL_CACHE", "_SCAN_CACHE",
                  "_SCAN_GUARD", "ENV_OVERRIDES", "_TRACE")
 
@@ -224,10 +226,12 @@ _TOOLS = [
     }, "⬇️"),
     ("git_operation", {
         "name": "git_operation",
-        "description": "Finish the operation a conflicted pull or merge left in flight. action='continue' "
-                       "requires the conflicts already resolved and staged (git add) — unresolved paths "
-                       "are refused by name; 'abort' restores the branch as it was before the operation; "
-                       "'skip' drops the single commit being replayed (rebase/cherry-pick/revert only). "
+        "description": "Finish the operation a conflicted pull, merge, rebase or `git am` left in flight. "
+                       "action='continue' requires the conflicts already resolved and staged (git add) — "
+                       "unresolved paths are refused by name; 'abort' restores the branch as it was before "
+                       "the operation; 'skip' drops the single commit (or patch) being replayed "
+                       "(rebase/cherry-pick/revert/am only). Each kind runs its own git command, so a "
+                       "half-applied `git am` is finished with git am, not git rebase. "
                        "Until it is finished, git_commit / git_push / git_pull / git_discard all refuse.",
         "parameters": {"type": "object", "properties": {
             "repo": _REPO,

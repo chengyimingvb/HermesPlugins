@@ -20,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fastapi import FastAPI  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
-from test_gitops import Fixture, FakeLlm, run  # noqa: E402
+from test_gitops import Fixture, FakeLlm, run, gitops  # noqa: E402  (its sys.path insert loads the core)
 
 BASE = "/api/plugins/git-ops"
 
@@ -37,6 +37,9 @@ def load_api():
 def main() -> int:
     api = load_api()
     api._llm = lambda: FakeLlm()  # never reach the real model/config here
+    # The dashboard loads gitops.py by path; the tools load it with the package. One lock
+    # table must serve both, or a pane commit and an agent commit take different locks.
+    check_shared = api.gitops._REPO_LOCKS is gitops._REPO_LOCKS
     app = FastAPI()
     app.include_router(api.router, prefix=BASE)
     client = TestClient(app)
@@ -49,6 +52,7 @@ def main() -> int:
             failures.append(label)
 
     try:
+        check("the dashboard core shares the tool core's repo locks", check_shared)
         work = str(fx.work)
         r = client.get(f"{BASE}/repos", params={"roots": str(fx.root), "cwd": work}).json()
         check("GET /repos ok", r.get("ok"), r)
