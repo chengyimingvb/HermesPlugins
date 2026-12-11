@@ -711,6 +711,202 @@ return { GIT_PANE_ID, GitStatusChip }`
   }
 }
 
+// ── 2f. git-ops · the browser door for page files (shipped source) ───────────
+/**
+ * Three rules decide whether a click lands in the browser or the editor, and each is silent
+ * when wrong: the suffix test must not catch a lookalike (`page.html.bak`), the list it tests
+ * must be the SAVED setting rather than a second literal, and the string handed to
+ * `ctx.os.openExternal` must be a BARE absolute path — the app routes a `file:` URL to
+ * reveal-in-file-manager, which opens Explorer instead of the page.
+ *
+ * The `new Function` body is built from THIS repo's own `desktop/plugin.js`, read a few lines
+ * up: that source is the subject of the test, and no network, argv or user input reaches it —
+ * the same shape as every other slice in this file.
+ */
+async function gitopsBrowserChecks() {
+  console.log('\n[logic] git-ops · browser door for page files (shipped source)')
+
+  const source = fs.readFileSync(path.join(REPO, 'git-ops', 'desktop', 'plugin.js'), 'utf8')
+  const line = name => {
+    const at = source.indexOf(`\nconst ${name} = `)
+
+    return at < 0 ? null : source.slice(at + 1, source.indexOf('\n', at + 1))
+  }
+  const prefLine = line('PREF_DEFAULTS')
+  const parse = extract(source, ['function parseSuffixes(text) {', '\n// ── files a browser should show'])
+  const match = extract(source, ['function isBrowserFile(path,', '/** Open one repo-relative path'])
+  const open = extract(source, ['async function openInBrowser(repo, path) {', '\n// ── scoped timers'])
+
+  if (!prefLine || !parse || !match || !open) {
+    fail('could not extract PREF_DEFAULTS / parseSuffixes / isBrowserFile / openInBrowser')
+
+    return
+  }
+
+  const build = () => {
+    const state = { opened: [], threw: false, answer: true }
+    const osCtx = {
+      os: {
+        openExternal: async url => {
+          state.opened.push(url)
+          if (state.threw) throw new Error('no shell')
+
+          return state.answer
+        }
+      }
+    }
+    const body = [
+      prefLine,
+      parse,
+      'let ctxRef = null',
+      match,
+      open,
+      'return { isBrowserFile, openInBrowser, PREF_DEFAULTS, parseSuffixes, setCtx: next => { ctxRef = next } }'
+    ].join('\n')
+    const api = new Function('console', body)({ warn() {} })
+
+    // The sliced helper reads the module-level ctx, which starts null: arm it with the stub,
+    // the way the plugin's own register() does.
+    api.setCtx(osCtx)
+
+    return { ...api, state, osCtx }
+  }
+
+  {
+    const { isBrowserFile, parseSuffixes, PREF_DEFAULTS } = build()
+    const saved = parseSuffixes(PREF_DEFAULTS.browserSuffixes)
+
+    check('the default list is a saved setting', typeof PREF_DEFAULTS.browserSuffixes === 'string', String(PREF_DEFAULTS.browserSuffixes))
+    check('the default list covers .html and .htm',
+      saved.includes('.html') && saved.includes('.htm'), saved.join())
+    check('a .html path is a browser file (default list)', isBrowserFile('src/index.html') === true)
+    check('a .htm path is a browser file (default list)', isBrowserFile('a/page.htm') === true)
+    check('the suffix test ignores case', isBrowserFile('SRC/Page.HTML') === true)
+    check('a lookalike suffix is NOT a page', isBrowserFile('page.html.bak') === false, 'page.html.bak')
+    check('a non-page file is untouched', isBrowserFile('a/main.ts') === false)
+    check('a missing path is not a page', isBrowserFile(null) === false && isBrowserFile('') === false)
+
+    // The saved list is what runs: a custom suffix must take effect, and dropping .html must
+    // send pages back to the editor.
+    check('a custom suffix from the setting is honoured', isBrowserFile('a/readme.md', ['.md']) === true)
+    check('dropping .html from the setting takes effect', isBrowserFile('a/x.html', ['.md']) === false)
+    check('an empty setting sends every row to the editor', isBrowserFile('a/x.html', []) === false)
+  }
+
+  {
+    const { openInBrowser, setCtx, state, osCtx } = build()
+
+    // A trailing separator on the root must not double the join; the Windows separator is
+    // built from its code point so this file carries no escape to get wrong.
+    const winRoot = ['D:', 'repo', 'ui'].join(String.fromCharCode(92)) + String.fromCharCode(92)
+
+    check('a page opens on a Windows root', (await openInBrowser(winRoot, 'page.html')) === true)
+    check(
+      'the trailing separator is stripped',
+      state.opened[0] === ['D:', 'repo', 'ui'].join(String.fromCharCode(92)) + '/page.html',
+      state.opened[0]
+    )
+    check('a file: URL is never used', !String(state.opened[0]).startsWith('file:'), state.opened[0])
+
+    state.opened.length = 0
+    await openInBrowser('/home/me/repo', 'a/b.html')
+    check('a POSIX root is left alone', state.opened[0] === '/home/me/repo/a/b.html', state.opened[0])
+
+    setCtx(null)
+    check('no OS door answers false', (await openInBrowser('/r', 'x.html')) === false)
+
+    setCtx(osCtx)
+    state.threw = true
+    check('a throwing shell answers false', (await openInBrowser('/r', 'x.html')) === false)
+
+    state.threw = false
+    state.answer = false
+    check('a refused open answers false', (await openInBrowser('/r', 'x.html')) === false)
+  }
+
+  // A setting nothing reads — or a door nothing calls — is the defect this section exists for.
+  // These are static reads of the shipped source, which is what makes them cheap and exact.
+  check(
+    'the pane derives the list from the saved setting',
+    source.includes('parseSuffixes(prefs.browserSuffixes)')
+  )
+  check(
+    'both rows read the derived list',
+    (source.match(/isBrowserFile\((?:f|it)\.path, browserSuffixes\)/g) || []).length === 2
+  )
+  check(
+    'both click paths read the derived list',
+    (source.match(/isBrowserFile\(path, browserSuffixes\) && await openInBrowser\(repo, path\)/g) || []).length === 2
+  )
+  check(
+    'the changed-file row still keeps its deletion diff',
+    source.includes("code !== 'D' && isBrowserFile(path, browserSuffixes)")
+  )
+  check(
+    'both lists advertise the browser in their tooltip',
+    source.includes("isBrowserFile(f.path, browserSuffixes) ? 'tip.openHtml'")
+      && source.includes("isBrowserFile(it.path, browserSuffixes) ? 'tip.openHtml'")
+  )
+
+  // The pref reaches four places; touching three ships a setting that saves and does nothing.
+  // The record path is driven for real: readPrefs must coerce a hand-edited or partial record,
+  // and savePrefs must persist the field — the two failures no rendering test can see.
+  {
+    const prefsSrc = extract(source, ['const PREF_KEY', "/** '.meta, *.asset'"])
+
+    if (!prefsSrc) {
+      fail('could not extract PREF_KEY…savePrefs from the source')
+    } else {
+      let record = {}
+      let written = null
+      const body = [
+        'let store = null',
+        prefsSrc,
+        'return { readPrefs, savePrefs, PREF_DEFAULTS, setStore: next => { store = next } }'
+      ].join('\n')
+      const api = new Function('console', 'atom', body)({ warn() {} }, () => ({ set: () => {} }))
+
+      api.setStore({
+        get: (key, dflt) => ({ ...dflt, ...record }),
+        set: (key, value) => {
+          written = value
+        }
+      })
+
+      check(
+        'an absent record reads the default browser list',
+        api.readPrefs().browserSuffixes === api.PREF_DEFAULTS.browserSuffixes,
+        api.readPrefs().browserSuffixes
+      )
+
+      record = { browserSuffixes: '.php, .md' }
+      check('a saved browser list is read back', api.readPrefs().browserSuffixes === '.php, .md', api.readPrefs().browserSuffixes)
+
+      record = { browserSuffixes: 42 }
+      check(
+        'a non-string browser list falls back to the default',
+        api.readPrefs().browserSuffixes === api.PREF_DEFAULTS.browserSuffixes,
+        String(api.readPrefs().browserSuffixes)
+      )
+
+      record = { browserSuffixes: '' }
+      check('clearing the browser list is allowed (every row to the editor)', api.readPrefs().browserSuffixes === '')
+
+      api.savePrefs({ browserSuffixes: '.xhtml', pollSeconds: 5, scanDepth: 6 })
+      check('savePrefs persists the browser list', written && written.browserSuffixes === '.xhtml', String(written && written.browserSuffixes))
+
+      api.savePrefs({})
+      check('savePrefs never writes undefined', written && written.browserSuffixes === '', String(written && written.browserSuffixes))
+    }
+  }
+
+  check('the settings page edits the setting', source.includes('draft.browserSuffixes'))
+  check(
+    'both i18n bundles carry the setting labels',
+    (source.match(/browserLabel:/g) || []).length === 2 && (source.match(/browserHint:/g) || []).length === 2
+  )
+}
+
 // ── run ──────────────────────────────────────────────────────────────────────
 for (const id of targets) {
   if (!plugins.includes(id)) {
@@ -731,6 +927,7 @@ if (targets.includes('turn-indicator')) {
 
 if (targets.includes('git-ops')) {
   gitopsChipChecks()
+  await gitopsBrowserChecks()
 }
 
 console.log(`\n${failures === 0 ? 'ALL PASS' : `${failures} FAILURE(S)`}`)

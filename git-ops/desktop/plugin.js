@@ -94,7 +94,7 @@ const VIRTUAL_AFTER = 150
 // Settings ▸ Plugins ▸ Git Ops.
 
 const PREF_KEY = 'prefs'
-const PREF_DEFAULTS = { ignoreSuffixes: '.meta', pollSeconds: 5, scanDepth: 6 }
+const PREF_DEFAULTS = { ignoreSuffixes: '.meta', browserSuffixes: '.html, .htm', pollSeconds: 5, scanDepth: 6 }
 const POLL_MIN_S = 2
 const POLL_MAX_S = 120
 const DEPTH_MIN = 1
@@ -120,6 +120,9 @@ function readPrefs() {
     ignoreSuffixes: typeof raw.ignoreSuffixes === 'string'
       ? raw.ignoreSuffixes
       : PREF_DEFAULTS.ignoreSuffixes,
+    browserSuffixes: typeof raw.browserSuffixes === 'string'
+      ? raw.browserSuffixes
+      : PREF_DEFAULTS.browserSuffixes,
     pollSeconds: clampInt(raw.pollSeconds, POLL_MIN_S, POLL_MAX_S, PREF_DEFAULTS.pollSeconds),
     scanDepth: clampInt(raw.scanDepth, DEPTH_MIN, DEPTH_MAX, PREF_DEFAULTS.scanDepth)
   }
@@ -130,6 +133,7 @@ const $prefs = atom(PREF_DEFAULTS)
 function savePrefs(next) {
   const clean = {
     ignoreSuffixes: String(next.ignoreSuffixes || ''),
+    browserSuffixes: String(next.browserSuffixes || ''),
     pollSeconds: clampInt(next.pollSeconds, POLL_MIN_S, POLL_MAX_S, PREF_DEFAULTS.pollSeconds),
     scanDepth: clampInt(next.scanDepth, DEPTH_MIN, DEPTH_MAX, PREF_DEFAULTS.scanDepth)
   }
@@ -149,6 +153,42 @@ function parseSuffixes(text) {
     .map((s) => s.trim().toLowerCase().replace(/^\*/, ''))
     .filter(Boolean)
     .map((s) => (s.startsWith('.') ? s : '.' + s))
+}
+
+// ── files a browser should show ──────────────────────────────────────────
+// A rendered page is not something to read in an editor, so rows for these suffixes hand the
+// file to the OS default handler instead of the `/open` chain. The path handed over must be a
+// BARE absolute path: this app routes a `file:` URL to reveal-in-file-manager on purpose
+// (apps/desktop/electron/external-open.ts), so a URL here would open Explorer, not the page.
+// The renderer door is `ctx.os.openExternal` — the OS side of the app, i.e. the user's machine,
+// while the Python backend may live on the other end of an SSH connection.
+// The list itself is a SETTING (`PREF_DEFAULTS.browserSuffixes` is its only literal), so a
+// user can add a suffix without a second copy drifting from the one the pane reads.
+function isBrowserFile(path, suffixes = parseSuffixes(PREF_DEFAULTS.browserSuffixes)) {
+  const lower = String(path || '').toLowerCase()
+
+  return (suffixes || []).some((suffix) => suffix && lower.endsWith(suffix))
+}
+
+/** Open one repo-relative path with the OS default app. False when this host has no OS door
+ *  (the browser-hosted webapp), when the shell refused, or when the call threw — every caller
+ *  keeps its own fallback for exactly that case. */
+async function openInBrowser(repo, path) {
+  const bridgeOs = ctxRef && ctxRef.os
+
+  if (!bridgeOs || typeof bridgeOs.openExternal !== 'function') return false
+
+  // `repo` is a root the backend resolved and `path` a repo-relative path it listed, so the
+  // join is inside the work tree; a trailing separator on the root would double the slash.
+  const abs = `${String(repo || '').replace(/[\\/]+$/, '')}/${path}`
+
+  try {
+    return await bridgeOs.openExternal(abs)
+  } catch (err) {
+    console.warn('[git-ops] openInBrowser', err && err.message)
+
+    return false
+  }
 }
 
 // ── scoped timers ────────────────────────────────────────────────────────
@@ -224,6 +264,7 @@ const MESSAGES = {
     tip: {
       row: '点击打开 diff（TortoiseGit / Winc / VS Code）',
       openFile: '点击用编辑器打开（Winc / VS Code）',
+      openHtml: '点击用默认浏览器打开',
       copyPath: '复制工程内路径',
       untracked: '新文件：放弃修改不会删除它'
     },
@@ -310,6 +351,8 @@ const MESSAGES = {
       intro: '面板行为。保存后立即生效。',
       ignoreLabel: '忽略的后缀（逗号分隔）',
       ignoreHint: '文件搜索里隐藏这些后缀，如 .meta 用于 Unity 工程',
+      browserLabel: '用浏览器打开的后缀（逗号分隔）',
+      browserHint: '这些后缀的文件行点击改用系统默认浏览器打开，留空则全部走编辑器',
       pollLabel: '轮询间隔（秒）',
       pollHint: '空闲时按指数退避放大，最长 12 倍',
       depthLabel: '扫描深度',
@@ -339,6 +382,7 @@ const MESSAGES = {
     tip: {
       row: 'Click to open the diff (TortoiseGit / Winc / VS Code)',
       openFile: 'Click to open in the editor (Winc / VS Code)',
+      openHtml: 'Click to open in the default browser',
       copyPath: 'Copy the repo-relative path',
       untracked: 'New file: discarding never deletes it'
     },
@@ -423,6 +467,8 @@ const MESSAGES = {
       intro: 'Pane behaviour. Changes apply as soon as they are saved.',
       ignoreLabel: 'Ignored suffixes (comma separated)',
       ignoreHint: 'Hidden from file search, e.g. .meta for Unity projects',
+      browserLabel: 'Opened in the default browser (comma separated)',
+      browserHint: 'Rows with these suffixes open in the OS default browser; empty sends every row to the editor',
       pollLabel: 'Poll interval (seconds)',
       pollHint: 'Backs off exponentially while idle, up to 12x',
       depthLabel: 'Scan depth',
@@ -610,7 +656,7 @@ function DiffBody({ text }) {
 // must not put thousands of checkboxes in the DOM on every status poll. `pickedSet` is a
 // Set, never the array: `picked.includes()` inside a row is O(picked) per row, which a
 // repo with hundreds of selected files felt on every render.
-function FileList({ files, pickedSet, onPick, onOpen }) {
+function FileList({ browserSuffixes, files, pickedSet, onPick, onOpen }) {
   const t = usePluginI18n(ID)
   const ref = useRef(null)
   const [view, setView] = useState({ top: 0, height: 320 })
@@ -640,7 +686,7 @@ function FileList({ files, pickedSet, onPick, onOpen }) {
         }),
         jsx('span', {
           className: 'flex min-w-0 flex-1 cursor-pointer items-center gap-2',
-          title: `${f.path} · ${t(isNewFile(f.code) ? 'tip.untracked' : 'tip.row')}`,
+          title: `${f.path} · ${t(isBrowserFile(f.path, browserSuffixes) ? 'tip.openHtml' : isNewFile(f.code) ? 'tip.untracked' : 'tip.row')}`,
           onClick: () => void onOpen(f.path, f.code),
           children: [
             jsx('span', { style: { ...MONO, ...(stColor ? { color: stColor } : MUTED) }, children: f.code }),
@@ -689,7 +735,7 @@ function FileList({ files, pickedSet, onPick, onOpen }) {
 //
 // File rows share one click/hover contract in both modes: click = open in the editor,
 // hover = reveal the copy button.
-function SearchList({ all, files, filterActive, onOpen }) {
+function SearchList({ all, browserSuffixes, files, filterActive, onOpen }) {
   const t = usePluginI18n(ID)
   const ref = useRef(null)
   const [view, setView] = useState({ top: 0, height: 320 })
@@ -759,7 +805,7 @@ function SearchList({ all, files, filterActive, onOpen }) {
     return jsxs('div', {
       className: 'group flex min-w-0 cursor-pointer items-center gap-2 rounded px-1 text-xs hover:bg-(--ui-row-hover-background)',
       style: { height: ROW, paddingLeft: 4 + it.depth * 12 },
-      title: it.isDir ? it.path : `${it.path} · ${t('tip.openFile')}`,
+      title: it.isDir ? it.path : `${it.path} · ${t(isBrowserFile(it.path, browserSuffixes) ? 'tip.openHtml' : 'tip.openFile')}`,
       onClick: () => (it.isDir ? toggle(it.path) : void onOpen(it.path)),
       children: [
         it.isDir
@@ -986,6 +1032,9 @@ function GitPane() {
   const t = usePluginI18n(ID)
   const prefs = useValue($prefs)
   const suffixes = useMemo(() => parseSuffixes(prefs.ignoreSuffixes), [prefs.ignoreSuffixes])
+  // Which rows hand the file to the OS default app (the browser) instead of the editor.
+  // Derived from the saved setting, so a suffix saved in Settings reaches both lists.
+  const browserSuffixes = useMemo(() => parseSuffixes(prefs.browserSuffixes), [prefs.browserSuffixes])
   const pollMs = Math.min(POLL_MAX_S, Math.max(POLL_MIN_S, prefs.pollSeconds)) * 1000
 
   const cwd = useValue(host.state.cwd)
@@ -1348,8 +1397,11 @@ function GitPane() {
   // `/open` is the current editor door (Winc when installed, VS Code otherwise). A backend
   // that has not been restarted since the route rename still serves only `/vscode`, so a 404
   // retries there instead of failing the click; any other error is the real answer.
+  // A page goes to the browser instead — the tree only lists files that exist, and a host
+  // without an OS door answers false, so the editor chain still runs as the fallback.
   const openInEditor = useCallback(async (path) => {
     if (!repo) return
+    if (isBrowserFile(path, browserSuffixes) && await openInBrowser(repo, path)) return
     let lastError = null
     for (const route of ['/open', '/vscode']) {
       try {
@@ -1361,14 +1413,18 @@ function GitPane() {
       }
     }
     toast(t('toast.openFailed', lastError ? lastError.message : 'unknown'), 'error')
-  }, [repo, base, t, toast])
+  }, [repo, base, browserSuffixes, t, toast])
 
   // Row click: TortoiseGit's own window → the file in the editor (Winc, else VS Code)
   // → the in-pane dialog. Any /tgit failure falls through (not installed, a path it
   // refuses, a transient backend error), and a binary has no text diff at all, so the
   // editor is the door that always has the file itself to show.
+  // A page goes to the browser first: it renders, and the editor adds nothing there. The one
+  // exception is a work-tree-deleted row — there is no file to hand over, so its deletion
+  // diff stays the answer.
   const openItem = useCallback(async (path, code) => {
     if (!repo) return
+    if (code !== 'D' && isBrowserFile(path, browserSuffixes) && await openInBrowser(repo, path)) return
     for (const route of ['/tgit', '/open', '/vscode']) {
       try {
         await api(route, { repo, path, cwd: base || repo })
@@ -1378,7 +1434,7 @@ function GitPane() {
       }
     }
     await openDiff(path, code === '??')
-  }, [repo, base, openDiff])
+  }, [repo, base, browserSuffixes, openDiff])
 
   const run = useCallback(async (kind, path, body, describe, notify = false, poke = true) => {
     setBusy(kind)
@@ -1582,6 +1638,7 @@ function GitPane() {
             ] }),
             jsx(SearchList, {
               all: fileList,
+              browserSuffixes,
               files: visibleFiles,
               filterActive: Boolean(debTerm || debSuffix),
               onOpen: openInEditor
@@ -1645,7 +1702,7 @@ function GitPane() {
           })
         : null,
       files.length
-        ? jsx(FileList, { files, pickedSet, onPick, onOpen: openItem })
+        ? jsx(FileList, { browserSuffixes, files, pickedSet, onPick, onOpen: openItem })
         : jsx('div', {
             className: 'min-h-0 flex-1 overflow-auto rounded border p-1 text-xs',
             style: { ...STROKE, ...MUTED },
@@ -1769,6 +1826,11 @@ function SettingsPage() {
         jsx('span', { className: 'text-xs font-medium', children: t('settings.ignoreLabel') }),
         jsx(Input, { value: draft.ignoreSuffixes, onChange: set('ignoreSuffixes') }),
         jsx('span', { className: 'text-xs', style: MUTED, children: t('settings.ignoreHint') })
+      ] }),
+      jsxs('label', { className: 'flex flex-col gap-1', children: [
+        jsx('span', { className: 'text-xs font-medium', children: t('settings.browserLabel') }),
+        jsx(Input, { value: draft.browserSuffixes, onChange: set('browserSuffixes') }),
+        jsx('span', { className: 'text-xs', style: MUTED, children: t('settings.browserHint') })
       ] }),
       jsxs('label', { className: 'flex flex-col gap-1', children: [
         jsx('span', { className: 'text-xs font-medium', children: t('settings.pollLabel') }),
