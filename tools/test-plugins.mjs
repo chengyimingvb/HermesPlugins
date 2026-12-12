@@ -987,6 +987,9 @@ async function gitopsBrowserChecks() {
       check('the editor choice defaults to auto', prefs.readPrefs().editor === prefs.PREF_DEFAULTS.editor, prefs.readPrefs().editor)
       record = { editor: 'vscode' }
       check('a saved editor choice is read back', prefs.readPrefs().editor === 'vscode', prefs.readPrefs().editor)
+      record = { editor: 'visualstudio' }
+      check('the Visual Studio choice is read back too',
+            prefs.readPrefs().editor === 'visualstudio', prefs.readPrefs().editor)
       record = { editor: 'vim' }
       check('an unknown editor choice falls back to the default', prefs.readPrefs().editor === prefs.PREF_DEFAULTS.editor, prefs.readPrefs().editor)
 
@@ -1003,6 +1006,9 @@ async function gitopsBrowserChecks() {
       check('a partial save applies its own field', partial.pollSeconds === 30, String(partial.pollSeconds))
 
       check('savePrefs keeps a valid editor choice', prefs.savePrefs({ editor: 'winc' }).editor === 'winc')
+      check('savePrefs keeps the Visual Studio choice',
+            prefs.savePrefs({ editor: 'visualstudio' }).editor === 'visualstudio',
+            String(prefs.savePrefs({ editor: 'visualstudio' }).editor))
       check('savePrefs rejects an unknown editor choice',
             prefs.savePrefs({ editor: 'nope' }).editor === prefs.PREF_DEFAULTS.editor,
             String(prefs.savePrefs({ editor: 'nope' }).editor))

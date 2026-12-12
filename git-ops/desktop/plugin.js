@@ -98,12 +98,13 @@ const VIRTUAL_AFTER = 150
 
 const PREF_KEY = 'prefs'
 // `editor` is the Settings ▸ Plugins choice for the /open door. 'auto' and 'winc' both
-// prefer Winc and fall back to VS Code (absent, or unable to start), so neither can leave a
-// click with no editor; 'vscode' skips Winc entirely. The backend validates the same set.
-const EDITOR_CHOICES = ['auto', 'winc', 'vscode']
+// prefer Winc, 'visualstudio' prefers Visual Studio, and each of them falls back to VS Code
+// (absent, or unable to start), so no choice can leave a click with no editor; 'vscode'
+// starts at VS Code and skips the other two. The backend validates the same set.
+const EDITOR_CHOICES = ['auto', 'winc', 'vscode', 'visualstudio']
 // The dropdown's label keys, in EDITOR_CHOICES order — one map, so the menu and the stored
 // record can never disagree about which choice is listed or in effect.
-const EDITOR_LABELS = { auto: 'settings.editorAuto', winc: 'settings.editorWinc', vscode: 'settings.editorVscode' }
+const EDITOR_LABELS = { auto: 'settings.editorAuto', winc: 'settings.editorWinc', vscode: 'settings.editorVscode', visualstudio: 'settings.editorVisualstudio' }
 const PREF_DEFAULTS = { ignoreSuffixes: '.meta', editor: 'auto', browserOpen: true, browserSuffixes: '.html, .htm', pollSeconds: 5, scanDepth: 6 }
 const POLL_MIN_S = 2
 const POLL_MAX_S = 120
@@ -203,7 +204,8 @@ function isBrowserFile(path, suffixes) {
 const isDeletedCode = (code) => String(code || '').includes('D')
 
 /** The label a tooltip quotes: the editor a click actually tries first. */
-const editorName = (editor) => (editor === 'vscode' ? 'VS Code' : 'Winc')
+const EDITOR_NAMES = { winc: 'Winc', vscode: 'VS Code', visualstudio: 'Visual Studio' }
+const editorName = (editor) => EDITOR_NAMES[editor] || EDITOR_NAMES.winc
 
 /** Open one repo-relative path with the OS default app. False when this host has no OS door
  *  (the browser-hosted webapp), when the path is not one this pane may hand over, or when the
@@ -302,7 +304,7 @@ const MESSAGES = {
       offscreen: '请更新桌面端后从状态栏打开面板'
     },
     tip: {
-      row: '点击打开 diff（TortoiseGit / Winc / VS Code）',
+      row: '点击打开 diff（TortoiseGit / 编辑器）',
       openFile: (name) => `点击用编辑器打开（${name}）`,
       openHtml: '点击用默认浏览器打开',
       copyPath: '复制工程内路径',
@@ -391,10 +393,11 @@ const MESSAGES = {
     settings: {
       intro: '面板行为。保存后立即生效。',
       editorLabel: '打开文件的软件',
-      editorHint: '自动 / Winc 都优先 Winc，未安装或启动失败时回退 VS Code；选 VS Code 则完全不走 Winc',
+      editorHint: '自动 / Winc 优先 Winc，Visual Studio 优先 Visual Studio，未安装或启动失败时回退 VS Code；选 VS Code 则完全不走前两者',
       editorAuto: '自动（Winc 优先）',
       editorWinc: 'Winc',
       editorVscode: 'VS Code',
+      editorVisualstudio: 'Visual Studio',
       ignoreLabel: '忽略的后缀（逗号分隔）',
       ignoreHint: '文件搜索里隐藏这些后缀，如 .meta 用于 Unity 工程',
       browserToggle: '点击时用浏览器打开',
@@ -427,7 +430,7 @@ const MESSAGES = {
       offscreen: 'Update the desktop app to open the pane from the status bar'
     },
     tip: {
-      row: 'Click to open the diff (TortoiseGit / Winc / VS Code)',
+      row: 'Click to open the diff (TortoiseGit / the editor)',
       openFile: (name) => `Click to open in the editor (${name})`,
       openHtml: 'Click to open in the default browser',
       copyPath: 'Copy the repo-relative path',
@@ -514,10 +517,11 @@ const MESSAGES = {
     settings: {
       intro: 'Pane behaviour. Changes apply as soon as they are saved.',
       editorLabel: 'Editor for opening files',
-      editorHint: 'Auto and Winc both prefer Winc and fall back to VS Code when it is missing or fails to start; VS Code never touches Winc',
+      editorHint: 'Auto and Winc both prefer Winc and Visual Studio prefers Visual Studio, each falling back to VS Code when it is missing or fails to start; VS Code never touches the other two',
       editorAuto: 'Auto (Winc first)',
       editorWinc: 'Winc',
       editorVscode: 'VS Code',
+      editorVisualstudio: 'Visual Studio',
       ignoreLabel: 'Ignored suffixes (comma separated)',
       ignoreHint: 'Hidden from file search, e.g. .meta for Unity projects',
       browserToggle: 'Open in the browser on click',
@@ -1493,8 +1497,8 @@ function GitPane() {
   // File-tree row click: the editor only. The tree navigates the work tree (no diff to
   // show for a clean file), and /open takes every path that exists on disk — a tracked
   // file deleted from the work tree is the one failure, and its reason is reported.
-  // `/open` is the current editor door (the Settings ▸ Plugins choice: Winc first, or VS
-  // Code alone). A backend that has not been restarted since the route rename still serves
+  // `/open` is the current editor door (the Settings ▸ Plugins choice: Winc, Visual Studio
+  // or VS Code). A backend that has not been restarted since the route rename still serves
   // only `/vscode`, so a 404 retries there instead of failing the click; any other error is
   // the real answer.
   // A page goes to the browser instead — the tree only lists files that exist, and a host
@@ -1515,8 +1519,8 @@ function GitPane() {
     toast(t('toast.openFailed', lastError ? lastError.message : 'unknown'), 'error')
   }, [repo, base, browserSuffixes, prefs.editor, t, toast])
 
-  // Row click: TortoiseGit's own window → the file in the editor (Winc, else VS Code)
-  // → the in-pane dialog. Any /tgit failure falls through (not installed, a path it
+  // Row click: TortoiseGit's own window → the file in the chosen editor → the in-pane
+  // dialog. Any /tgit failure falls through (not installed, a path it
   // refuses, a transient backend error), and a binary has no text diff at all, so the
   // editor is the door that always has the file itself to show.
   // A page goes to the browser first: it renders, and the editor adds nothing there. The one

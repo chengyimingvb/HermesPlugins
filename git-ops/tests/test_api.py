@@ -256,6 +256,7 @@ def main() -> int:
         calls = []
         real_subprocess, real_exe, real_code = bridge.subprocess, bridge.tgit_exe, bridge.code_exe
         real_winc = bridge.winc_exe
+        real_devenv = bridge.devenv_exe
 
         class FakePopen:
             def __init__(self, args, **kwargs):
@@ -270,9 +271,11 @@ def main() -> int:
             CREATE_NEW_PROCESS_GROUP = getattr(real_subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
 
         raised = []
+        raise_timeouts = []
 
-        def record(pid):
+        def record(pid, timeout=2.0):
             raised.append(pid)
+            raise_timeouts.append(timeout)
 
         real_raise, real_os = bridge.raise_window_to_front, bridge.os
         bridge.raise_window_to_front = record
@@ -339,6 +342,64 @@ def main() -> int:
                   r.get("ok") and r["data"]["editor"] == "vscode", r)
             args = calls[0] if calls else []
             check("POST /open with editor=vscode still asks for -g", args[1:2] == ["-g"], args)
+
+            # Settings ▸ Plugins ▸ Visual Studio: its own door. Neither Winc nor VS Code may
+            # be probed before devenv, or the choice would only pretend to be honoured.
+            devenv = r"C:\Program Files\Microsoft Visual Studio\2022\Community\Common7\IDE\devenv.exe"
+            calls.clear()
+            raised.clear()
+            raise_timeouts.clear()
+            bridge.devenv_exe = lambda: devenv
+            bridge.winc_exe = lambda: (_ for _ in ()).throw(AssertionError("Winc must not be asked"))
+            r = client.post(f"{BASE}/open",
+                            json={"repo": ".", "path": "readme.txt", "cwd": work,
+                                  "editor": "visualstudio"}).json()
+            check("POST /open with editor=visualstudio launches Visual Studio",
+                  r.get("ok") and r["data"]["launched"] and r["data"]["editor"] == "visualstudio",
+                  r)
+            args = calls[0] if calls else []
+            check("POST /open hands Visual Studio /edit and an absolute path",
+                  len(args) == 3 and args[1] == "/edit"
+                  and os.path.isabs(args[2])
+                  and args[2].lower().replace("\\", "/").endswith("readme.txt"), args)
+            # A cold Visual Studio builds its window far later than VS Code: the raise has to
+            # poll longer, or a first-open lands behind Hermes.
+            check("POST /open waits longer for devenv's cold window than for VS Code's",
+                  raise_timeouts == [30.0], raise_timeouts)
+
+            # No Visual Studio on this machine is no dead end: same door, VS Code.
+            calls.clear()
+            bridge.devenv_exe = lambda: None
+            bridge.code_exe = lambda: r"C:\Program Files\Microsoft VS Code\Code.exe"
+            r = client.post(f"{BASE}/open",
+                            json={"repo": ".", "path": "readme.txt", "cwd": work,
+                                  "editor": "visualstudio"}).json()
+            check("POST /open with editor=visualstudio falls back to VS Code when VS is absent",
+                  r.get("ok") and r["data"]["editor"] == "vscode", r)
+
+            # A devenv that is installed but cannot start (corrupt, blocked by AV) is still
+            # no editor, exactly like the Winc case above.
+            class _BrokenDevenv(FakePopen):
+                def __init__(self, args, **kwargs):
+                    if args and str(args[0]).lower().endswith("devenv.exe"):
+                        raise OSError(193, "%1 is not a valid Win32 application")
+                    super().__init__(args, **kwargs)
+
+            class _BrokenDevenvSubprocess(FakeSubprocess):
+                Popen = _BrokenDevenv
+
+            calls.clear()
+            bridge.subprocess = _BrokenDevenvSubprocess
+            bridge.devenv_exe = lambda: devenv
+            r = client.post(f"{BASE}/open",
+                            json={"repo": ".", "path": "readme.txt", "cwd": work,
+                                  "editor": "visualstudio"}).json()
+            bridge.subprocess = FakeSubprocess
+            check("POST /open falls back to VS Code when devenv cannot start",
+                  r.get("ok") and r["data"]["editor"] == "vscode", r)
+            args = calls[0] if calls else []
+            check("the failed devenv launch still opens the file with -g", args[1:2] == ["-g"], args)
+            bridge.devenv_exe = real_devenv
 
             # An explicit Winc choice is not a hard wall: a missing Winc still opens the file
             # with VS Code, exactly like 'auto'.
@@ -480,6 +541,62 @@ def main() -> int:
                       os.path.normcase(registered) == os.path.normcase(str(fx.work / "readme.txt")),
                       registered)
 
+            # The Visual Studio resolver trusts vswhere — the installer's own locator — and
+            # nothing else: a guessed Program Files path would pick a stale version on a
+            # machine that keeps its IDE on another drive. Every failure (no vswhere, an
+            # empty answer, a blocked vswhere) is "no Visual Studio", so the door falls back
+            # to VS Code instead of raising where the caller cannot catch it.
+            if os.name == "nt":
+                ide = fx.work / "Common7" / "IDE"
+                ide.mkdir(parents=True, exist_ok=True)
+                fx.write(ide, "devenv.exe", "stub\n")
+                real_vswhere, real_run = bridge.vswhere_exe, bridge.subprocess
+
+                class _Answer:
+                    def __init__(self, out):
+                        self.stdout = out
+
+                class _VsWhere:
+                    # The bridge's `except (OSError, subprocess.SubprocessError)` reads this
+                    # off whatever module is bound, so the fake must carry it.
+                    SubprocessError = real_subprocess.SubprocessError
+
+                    @staticmethod
+                    def run(args, **kwargs):
+                        return _Answer(str(ide.parent.parent) + "\r\n")
+
+                class _Silent(_VsWhere):
+                    @staticmethod
+                    def run(args, **kwargs):
+                        return _Answer("\r\n")
+
+                class _Blocked(_VsWhere):
+                    @staticmethod
+                    def run(args, **kwargs):
+                        raise OSError(5, "access denied")
+
+                try:
+                    bridge.vswhere_exe = lambda: "C:/vswhere.exe"
+                    bridge.subprocess = _VsWhere
+                    found = real_devenv()
+                    check("devenv_exe resolves the instance vswhere names",
+                          found is not None
+                          and os.path.normcase(found) == os.path.normcase(str(ide / "devenv.exe")),
+                          found or "")
+                    bridge.subprocess = _Silent
+                    check("devenv_exe returns None when vswhere names no instance",
+                          real_devenv() is None)
+                    bridge.subprocess = _Blocked
+                    check("devenv_exe survives a vswhere that cannot run", real_devenv() is None)
+                    bridge.subprocess = _VsWhere
+                    bridge.vswhere_exe = lambda: None
+                    check("devenv_exe returns None without vswhere", real_devenv() is None)
+                finally:
+                    bridge.vswhere_exe, bridge.subprocess = real_vswhere, real_run
+                    (ide / "devenv.exe").unlink()
+                    ide.rmdir()
+                    ide.parent.rmdir()
+
             # The Winc resolver answers with a path or None, never raise: an uninstall walk
             # meets non-string values, bare commands and denied keys on real machines, and
             # an exception there would cost the user the VS Code fallback too.
@@ -564,6 +681,7 @@ def main() -> int:
         finally:
             bridge.subprocess, bridge.tgit_exe, bridge.code_exe = real_subprocess, real_exe, real_code
             bridge.winc_exe = real_winc
+            bridge.devenv_exe = real_devenv
             bridge.raise_window_to_front, bridge.os = real_raise, real_os
     finally:
         fx.close()

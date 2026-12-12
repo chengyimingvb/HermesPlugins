@@ -222,9 +222,54 @@ def code_exe() -> str:
     raise RuntimeError("VS Code not installed (Code.exe not found)")
 
 
-def spawn_editor(exe: str, args: list[str], cwd: str, front: bool) -> None:
+def vswhere_exe() -> str | None:
+    """The Visual Studio installer's own locator, wherever the installer put it.
+
+    vswhere ships with every VS 2017+ installer and lives under the x86 Program Files even
+    for an x64 or per-user install, so both roots are probed in that order.
+    """
+    for root in (os.environ.get("ProgramFiles(x86)") or r"C:\Program Files (x86)",
+                 os.environ.get("ProgramFiles") or r"C:\Program Files"):
+        candidate = os.path.join(root, "Microsoft Visual Studio", "Installer", "vswhere.exe")
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+def devenv_exe() -> str | None:
+    """Visual Studio's IDE binary, or ``None`` so the caller opens VS Code instead.
+
+    Several versions may be installed and any drive may hold them (``C:\\Program
+    Files`` 2022 and ``D:\\Program Files`` 2026 here), so no path is guessed: vswhere's
+    ``-latest`` names the newest instance that has the core editor, and its
+    ``installationPath`` is the only anchor needed.
+    """
+    if os.name != "nt":
+        return None  # Visual Studio ships for Windows only
+    where = vswhere_exe()
+    if not where:
+        return None
+    try:
+        proc = subprocess.run([where, "-latest", "-products", "*", "-property",
+                               "installationPath"],
+                              capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return None  # a blocked or corrupt vswhere is no Visual Studio either
+    lines = (proc.stdout or "").strip().splitlines()
+    if not lines:
+        return None  # no instance answers: an empty install, not a path
+    candidate = os.path.join(lines[0].strip(), "Common7", "IDE", "devenv.exe")
+    return candidate if os.path.isfile(candidate) else None
+
+
+def spawn_editor(exe: str, args: list[str], cwd: str, front: bool,
+                 front_timeout: float = 2.0) -> None:
     """Fire and forget: the editor owns its window; the caller waits at most the bounded
-    raise window below, and Winc's ``--launcher`` returns before any GUI exists."""
+    raise window below, and Winc's ``--launcher`` returns before any GUI exists.
+
+    ``front_timeout`` is how long the raise polls: a cold Visual Studio start builds its
+    first window many seconds later, so its door waits longer than VS Code's.
+    """
     proc = subprocess.Popen([exe, *args], cwd=cwd, close_fds=True, creationflags=DETACHED)
     # A cold start builds its window behind Hermes; an already running editor is reused
     # and raises itself, so the poll below just finds no window and returns. Windows-only:
@@ -232,4 +277,4 @@ def spawn_editor(exe: str, args: list[str], cwd: str, front: bool) -> None:
     # actually performed.
     pid = getattr(proc, "pid", None)
     if front and pid and os.name == "nt":
-        raise_window_to_front(pid)
+        raise_window_to_front(pid, front_timeout)

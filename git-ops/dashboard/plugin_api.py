@@ -267,10 +267,11 @@ def tgit(payload: dict = Body(...)) -> dict[str, Any]:
 def launch_editor(repo: str, path: str, cwd: str, editor: str = "auto") -> dict[str, Any]:
     """Open one work-tree file in the editor the pane asked for.
 
-    ``editor`` is the Settings ▸ Plugins choice: ``"vscode"`` skips Winc entirely, while
-    ``"winc"`` and the default ``"auto"`` both try Winc first and fall back to VS Code when
-    it is absent — or registered but unable to start — so one preference can never leave a
-    click with no editor.
+    ``editor`` is the Settings ▸ Plugins choice: ``"winc"`` and the default ``"auto"``
+    both try Winc first, ``"visualstudio"`` tries Visual Studio first, and ``"vscode"``
+    skips both. Every choice falls back to VS Code when its editor is absent — or
+    registered but unable to start — so one preference can never leave a click with no
+    editor.
 
     No tracking check: this door exists for the paths TortoiseGit refuses (untracked,
     binary) and for files whose diff is empty. A deleted file has nothing on disk to
@@ -281,7 +282,7 @@ def launch_editor(repo: str, path: str, cwd: str, editor: str = "auto") -> dict[
     if not os.path.isfile(target):
         raise gitops.GitOpsError(f"no such file on disk: {path}")
     bridge = _bridge()
-    if editor != "vscode":
+    if editor in ("auto", "winc"):
         winc = bridge.winc_exe()
         # Winc's --launcher returns once its window is up, so the pid here is not the GUI's
         # and only VS Code (``-g``, its gutter shows what changed) can be raised by pid.
@@ -293,6 +294,19 @@ def launch_editor(repo: str, path: str, cwd: str, editor: str = "auto") -> dict[
                 return {"launched": True, "editor": "winc", "exe": winc, "path": target}
             except OSError:
                 pass
+    elif editor == "visualstudio":
+        devenv = bridge.devenv_exe()
+        # /edit opens the file in the instance that is already running (inside the solution
+        # it has), and starts one when there is none. A cold start takes far longer than VS
+        # Code's, so the raise waits 30s for devenv's window instead of 2s.
+        if devenv:
+            try:
+                bridge.spawn_editor(devenv, ["/edit", target], top, front=True,
+                                    front_timeout=30.0)
+                return {"launched": True, "editor": "visualstudio", "exe": devenv,
+                        "path": target}
+            except OSError:
+                pass
     exe = bridge.code_exe()
     bridge.spawn_editor(exe, ["-g", target], top, front=True)
     return {"launched": True, "editor": "vscode", "exe": exe, "path": target}
@@ -300,11 +314,13 @@ def launch_editor(repo: str, path: str, cwd: str, editor: str = "auto") -> dict[
 
 @router.post("/open")
 def open_file(payload: dict = Body(...)) -> dict[str, Any]:
-    """Open the path in the chosen editor (Winc unless VS Code is picked). Any error here
-    means the UI falls back to ``/diff``."""
+    """Open the path in the chosen editor (Winc unless VS Code or Visual Studio is picked).
+    Any error here means the UI falls back to ``/diff``."""
     # An unknown value resolves to "auto": a hand-written body must never be able to pick
-    # a third door, and the pane's stored pref is validated in the same spirit.
-    editor = payload.get("editor") if payload.get("editor") in ("winc", "vscode") else "auto"
+    # a fourth door, and the pane's stored pref is validated in the same spirit.
+    editor = payload.get("editor")
+    if editor not in ("winc", "vscode", "visualstudio"):
+        editor = "auto"
     return _envelope(launch_editor, payload.get("repo") or ".", payload.get("path") or "",
                      _base(payload.get("cwd")), editor)
 
