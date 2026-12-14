@@ -152,6 +152,139 @@ class GitOpsTests(unittest.TestCase):
         self.assertIn("lowercase",
                       str(gitops.validate_message("feat: UI button misaligned on narrow screen")))
 
+    def test_branches_lists_local_refs_with_the_checked_out_marker(self):
+        """一个 for-each-ref 调用给出全部本地分支、upstream 与当前分支标记。"""
+        run("branch", "probe/one", cwd=self.fx.work, env=self.fx.env)
+        listing = gitops.branches(".", str(self.fx.work))
+        names = {b["name"] for b in listing["branches"]}
+        self.assertIn("main", names)
+        self.assertIn("probe/one", names)
+        self.assertEqual(listing["current"], "main")
+        self.assertFalse(listing["detached"])
+        main = next(b for b in listing["branches"] if b["name"] == "main")
+        self.assertEqual(main["upstream"], "origin/main")
+        probe = next(b for b in listing["branches"] if b["name"] == "probe/one")
+        self.assertEqual(probe["upstream"], "")
+        self.assertIsNone(probe["ahead"])
+
+    def test_branches_reports_a_detached_head_without_inventing_a_name(self):
+        """游离 HEAD 不属于任何 ref：detached 说明它，current 留空而不是编一个名字。"""
+        run("checkout", "--detach", "HEAD", cwd=self.fx.work, env=self.fx.env)
+        try:
+            listing = gitops.branches(".", str(self.fx.work))
+            self.assertTrue(listing["detached"])
+            self.assertEqual(listing["current"], "")
+            self.assertFalse(any(b.get("current") for b in listing["branches"]))
+        finally:
+            run("checkout", "main", cwd=self.fx.work, env=self.fx.env)
+
+    def test_switch_branch_moves_the_head_and_carries_uncommitted_work(self):
+        """脏工作区照 git 的默认策略带过去，切完回报新的 branch / previous / dirty。"""
+        run("branch", "probe/two", cwd=self.fx.work, env=self.fx.env)
+        readme = self.fx.work / "readme.txt"
+        readme.write_text("hello\ncarried\n", encoding="utf-8")
+        try:
+            out = gitops.switch_branch(".", "probe/two", str(self.fx.work))
+            self.assertEqual(out["branch"], "probe/two")
+            self.assertEqual(out["previous"], "main")
+            # -uno: untracked paths are not counted, so this is the carried EDIT itself
+            self.assertGreaterEqual(out["dirty"], 1)
+            self.assertIn("carried", readme.read_text(encoding="utf-8"))
+        finally:
+            gitops.switch_branch(".", "main", str(self.fx.work))
+            run("checkout", "--", "readme.txt", cwd=self.fx.work, env=self.fx.env)
+
+    def test_switch_branch_refuses_a_name_that_is_not_a_local_branch(self):
+        """名字先对着本地分支表校验：任何字符串都不能当选项或 revspec 送进 git。"""
+        for bad in ["nope", "--orphan", "-f", "origin/main", "  "]:
+            with self.assertRaises(gitops.GitOpsError):
+                gitops.switch_branch(".", bad, str(self.fx.work))
+        self.assertEqual(gitops.status(".", str(self.fx.work))["branch"], "main")
+
+    def test_switch_branch_refuses_while_an_operation_is_in_flight(self):
+        """在途 merge 持有分支，切分支必须被拒（并指明用 git_operation 收尾）。"""
+        marker = self.fx.work / ".git" / "MERGE_HEAD"
+        marker.write_text("0" * 40 + "\n", encoding="utf-8")
+        try:
+            with self.assertRaises(gitops.GitOpsError) as ctx:
+                gitops.switch_branch(".", "main", str(self.fx.work))
+            self.assertIn("merge in progress", str(ctx.exception))
+        finally:
+            marker.unlink()
+
+    def test_switch_branch_reaches_a_ref_whose_name_begins_with_a_dash(self):
+        """plumbing 能建出 refs/heads/-f：名字必须经 `--` 送达 git，不能变成选项。"""
+        sha = run("rev-parse", "HEAD", cwd=self.fx.work, env=self.fx.env).stdout.strip()
+        run("update-ref", "refs/heads/-f", sha, cwd=self.fx.work, env=self.fx.env)
+        try:
+            names = {b["name"] for b in gitops.branches(".", str(self.fx.work))["branches"]}
+            self.assertIn("-f", names)
+            out = gitops.switch_branch(".", "-f", str(self.fx.work))
+            self.assertEqual(out["branch"], "-f")
+        finally:
+            gitops.switch_branch(".", "main", str(self.fx.work))
+            run("update-ref", "-d", "refs/heads/-f", cwd=self.fx.work, env=self.fx.env)
+
+    def test_branches_names_a_branch_that_shares_its_name_with_a_tag(self):
+        """同名 tag 存在时 %(refname:short) 会答 heads/main，必须用完整的分支名。"""
+        repo = self.fx.root / "refname-probe"
+        run("init", "-b", "main", str(repo), env=self.fx.env)
+        self.fx.write(repo, "f.txt", "x\n")
+        run("add", "f.txt", cwd=repo, env=self.fx.env)
+        run("commit", "-m", "feat: seed", cwd=repo, env=self.fx.env)
+        run("tag", "main", cwd=repo, env=self.fx.env)  # ambiguity only `short` would report
+        listing = gitops.branches(".", str(repo))
+        names = {b["name"] for b in listing["branches"]}
+        self.assertEqual(names, {"main"}, names)
+        self.assertEqual(listing["current"], "main")
+
+    def test_branches_reports_a_repo_with_no_commit_as_having_no_branch(self):
+        """未提交的空仓库（unborn HEAD）没有分支可游离，detached 不能为真。"""
+        repo = self.fx.root / "unborn-probe"
+        run("init", "-b", "main", str(repo), env=self.fx.env)
+        listing = gitops.branches(".", str(repo))
+        self.assertEqual(listing["branches"], [])
+        self.assertEqual(listing["current"], "")
+        self.assertFalse(listing["detached"])
+
+    def test_branches_keeps_a_name_a_unicode_line_break_would_split(self):
+        """git 允许分支名含 U+2028：按 splitlines 解析会把一条记录拆成两行。"""
+        repo = self.fx.root / "unicode-probe"
+        run("init", "-b", "main", str(repo), env=self.fx.env)
+        self.fx.write(repo, "f.txt", "x\n")
+        run("add", "f.txt", cwd=repo, env=self.fx.env)
+        run("commit", "-m", "feat: seed", cwd=repo, env=self.fx.env)
+        sha = run("rev-parse", "HEAD", cwd=repo, env=self.fx.env).stdout.strip()
+        name = "line\u2028sep"
+        run("update-ref", "refs/heads/" + name, sha, cwd=repo, env=self.fx.env)
+        listing = gitops.branches(".", str(repo))
+        self.assertEqual([row["name"] for row in listing["branches"]], [name, "main"])
+
+    def test_switch_branch_uses_the_listed_name_verbatim(self):
+        """分支名可带前导 NBSP（ref-format 允许）：列表给的名字必须原样切换，不能被 strip 改写。"""
+        repo = self.fx.root / "verbatim-probe"
+        run("init", "-b", "main", str(repo), env=self.fx.env)
+        self.fx.write(repo, "f.txt", "x\n")
+        run("add", "f.txt", cwd=repo, env=self.fx.env)
+        run("commit", "-m", "feat: seed", cwd=repo, env=self.fx.env)
+        run("branch", "other", cwd=repo, env=self.fx.env)  # so the switch really moves HEAD
+        sha = run("rev-parse", "main", cwd=repo, env=self.fx.env).stdout.strip()
+        name = "\u00a0main"
+        run("update-ref", "refs/heads/" + name, sha, cwd=repo, env=self.fx.env)
+        self.assertIn(name, [row["name"] for row in gitops.branches(".", str(repo))["branches"]])
+        out = gitops.switch_branch(".", name, str(repo))
+        self.assertEqual(out["branch"], name)
+        # A name that only differs by leading whitespace is NOT a branch of this repo.
+        with self.assertRaises(gitops.GitOpsError):
+            gitops.switch_branch(".", " main", str(repo))
+        self.assertEqual(gitops.status(".", str(repo))["branch"], name)
+        # A branch whose WHOLE name is whitespace is legal too: the listing must report it and
+        # the switch must reach it, so neither the row guard nor the name gate may trim.
+        blank = "\u00a0"
+        run("update-ref", "refs/heads/" + blank, sha, cwd=repo, env=self.fx.env)
+        self.assertIn(blank, [row["name"] for row in gitops.branches(".", str(repo))["branches"]])
+        self.assertEqual(gitops.switch_branch(".", blank, str(repo))["branch"], blank)
+
     def test_status(self):
         st = gitops.status(".", str(self.fx.work))
         self.assertEqual(st["branch"], "main")

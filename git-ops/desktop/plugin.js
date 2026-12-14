@@ -32,7 +32,7 @@ const $paneStatus = atom(null)
 // The backend emits one of these after every mutating tool call (commit / push / pull /
 // discard / operation), so the pane refreshes on the change instead of waiting out its poll
 // backoff.
-const GIT_EVENTS = ['commit', 'push', 'pull', 'discard', 'operation']
+const GIT_EVENTS = ['commit', 'push', 'pull', 'discard', 'operation', 'branch']
 // Mirrors gitops.BLOCKING_OPERATIONS: these own the repo until finished, so the pane has to
 // disable its mutations exactly where the backend refuses them. A bisect is reported by the
 // backend but never stops ordinary work, so it must not disable anything here. `am` (a
@@ -303,6 +303,17 @@ const MESSAGES = {
       open: '打开 Git 面板',
       offscreen: '请更新桌面端后从状态栏打开面板'
     },
+    branch: {
+      menu: '切换分支',
+      none: '未读取分支',
+      loading: '读取分支…',
+      empty: '没有本地分支',
+      detached: '游离 HEAD',
+      gone: 'upstream 已删除',
+      failed: '读取失败',
+      switched: (name) => `已切换到 ${name}`,
+      switchFailed: (why) => `切换失败：${why}`
+    },
     tip: {
       row: '点击打开 diff（TortoiseGit / 编辑器）',
       openFile: (name) => `点击用编辑器打开（${name}）`,
@@ -428,6 +439,17 @@ const MESSAGES = {
       label: 'Git',
       open: 'Open the Git pane',
       offscreen: 'Update the desktop app to open the pane from the status bar'
+    },
+    branch: {
+      menu: 'Switch branch',
+      none: 'No branch read yet',
+      loading: 'Reading branches…',
+      empty: 'No local branch',
+      detached: 'Detached HEAD',
+      gone: 'upstream deleted',
+      failed: 'read failed',
+      switched: (name) => `Switched to ${name}`,
+      switchFailed: (why) => `Switch failed: ${why}`
     },
     tip: {
       row: 'Click to open the diff (TortoiseGit / the editor)',
@@ -1104,7 +1126,8 @@ function openGitPane() {
 
 // Bottom status bar: one click opens/fronts the Git pane. Branch + dirty count are shown
 // only while that pane is the one on screen (it wrote them a moment ago) — the chip has no
-// poller of its own, so a closed pane never leaves a stale branch under the chat.
+// poller of its own, so a closed pane never leaves a stale branch under the chat. The pane
+// carries the branch switcher itself (`BranchMenu` below), where the repo is already known.
 function GitStatusChip() {
   const t = usePluginI18n(ID)
   const onScreen = useValue(PANE_VISIBLE)
@@ -1122,6 +1145,151 @@ function GitStatusChip() {
     children: [
       jsx(Codicon, { name: 'git-branch', size: '0.8rem' }),
       jsx('span', { className: 'truncate', children: label })
+    ]
+  })
+}
+
+// The pane's branch switcher: the branch currently out, and one click to a menu of the
+// repo's LOCAL branches. The list is fetched when the menu OPENS (never by a timer — the
+// pane's own status poll already keeps the label honest), and a pick posts `git switch`
+// through the backend, which applies git's own work-tree policy: uncommitted work comes
+// along, and git's refusal names the path the switch would overwrite.
+function BranchMenu({ repo, cwd, branch, disabled, onSwitched }) {
+  const t = usePluginI18n(ID)
+  const [open, setOpen] = useState(false)
+  const [listing, setListing] = useState(null)
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState('')
+  // A switch in flight owns the trigger: a second pick would post a second `git switch` that
+  // races the first inside the backend lock, so both the rows and the trigger stay shut.
+  const [switching, setSwitching] = useState(false)
+  // Only the newest open may write: a second open makes an older answer moot.
+  const seq = useRef(0)
+  // The pane outlives nothing here: the branch menu is remounted when the repo changes
+  // (`key`), and a closed pane unmounts it — a late answer must not notify from a dead one.
+  // The setup re-arms the flag: React 18 StrictMode runs setup → cleanup → setup in dev, and
+  // a cleanup-only effect would leave the remounted instance permanently "dead".
+  const alive = useRef(true)
+  useEffect(() => {
+    alive.current = true
+
+    return () => { alive.current = false }
+  }, [])
+  const busy = Boolean(disabled) || switching
+
+  const load = useCallback(async () => {
+    if (!repo) return
+    const mine = ++seq.current
+    setLoading(true)
+    setError('')
+    setListing(null)
+    try {
+      const data = await api(`/branches?repo=${enc(repo)}&cwd=${enc(cwd || repo)}`)
+      if (!alive.current || mine !== seq.current) return
+      setListing(data)
+    } catch (err) {
+      if (!alive.current || mine !== seq.current) return
+      setError(err.message)
+    } finally {
+      if (alive.current && mine === seq.current) setLoading(false)
+    }
+  }, [repo, cwd])
+
+  const pick = useCallback(async (name) => {
+    // `busy` is re-read here, not just at render: a mutation can start while the menu is open.
+    if (!repo || !name || busy) return
+    setSwitching(true)
+    try {
+      const data = await api('/branch', { repo, branch: name, cwd: cwd || repo })
+      if (!alive.current) return
+      setOpen(false)
+      host.notify({ kind: 'success', message: t('branch.switched', data.branch) })
+      onSwitched(data)
+    } catch (err) {
+      if (!alive.current) return
+      host.notify({ kind: 'error', message: t('branch.switchFailed', err.message) })
+    } finally {
+      if (alive.current) setSwitching(false)
+    }
+  }, [repo, cwd, busy, t, onSwitched])
+
+  const rows = listing ? listing.branches : []
+  const current = listing && listing.current
+
+  return jsxs(DropdownMenu, {
+    open,
+    onOpenChange: (next) => {
+      if (next && (busy || !repo)) return
+      setOpen(next)
+      if (next) void load()
+    },
+    children: [
+      jsx(DropdownMenuTrigger, {
+        asChild: true,
+        children: jsxs('button', {
+          type: 'button',
+          disabled: busy || !repo,
+          title: t('branch.menu'),
+          'data-gitops': 'branch-menu',
+          className: 'flex w-full shrink-0 items-center gap-1 rounded border px-1.5 py-1 text-left text-xs'
+            + ' hover:bg-(--ui-row-hover-background) disabled:opacity-40',
+          style: { ...STROKE, color: 'var(--ui-text-primary)' },
+          children: [
+            jsx(Codicon, { name: 'git-branch', size: '0.8rem' }),
+            jsx('span', { className: 'min-w-0 flex-1 truncate', children: branch || t('branch.none') }),
+            jsx(Codicon, { name: 'chevron-down', size: '0.7rem' })
+          ]
+        })
+      }),
+      jsx(DropdownMenuContent, {
+        align: 'start',
+        className: 'w-64 p-0',
+        children: [
+          jsxs('div', {
+            className: 'flex items-center gap-2 px-2.5 py-1.5 text-[0.625rem] uppercase tracking-wide',
+            style: MUTED,
+            children: [
+              jsx('span', { className: 'flex-1 truncate',
+                children: repo ? repo.replace(/\\/g, '/').split('/').filter(Boolean).pop() : t('chip.label') }),
+              jsx('span', {
+                className: 'truncate normal-case tracking-normal',
+                children: loading ? t('branch.loading')
+                  : error ? t('branch.failed')
+                    : listing && listing.detached ? t('branch.detached')
+                      // An unborn repo has no branch yet: say that, never "detached".
+                      : (current || (listing ? t('branch.empty') : ''))
+              })
+            ]
+          }),
+          error
+            ? jsx('div', { className: 'px-2.5 pb-2 text-xs break-words', style: MUTED, children: error })
+            : rows.length
+              ? jsx('div', { className: 'max-h-72 overflow-auto pb-1', children: rows.map((b) => jsxs(DropdownMenuItem, {
+                  onSelect: () => { if (!b.current && !busy) void pick(b.name) },
+                  disabled: Boolean(b.current) || busy,
+                  'data-gitops': 'branch-row',
+                  children: [
+                    jsx(Codicon, { name: b.current ? 'check' : 'git-branch', size: '0.75rem' }),
+                    jsx('span', { className: 'flex-1 truncate', children: b.name }),
+                    b.gone
+                      ? jsx('span', { className: 'shrink-0 text-[0.625rem]', style: MUTED, children: t('branch.gone') })
+                      : (b.ahead || b.behind)
+                        ? jsx('span', {
+                            className: 'shrink-0 font-mono text-[0.625rem]',
+                            style: MUTED,
+                            children: (b.ahead ? `↑${b.ahead}` : '') + (b.behind ? `↓${b.behind}` : '')
+                          })
+                        : null
+                  ]
+                }, b.name))
+              })
+              : jsx('div', {
+                  className: 'px-2.5 pb-2 text-xs',
+                  style: MUTED,
+                  children: loading ? t('branch.loading') : t('branch.empty')
+                })
+        ]
+      })
     ]
   })
 }
@@ -1794,6 +1962,23 @@ function GitPane() {
             })
           : jsx('div', { className: 'px-1.5 py-1 text-xs', style: MUTED, children: t('git.noRepo') })
       }),
+      // Branch switcher, right under the repo it belongs to: the branch that is out, one click
+      // to the repo's local branches. A switch moves the work tree under this pane, so the file
+      // index is dropped and the status re-read (the backend's own `branch` event reaches the
+      // other windows). Keyed by the repo: picking another repo row remounts it, so no answer
+      // fetched for the previous repo can paint or be switched to.
+      jsx(BranchMenu, {
+        repo: repoReady ? repo : '',
+        cwd: base,
+        branch: status ? status.branch : '',
+        disabled: Boolean(busy) || Boolean(pending),
+        onSwitched: () => {
+          if (!repo) return
+          invalidateFiles(repo)
+          pokeCodingBar()
+          void refresh(repo, base)
+        }
+      }, repo),
       // The operation banner sits between the repo list and its files: the conflicts it
       // talks about are in that list, and every mutation button below is disabled because
       // of it.

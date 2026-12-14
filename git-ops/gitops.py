@@ -857,6 +857,96 @@ def status(repo: str, cwd: str) -> dict:
             "head": state["oid"][:7] if state["oid"] else ""}
 
 
+# ── branches ─────────────────────────────────────────────────────────────
+# One `for-each-ref` run answers every LOCAL branch with its upstream and the drift git
+# already computes: `%(upstream:track)` is the compact "[ahead 1, behind 2]" it prints,
+# "[gone]" for a deleted upstream and empty when the branch tracks nothing.
+# `%(refname:lstrip=2)` is the full branch name; `%(refname:short)` would answer the ambiguous
+# `heads/main` for a branch that shares its name with a tag (verified against git 2.56).
+BRANCH_FORMAT = "%(HEAD)%00%(refname:lstrip=2)%00%(upstream:short)%00%(upstream:track)"
+TRACK_RE = re.compile(r"(ahead|behind) (\d+)")
+
+
+def _branch_list(top: str) -> dict:
+    """Local branches of one work tree, and which of them is checked out.
+
+    A detached HEAD belongs to no ref, so no row carries ``*``: ``detached`` is that state.
+    A repo with no commit yet (unborn HEAD) owns no ref either, but nothing can be detached
+    there — it is a repo with no branch YET, and the answer says so instead of pretending.
+    """
+    proc = _run(["for-each-ref", f"--format={BRANCH_FORMAT}", "refs/heads"],
+                cwd=top, timeout=GIT_TIMEOUT["status"])
+    if proc.returncode != 0:
+        raise GitOpsError(proc.stderr.strip() or "git for-each-ref failed")
+    rows: list[dict] = []
+    current = ""
+    # `split("\n")`, never `splitlines()`: Python ALSO breaks a line at U+0085/U+2028/U+2029, and
+    # git lets a branch name carry those (verified: `refs/heads/line\\u2028sep` exists and
+    # `splitlines()` tears its one record into two rows whose names cannot be switched to).
+    for line in proc.stdout.split("\n"):
+        if not line.strip():
+            continue
+        head, name, upstream, track = (line.split("\0") + ["", "", "", ""])[:4]
+        ahead = behind = None
+        for what, count in TRACK_RE.findall(track):
+            if what == "ahead":
+                ahead = int(count)
+            else:
+                behind = int(count)
+        row: dict[str, Any] = {"name": name, "upstream": upstream,
+                               "ahead": ahead, "behind": behind,
+                               "gone": "[gone]" in track}
+        if head.strip() == "*":
+            current = name
+            row["current"] = True
+        rows.append(row)
+    return {"path": top, "current": current, "detached": not current and bool(rows),
+            "branches": rows}
+
+
+def branches(repo: str, cwd: str) -> dict:
+    """Every local branch (name / upstream / ahead-behind / which one is checked out)."""
+    return _branch_list(resolve_repo(repo, cwd))
+
+
+def switch_branch(repo: str, branch: str, cwd: str) -> dict:
+    """Check out one EXISTING local branch, under git's own work-tree policy.
+
+    The name is validated against the repo's own branch list before the switch process runs, and
+    the command reaches git after a ``--`` that ends option parsing: plumbing can create a ref
+    whose name begins with a dash (`refs/heads/-f` — verified), and that name must arrive as a
+    branch name, never as a flag. Nothing here creates a branch, so no ``--guess`` can turn a
+    remote tracking ref into one behind the caller's back.
+
+    Uncommitted work follows git's normal rule (it comes along, and git refuses only where
+    the switch would overwrite a local edit, naming the path): that refusal IS the answer,
+    so nothing here discards, stashes or force-checks-out.
+    """
+    top = resolve_repo(repo, cwd)
+    # The name is compared and passed VERBATIM: git's ref-format rules allow a ref name to begin
+    # with — or consist entirely of — whitespace git itself accepts (`refs/heads/\xa0` is legal,
+    # verified), and the listing hands back exactly the refname it read. So the gate is "empty
+    # string", never `strip()`: trimming would turn `\xa0main` into `main` (switching a branch
+    # nobody picked) and would refuse the NBSP-only branch the listing just offered. A non-string
+    # payload (a JSON number or list) is treated as absent, not crashed on.
+    name = branch if isinstance(branch, str) else ""
+    if not name:
+        raise GitOpsError("a branch name is required")
+    with _repo_lock(top):
+        _refuse_in_flight(top, "switch")
+        listing = _branch_list(top)
+        if name not in {row["name"] for row in listing["branches"]}:
+            raise GitOpsError(f"no local branch {name!r} — this switcher only moves between "
+                              "existing branches")
+        proc = _run(["switch", "--", name], cwd=top, timeout=GIT_TIMEOUT["pull"])
+        if proc.returncode != 0:
+            raise GitOpsError((proc.stderr or proc.stdout or "").strip()
+                              or f"git switch {name} failed")
+        after = _porcelain(top, untracked=False)
+        return {"path": top, "branch": after["branch"] or "DETACHED", "previous": listing["current"],
+                "head": (after["oid"] or "")[:7], "dirty": len(after["files"])}
+
+
 # ── message validation ───────────────────────────────────────────────────
 
 def validate_message(message: str) -> Optional[str]:

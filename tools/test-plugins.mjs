@@ -722,6 +722,282 @@ return { GIT_PANE_ID, GitStatusChip }`
   }
 }
 
+// ── 2e-2. git-ops · the branch switcher inside the pane (shipped source) ──
+/**
+ * The switcher lives in the pane, under the repo list: it quotes the branch the pane drew,
+ * loads the local-branch list only when its menu OPENS (one GET, never a timer), refuses to
+ * open without a repo or while a mutation owns the repo, marks the branch already out, and
+ * posts exactly one `git switch` for a pick — then reports it through `onSwitched`.
+ */
+async function gitopsBranchMenuChecks() {
+  console.log('\n[logic] git-ops · branch switcher in the pane (shipped source)')
+
+  const source = fs.readFileSync(path.join(REPO, 'git-ops', 'desktop', 'plugin.js'), 'utf8')
+  const line = name => {
+    const at = source.indexOf(`\nconst ${name} = `)
+
+    return at < 0 ? null : source.slice(at + 1, source.indexOf('\n', at + 1))
+  }
+  const menu = extract(source, ['function BranchMenu(', '\nfunction GitPane() {'])
+  const stroke = line('STROKE')
+  const muted = line('MUTED')
+  const encLine = line('enc')
+
+  if (!menu || !stroke || !muted || !encLine) {
+    fail('could not extract BranchMenu / STROKE / MUTED / enc')
+
+    return
+  }
+
+  const build = ({ repo = '/w/repo', branch = 'main', disabled = false, onFetch = null } = {}) => {
+    const state = { notified: [], calls: [], switched: [], cleanups: [] }
+    const host = { notify: message => state.notified.push(message) }
+    const hooks = []
+    let at = 0
+
+    const api = async (route, body) => {
+      state.calls.push({ route, body })
+      if (onFetch) return onFetch(route, body)
+
+      return { path: repo, current: 'main', detached: false, branches: [] }
+    }
+    const useState = initial => {
+      const i = at++
+      if (!(i in hooks)) hooks[i] = typeof initial === 'function' ? initial() : initial
+
+      return [hooks[i], next => { hooks[i] = typeof next === 'function' ? next(hooks[i]) : next }]
+    }
+    const useRef = initial => {
+      const i = at++
+      if (!(i in hooks)) hooks[i] = { current: initial }
+
+      return hooks[i]
+    }
+    const useCallback = fn => {
+      at++
+
+      return fn
+    }
+    // The effect stub keeps the cleanup: one case runs them to model an unmount, so a late
+    // answer can be shown not to notify from a dead component.
+    const useEffect = fn => {
+      at++
+      const cleanup = fn()
+
+      if (typeof cleanup === 'function') state.cleanups.push(cleanup)
+    }
+    const part = name => (props, key) => ({ type: name, props, key })
+    const MenuItem = part('DropdownMenuItem')
+    const t = (key, ...args) => {
+      const value = ({ 'branch.menu': 'menu', 'branch.none': 'none', 'branch.loading': 'loading',
+        'branch.empty': 'empty', 'branch.detached': 'detached', 'branch.gone': 'gone',
+        'branch.failed': 'failed', 'branch.switched': name => `switched:${name}`,
+        'branch.switchFailed': why => `failed:${why}`, 'chip.label': 'Git' })[key] ?? key
+
+      return typeof value === 'function' ? value(...args) : value
+    }
+
+    const rendered = new Function(
+      'ID', 'host', 'usePluginI18n', 'jsx', 'jsxs', 'Codicon', 'console', 'api',
+      'useState', 'useRef', 'useCallback', 'useEffect',
+      'DropdownMenu', 'DropdownMenuTrigger', 'DropdownMenuContent', 'DropdownMenuItem',
+      `${[stroke, muted, encLine, menu].join('\n')}
+return { BranchMenu }`
+    )(
+      'git-ops',
+      host,
+      () => t,
+      (type, props, key) => ({ type, props, key }),
+      (type, props, key) => ({ type, props, key }),
+      'Codicon',
+      { warn() {} },
+      api,
+      useState,
+      useRef,
+      useCallback,
+      useEffect,
+      part('DropdownMenu'),
+      part('DropdownMenuTrigger'),
+      part('DropdownMenuContent'),
+      MenuItem
+    )
+
+    let tree = null
+    // Mutable props: `disabled` has to be able to flip WHILE the menu is open, which is the
+    // transition the pane's busy flag goes through when a mutation starts.
+    const props = { repo, cwd: repo, branch, disabled }
+    const render = () => {
+      at = 0
+
+      return (tree = rendered.BranchMenu({ ...props,
+        onSwitched: data => state.switched.push(data) }))
+    }
+    const trigger = () => tree.props.children[0].props.children
+    const content = () => tree.props.children[1]
+    const flatten = node => !node || typeof node !== 'object'
+      ? []
+      : [node, ...(Array.isArray(node.props?.children)
+        ? node.props.children.flatMap(flatten)
+        : node.props?.children ? flatten(node.props.children) : [])]
+    const rows = () => flatten(content()).filter(child => child.type === MenuItem)
+    const labelOf = () => trigger().props.children[1].props.children
+
+    return { state, props, render, trigger, content, rows, labelOf }
+  }
+  const tick = () => new Promise(done => setTimeout(done, 0))
+  const listing = { path: '/w/repo', current: 'main', detached: false,
+    branches: [{ name: 'main', upstream: 'origin/main', ahead: 1, behind: 0, gone: false, current: true },
+      { name: 'feature/x', upstream: '', ahead: null, behind: null, gone: false },
+      { name: 'old', upstream: 'origin/old', ahead: null, behind: 2, gone: true }] }
+
+  {
+    const ctx = build()
+    ctx.render()
+    check('the switcher quotes the branch the pane drew', ctx.labelOf() === 'main', ctx.labelOf())
+  }
+
+  {
+    const ctx = build({ repo: '', branch: '' })
+    ctx.render()
+    ctx.trigger().props.onClick?.()
+    check('no repo: the switcher says so instead of a blank name', ctx.labelOf() === 'none', ctx.labelOf())
+    check('no repo: the trigger is disabled', ctx.trigger().props.disabled === true)
+  }
+
+  {
+    const ctx = build({ onFetch: route => (route.startsWith('/branches')
+      ? listing
+      : { path: '/w/repo', branch: 'feature/x', previous: 'main', head: 'abcdef1', dirty: 0 }) })
+    const tree = ctx.render()
+    check('a closed menu costs no git call', ctx.state.calls.length === 0)
+    tree.props.onOpenChange(true)
+    await tick()
+    ctx.render()
+
+    check('opening asks /branches for THIS repo',
+      ctx.state.calls.length === 1 && ctx.state.calls[0].route === '/branches?repo=%2Fw%2Frepo&cwd=%2Fw%2Frepo',
+      JSON.stringify(ctx.state.calls))
+    check('every local branch is a row', ctx.rows().length === 3, `${ctx.rows().length} rows`)
+    check('the branch already out is marked, not clickable',
+      ctx.rows()[0].props.disabled === true && ctx.rows()[0].props.children[0].props.name === 'check')
+    check('drift rides the row', ctx.rows()[0].props.children[2].props.children === '↑1')
+    check('a gone upstream is named', ctx.rows()[2].props.children[2].props.children === 'gone')
+
+    ctx.rows()[1].props.onSelect()
+    await tick()
+    const post = ctx.state.calls.find(call => call.route === '/branch')
+    check('a pick posts one git switch for that branch',
+      Boolean(post) && post.body.repo === '/w/repo' && post.body.branch === 'feature/x',
+      JSON.stringify(ctx.state.calls))
+    check('a pick reports through onSwitched', ctx.state.switched.length === 1, JSON.stringify(ctx.state.switched))
+    check('a pick toasts the new branch', ctx.state.notified[0]?.message === 'switched:feature/x',
+      JSON.stringify(ctx.state.notified))
+  }
+
+  {
+    // A mutation owns the repo before the click: the menu must not open, so no probe can race it.
+    const ctx = build({ onFetch: () => listing })
+    ctx.render()
+    ctx.props.disabled = true
+    ctx.render()
+    check('a busy repo leaves the menu closed', ctx.trigger().props.disabled === true)
+    ctx.render().props.onOpenChange(true)
+    await tick()
+    check('a busy repo opens no menu', ctx.state.calls.length === 0, JSON.stringify(ctx.state.calls))
+  }
+
+  {
+    // A mutation starts WHILE the menu is open: the rows must go dead with the trigger.
+    const ctx = build({ onFetch: () => listing })
+    ctx.render().props.onOpenChange(true)
+    await tick()
+    ctx.render()
+    check('the menu lists rows while the repo is free', ctx.rows().length === 3, `${ctx.rows().length} rows`)
+    ctx.props.disabled = true
+    ctx.render()
+    check('a mutation starting mid-menu disables every actionable row',
+      ctx.rows()[1].props.disabled === true && ctx.rows()[2].props.disabled === true)
+    ctx.rows()[1].props.onSelect()
+    await tick()
+    check('a row clicked after the repo went busy posts nothing',
+      !ctx.state.calls.some(call => call.route === '/branch'), JSON.stringify(ctx.state.calls))
+  }
+
+  {
+    // A finished switch closes the menu itself instead of trusting Radix's close-on-select.
+    const ctx = build({
+      onFetch: route => (route.startsWith('/branches')
+        ? listing
+        : { path: '/w/repo', branch: 'feature/x', previous: 'main', head: 'abcdef1', dirty: 0 })
+    })
+    ctx.render().props.onOpenChange(true)
+    await tick()
+    ctx.render()
+    ctx.rows()[1].props.onSelect()
+    await tick()
+    check('a finished switch closes the menu', ctx.render().props.open === false,
+      String(ctx.render().props.open))
+  }
+
+  {
+    // Unmounted mid-request: the answer must not notify or call back from a dead component.
+    let release = null
+    const ctx = build({
+      onFetch: route => (route.startsWith('/branches')
+        ? listing
+        : new Promise(done => {
+            release = () => done({ path: '/w/repo', branch: 'feature/x', previous: 'main',
+              head: 'abcdef1', dirty: 0 })
+          }))
+    })
+    ctx.render().props.onOpenChange(true)
+    await tick()
+    ctx.render()
+    ctx.rows()[1].props.onSelect()
+    await tick()
+    ctx.render()
+    check('the unmount cleanup is registered', ctx.state.cleanups.length > 0,
+      String(ctx.state.cleanups.length))
+    for (const cleanup of ctx.state.cleanups) cleanup()
+    release()
+    await tick()
+    check('an answer landing after unmount notifies nobody', ctx.state.notified.length === 0,
+      JSON.stringify(ctx.state.notified))
+    check('an answer landing after unmount calls no onSwitched', ctx.state.switched.length === 0,
+      JSON.stringify(ctx.state.switched))
+  }
+
+  {
+    // Two picks in one window: the switch in flight owns the trigger and swallows the second.
+    let release = null
+    const ctx = build({
+      onFetch: route => (route.startsWith('/branches')
+        ? listing
+        : new Promise(done => {
+            release = () => done({ path: '/w/repo', branch: 'feature/x', previous: 'main',
+              head: 'abcdef1', dirty: 0 })
+          }))
+    })
+    ctx.render().props.onOpenChange(true)
+    await tick()
+    ctx.render()
+    ctx.rows()[1].props.onSelect()
+    await tick()
+    ctx.render()
+    check('a switch in flight disables the trigger', ctx.trigger().props.disabled === true)
+    check('a switch in flight disables the other rows', ctx.rows()[2].props.disabled === true)
+    ctx.rows()[2].props.onSelect()
+    await tick()
+    check('a second pick while switching posts nothing',
+      ctx.state.calls.filter(call => call.route === '/branch').length === 1,
+      JSON.stringify(ctx.state.calls))
+    release()
+    await tick()
+    ctx.render()
+    check('a finished switch re-enables the trigger', ctx.trigger().props.disabled === false)
+  }
+}
+
 // ── 2f. git-ops · the browser door for page files (shipped source) ───────────
 /**
  * Four rules decide whether a click lands in the browser or the editor, and each fails SILENTLY:
@@ -1135,7 +1411,8 @@ if (targets.includes('turn-indicator')) {
 }
 
 if (targets.includes('git-ops')) {
-  gitopsChipChecks()
+  await gitopsChipChecks()
+  await gitopsBranchMenuChecks()
   gitopsCopyChecks()
   await gitopsBrowserChecks()
 }

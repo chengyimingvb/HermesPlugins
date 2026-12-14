@@ -221,6 +221,19 @@ def pull(payload: dict = Body(...)) -> dict[str, Any]:
     return _mutating("pull", "pull", payload.get("repo") or ".", cwd, mode, submodules)
 
 
+@router.get("/branches")
+def branches(repo: str = Query("."), cwd: str = Query("")) -> dict[str, Any]:
+    """Every local branch of the repo (name / upstream / ahead-behind / which is out)."""
+    return _envelope(gitops.branches, repo, _base(cwd))
+
+
+@router.post("/branch")
+def switch_branch(payload: dict = Body(...)) -> dict[str, Any]:
+    """Check out one existing local branch; uncommitted work follows git's own policy."""
+    return _mutating("branch", "switch_branch", payload.get("repo") or ".",
+                     payload.get("branch") or "", _base(payload.get("cwd")))
+
+
 @router.post("/operation")
 def operation(payload: dict = Body(...)) -> dict[str, Any]:
     """Finish a conflicted pull or merge: continue (conflicts already staged), abort or skip."""

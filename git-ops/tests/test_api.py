@@ -66,6 +66,27 @@ def main() -> int:
         check("GET /status carries the sig the pane skips renders with",
               bool(r["ok"] and r["data"].get("sig")), r)
 
+        # 状态栏分支菜单：列本地分支 + 切换，两条路由各一条断言。
+        r = client.get(f"{BASE}/branches", params={"repo": ".", "cwd": work}).json()
+        names = {b["name"] for b in r["data"]["branches"]} if r.get("ok") else set()
+        check("GET /branches lists the local branches", r.get("ok") and "main" in names, r)
+        check("GET /branches marks the checked-out one",
+              bool(r.get("ok")) and r["data"]["current"] == "main", r)
+        run("branch", "api-probe", cwd=fx.work, env=fx.env)
+        r = client.post(f"{BASE}/branch", json={"repo": work, "branch": "api-probe",
+                                               "cwd": work}).json()
+        check("POST /branch switches", r.get("ok") and r["data"]["branch"] == "api-probe", r)
+        r = client.post(f"{BASE}/branch", json={"repo": work, "branch": "nope",
+                                               "cwd": work}).json()
+        check("POST /branch refuses a name it does not have", not r.get("ok"), r)
+        r = client.post(f"{BASE}/branch", json={"repo": work, "branch": 5,
+                                               "cwd": work}).json()
+        check("POST /branch refuses a non-string name", not r.get("ok")
+              and "branch name is required" in r.get("error", ""), r)
+        r = client.post(f"{BASE}/branch", json={"repo": work, "branch": "main",
+                                               "cwd": work}).json()
+        check("POST /branch switches back", r.get("ok") and r["data"]["branch"] == "main", r)
+
         # 刷新按钮走 fresh=1：walk memo 还在有效期内也要重新走盘，否则新建的仓库看不见。
         r = client.get(f"{BASE}/repos", params={"roots": str(fx.root), "cwd": work,
                                                 "fresh": "true"}).json()
