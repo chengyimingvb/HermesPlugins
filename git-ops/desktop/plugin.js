@@ -1307,6 +1307,11 @@ function GitPane() {
     [prefs.browserOpen, prefs.browserSuffixes]
   )
   const pollMs = Math.min(POLL_MAX_S, Math.max(POLL_MIN_S, prefs.pollSeconds)) * 1000
+  // A keep-alive pane stays MOUNTED while hidden (another tab in its group, a collapsed side
+  // column), so the poll must gate on THIS pane's visibility, not only on the window's. An
+  // older host has no paneVisibility door: the chip's atom is then false, which means "cannot
+  // tell", never "hidden" — gating on it would switch every poll off for good.
+  const paneVisible = useValue(PANE_VISIBLE) || typeof host.paneVisibility !== 'function'
 
   const cwd = useValue(host.state.cwd)
   // Sessions switch within one workspace without moving cwd, and host.state.cwd tracks the
@@ -1475,6 +1480,10 @@ function GitPane() {
     }
   }, [prefs.scanDepth, refresh])
 
+  // The workspace this pane has already loaded. A ref, not `repos.length`: switching workspace
+  // clears `repos` and moves `base` in the same commit, so a guard on either re-ran this effect
+  // for the tree it had just started scanning — a second /repos round plus its /status.
+  const loadedFor = useRef('')
   useEffect(() => {
     let cancelled = false
     void (async () => {
@@ -1498,10 +1507,11 @@ function GitPane() {
       // Same project (same resolved cwd) as already shown: keep the pane's data, the draft
       // commit message included — switching between sessions in one workspace must not
       // force a re-scan.
-      if (target === base && repos.length) {
+      if (target === loadedFor.current) {
         setWorkspace(target)
         return
       }
+      loadedFor.current = target
       setStatus(null)
       setStatusError('')
       $paneStatus.set(null)
@@ -1514,7 +1524,7 @@ function GitPane() {
       if (target) await scan(target)
     })()
     return () => { cancelled = true }
-  }, [cwd, sessionKey, sessionId, scan, base, repos.length])
+  }, [cwd, sessionKey, sessionId, scan])
 
   const loadFiles = useCallback(async (target) => {
     if (!target) return
@@ -1554,10 +1564,12 @@ function GitPane() {
   // would keep showing a stale file list until the user hit 刷新.
   // Chain the poll (no overlapping status calls), back off while nothing changes, and pause
   // while the panel isn't on screen — a fixed setInterval fired a git status every few
-  // seconds on a clean repo behind a hidden pane. Every timer here is ctx-scoped, so a
-  // plugin reload can never leave a second poller running.
+  // seconds on a clean repo behind a hidden pane. "On screen" is the PANE's own visibility
+  // first: a keep-alive pane stays mounted behind another tab with the window visible, and
+  // only this gate stops it spawning git for a pane nobody can see. Every timer here is
+  // ctx-scoped, so a plugin reload can never leave a second poller running.
   useEffect(() => {
-    if (!repo || busy) return undefined
+    if (!repo || busy || !paneVisible) return undefined
     let cancelled = false
     let cancelTimer = null
     let lastPolledSig = ''
@@ -1590,7 +1602,7 @@ function GitPane() {
     }
     void tick()
     return () => { cancelled = true; if (cancelTimer) cancelTimer() }
-  }, [repo, base, busy, pollMs, refresh])
+  }, [repo, base, busy, pollMs, refresh, paneVisible])
 
   // Event-driven refresh: the agent's own git_commit / git_push / git_pull / git_discard /
   // git_operation tool calls push plugin.git-ops.<kind> to this session, and every REST

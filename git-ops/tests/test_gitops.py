@@ -318,7 +318,66 @@ class GitOpsTests(unittest.TestCase):
         self.assertNotIn("rev-list", calls)
         self.assertNotIn("for-each-ref", calls)  # gone is derived from the status header
         self.assertEqual(calls.count("status"), 1, calls)
-        self.assertLessEqual(len(calls), 2, calls)  # + a cold rev-parse for the toplevel
+        # A root reached through a link still asks git for the toplevel; a plain path does not.
+        self.assertLessEqual(len(calls), 2, calls)
+
+    def test_toplevel_answers_a_root_without_a_process(self):
+        """仓库根本身从磁盘判定（0 次 spawn）；子目录仍由 git 回答，两者拼写一致。"""
+        work = str(self.fx.work)
+        sub = self.fx.work / "top-probe" / "inner"
+        sub.mkdir(parents=True, exist_ok=True)
+        expected = run("rev-parse", "--show-toplevel", cwd=work,
+                       env=self.fx.env).stdout.strip().replace("\\", "/")
+        calls = []
+        real = gitops._run
+
+        def spy(args, cwd=None, timeout=60):
+            calls.append(args[0])
+            return real(args, cwd, timeout)
+
+        gitops._TOPLEVEL_CACHE.pop(os.path.normcase(os.path.normpath(work)), None)
+        gitops._run = spy
+        try:
+            top = gitops.toplevel(work)
+            root_spawns = list(calls)
+            del calls[:]
+            gitops._TOPLEVEL_CACHE.pop(os.path.normcase(os.path.normpath(str(sub))), None)
+            inner = gitops.toplevel(str(sub))
+            sub_spawns = list(calls)
+        finally:
+            gitops._run = real
+        self.assertEqual(top, expected, "工作树根必须与 git 的拼写一致")
+        self.assertEqual(inner, top, "子目录仍解析到同一个根")
+        self.assertEqual(sub_spawns, ["rev-parse"], sub_spawns)
+        if os.path.realpath(work) == os.path.abspath(work):  # a linked path is left to git
+            self.assertEqual(root_spawns, [], root_spawns)
+
+    def test_toplevel_refuses_an_empty_dot_git(self):
+        """.git 空目录不是仓库：不能被当成工作树根，与 git 一样拒绝。"""
+        fake = self.fx.root / "empty-git-probe"
+        (fake / ".git").mkdir(parents=True, exist_ok=True)
+        gitops._TOPLEVEL_CACHE.pop(os.path.normcase(os.path.normpath(str(fake))), None)
+        with self.assertRaises(gitops.GitOpsError):
+            gitops.toplevel(str(fake))
+
+    def test_auto_commit_reads_the_status_once(self):
+        """自动生成信息的提交：一次 status 同时供子模块规划与差异描述使用。"""
+        work = str(self.fx.work)
+        self.fx.write(self.fx.work, "auto-one-status.txt", "x\n")
+        calls = []
+        real = gitops._run
+
+        def spy(args, cwd=None, timeout=60):
+            calls.append(" ".join(str(a) for a in args[:2]))
+            return real(args, cwd, timeout)
+
+        gitops._run = spy
+        try:
+            result = gitops.auto_commit(".", ["auto-one-status.txt"], "", work, FakeLlm())
+        finally:
+            gitops._run = real
+        self.assertTrue(result["short"])
+        self.assertEqual(sum(1 for c in calls if c.startswith("status")), 1, calls)
 
     def test_status_sig_sees_what_head_and_count_cannot(self):
         """status 自带 sig：面板靠它跳过重画；改名不换文件数也不换 head，sig 必须变。"""

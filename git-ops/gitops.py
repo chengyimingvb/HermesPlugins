@@ -415,16 +415,39 @@ def _ok(repo: str, *args, timeout: int = 60) -> str:
     return proc.stdout
 
 
+def _work_tree_root(path: str) -> str:
+    """``path`` itself is a work tree root, read off disk (empty string when it is not).
+
+    A repo root, a submodule and a linked work tree all carry ``.git`` at the root (a dir or a
+    ``gitdir:`` file) and the gitdir it names holds ``HEAD``; a stray empty ``.git`` directory
+    holds neither, so it falls through to git's own refusal. A path reached through a symlink
+    or junction resolves elsewhere for git but would echo itself here, so such a path is left
+    to ``rev-parse`` too — its answer is the spelling every other caller keys on.
+    """
+    if not os.path.isdir(path):
+        return ""
+    if os.path.realpath(path) != os.path.abspath(path):
+        return ""
+    gitdir = _git_dir(path)
+    if gitdir is None or not (gitdir / "HEAD").is_file():
+        return ""
+    return _canon(path)
+
+
 def toplevel(path: str) -> str:
     key = os.path.normcase(os.path.normpath(path))
     cached = _TOPLEVEL_CACHE.get(key)
     if cached and (os.path.isdir(os.path.join(cached, ".git"))
                    or os.path.isfile(os.path.join(cached, ".git"))):
         return cached
-    proc = _run(["rev-parse", "--show-toplevel"], cwd=path, timeout=20)
-    if proc.returncode != 0:
-        raise GitOpsError(f"not a git work tree: {path}")
-    top = proc.stdout.strip().replace("\\", "/")
+    # A root needs no process: the probe above answers the one question `rev-parse
+    # --show-toplevel` is asked here, and costs one stat instead of one git spawn (~34ms).
+    top = _work_tree_root(path)
+    if not top:
+        proc = _run(["rev-parse", "--show-toplevel"], cwd=path, timeout=20)
+        if proc.returncode != 0:
+            raise GitOpsError(f"not a git work tree: {path}")
+        top = proc.stdout.strip().replace("\\", "/")
     if len(_TOPLEVEL_CACHE) >= _TOPLEVEL_CACHE_MAX:
         _TOPLEVEL_CACHE.pop(next(iter(_TOPLEVEL_CACHE)))  # dicts keep insertion order
     _TOPLEVEL_CACHE[key] = top
@@ -1386,7 +1409,7 @@ def _commit_locked(top: str, paths: list[str], message: str, llm) -> dict:
         elif llm is None:
             raise GitOpsError("message is empty; call git_commit_info to generate one")
         else:
-            message = wrap_body(commit_info(top, paths, top, llm)["message"])
+            message = wrap_body(_describe(top, paths, llm, files)["message"])
     if plan:
         # Writing into a submodule cannot be undone, so every parent-side refusal that can be
         # read up front fires here — before the first inner commit, not after it.
@@ -1522,10 +1545,15 @@ def file_diff(top: str, path: str, untracked: bool = False) -> tuple[str, bool]:
 
 
 def commit_info(repo: str, paths: list[str], cwd: str, llm) -> dict:
-    top = resolve_repo(repo, cwd)
+    return _describe(resolve_repo(repo, cwd), paths, llm)
+
+
+def _describe(top: str, paths: list[str], llm, status: Optional[list[dict]] = None) -> dict:
     # ONE status: it validates the selection AND names every path the diff covers, so
-    # ``_diff`` needs neither of its two ``--name-only`` probes.
-    state = _dirty(top)
+    # ``_diff`` needs neither of its two ``--name-only`` probes. ``status`` is a status the
+    # caller already read (``_commit_locked`` plans its submodules from one): asking git
+    # again cost an extra spawn (~34ms) on every auto-message commit for the same answer.
+    state = _dirty(top) if status is None else status
     if paths:
         check_paths(top, paths, state)
     diff, files, truncated = _diff(top, paths, state)

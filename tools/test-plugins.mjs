@@ -1392,6 +1392,164 @@ function gitopsCopyChecks() {
   )
 }
 
+// ── 2g. git-ops · the pane's two loops (shipped source) ──────────────────────
+/**
+ * Two things the pane must not do: scan one workspace twice (a workspace switch used to trigger
+ * it — a second /repos round plus its /status, each a git spawn per repo) and keep polling
+ * `git status` while the pane itself is not on screen (a keep-alive pane stays MOUNTED behind
+ * another tab while the window is visible). Both are driven from the file itself: the mount
+ * effect runs under a mini React scheduler (dep comparison, microtask batching) against a fake
+ * backend, and the poll effect is called with the visibility gate off and on.
+ */
+async function gitopsPaneLoopChecks() {
+  console.log('\n[logic] git-ops · pane loops (shipped source)')
+
+  const source = fs.readFileSync(path.join(REPO, 'git-ops', 'desktop', 'plugin.js'), 'utf8')
+  const sliceFrom = (from) => {
+    const tail = source.indexOf('\n  }, [', from)
+    return tail < 0 ? null : source.slice(from + 1, source.indexOf('\n', tail + 1) + 1)
+  }
+  const mountAt = source.indexOf('\n  useEffect(() => {\n    let cancelled = false\n    void (async () => {')
+  const pollAt = source.indexOf('\n  useEffect(() => {\n    if (!repo || busy')
+  const mount = mountAt < 0 ? null : sliceFrom(mountAt)
+  const poll = pollAt < 0 ? null : sliceFrom(pollAt)
+  if (!mount || !poll) {
+    fail('could not extract the pane mount / poll effects')
+
+    return
+  }
+
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+  // The mount effect's own deps must not name the data the effect clears: a workspace switch
+  // clears `repos` and moves `base` in the same batch, so a guard on either re-runs for the
+  // tree it just started scanning.
+  const deps = mount.slice(mount.lastIndexOf('}, ['))
+  check('the mount effect is not keyed on repos.length or base', !/repos\.length|\bbase\b/.test(deps), deps.trim())
+
+  const S = { workspace: '', repos: [], status: 'none', statusError: '', picked: [], repo: '', diff: null, message: '' }
+  let dirty = false
+  let queued = false
+  let inflight = 0
+  let sessionCwd = 'C:/ws/one'
+  let props = { cwd: 'C:/ws/one', sessionKey: 's1', sessionId: 's1' }
+  let scans = 0
+  let registered = null
+  let prevDeps = null
+  let cleanup = null
+
+  const mk = (key) => (value) => {
+    const next = typeof value === 'function' ? value(S[key]) : value
+    if (JSON.stringify(next) === JSON.stringify(S[key])) return
+    S[key] = next
+    dirty = true
+    if (!queued) { queued = true; queueMicrotask(flush) }
+  }
+  const setters = {
+    setWorkspace: mk('workspace'), setStatus: mk('status'), setStatusError: mk('statusError'),
+    setPicked: mk('picked'), setRepos: mk('repos'), setRepo: mk('repo'),
+    setDiff: mk('diff'), setMessage: mk('message')
+  }
+  const scan = async (root) => {
+    scans += 1
+    inflight += 1
+    await sleep(5)
+    inflight -= 1
+    setters.setRepos([{ path: root, kind: 'main' }])
+    setters.setRepo(root)
+  }
+  const host = { request: async () => { await sleep(1); return { cwd: sessionCwd } } }
+  const cwdCache = { current: new Map() }
+  const loadedFor = { current: '' }
+  const paneStatus = { set() {} }
+  const useEffect = (cb, depsArr) => { registered = { cb, deps: depsArr } }
+  const render = new Function(
+    'cwd', 'sessionKey', 'sessionId', 'scan', 'base', 'repos', 'loadedFor', 'cwdCache', 'host',
+    'setWorkspace', 'setStatus', 'setStatusError', 'setPicked', 'setRepos', 'setRepo', 'setDiff',
+    'setMessage', '$paneStatus', 'useEffect', 'console',
+    `${mount}\n;return null`)
+
+  const renderOnce = () => {
+    registered = null
+    render(props.cwd, props.sessionKey, props.sessionId, scan, S.workspace || props.cwd, S.repos,
+      loadedFor, cwdCache, host, setters.setWorkspace, setters.setStatus, setters.setStatusError,
+      setters.setPicked, setters.setRepos, setters.setRepo, setters.setDiff, setters.setMessage,
+      paneStatus, useEffect, { warn() {} })
+    if (!registered) return
+    const next = registered.deps
+    const changed = !prevDeps || next.length !== prevDeps.length
+      || next.some((dep, i) => !Object.is(dep, prevDeps[i]))
+    prevDeps = next
+    if (!changed) return
+    if (cleanup) cleanup()
+    cleanup = registered.cb() ?? undefined
+  }
+  async function flush() {
+    while (dirty) { dirty = false; renderOnce() }
+    queued = false
+    if (dirty && !queued) { queued = true; queueMicrotask(flush) }
+  }
+  const settle = async () => {
+    for (let i = 0; i < 40; i++) {
+      await sleep(5)
+      if (!dirty && !queued && inflight === 0 && i > 3) break
+    }
+  }
+  const wake = () => { dirty = true; queued = true; queueMicrotask(flush) }
+
+  wake()
+  await settle()
+  const afterMount = scans
+  sessionCwd = 'C:/ws/two'          // a session whose workspace is a DIFFERENT tree
+  props = { cwd: 'C:/ws/one', sessionKey: 's2', sessionId: 's2' }
+  wake()
+  await settle()
+  const afterSwitch = scans - afterMount
+  props = { cwd: 'C:/ws/one', sessionKey: 's3', sessionId: 's3' }
+  wake()
+  await settle()
+  const afterSame = scans - afterMount - afterSwitch
+
+  check('the first mount scans once', afterMount === 1, `mount=${afterMount}`)
+  check('a workspace switch scans ONCE, not twice', afterSwitch === 1, `switch=${afterSwitch}`)
+  check('a session switch inside one workspace keeps the data', afterSame === 0, `same=${afterSame}`)
+
+  // Poll gate: a hidden pane schedules nothing and asks git for nothing; a visible one runs its
+  // first tick at once. The module's own scopedTimeout/statusSig are replaced by stubs.
+  const pollRun = (paneVisible) => {
+    const state = { timers: 0, calls: 0 }
+    const refresh = async () => { state.calls += 1; return { branch: 'main', files: [], sig: 's' } }
+    const scopedTimeout = () => { state.timers += 1; return () => {} }
+    const run = new Function(
+      'repo', 'base', 'busy', 'paneVisible', 'pollMs', 'refresh', 'document', 'scopedTimeout',
+      'refreshedAt', 'SELF_REFRESH_MS', 'statusSig', 'console', 'useEffect',
+      `${poll}\n;return null`)
+    let captured = null
+    run('C:/w/repo', 'C:/w', '', paneVisible, 5000, refresh,
+      { visibilityState: 'visible' }, scopedTimeout, { current: 0 }, 1500, (st) => st.sig,
+      { warn() {} }, (cb, depsArr) => { captured = { cb, deps: depsArr } })
+    const out = captured ? captured.cb() : undefined
+
+    return { out, state }
+  }
+  {
+    const hidden = pollRun(false)
+    check('a hidden pane schedules no poll timer', hidden.state.timers === 0, `timers=${hidden.state.timers}`)
+    check('a hidden pane asks git for nothing', hidden.state.calls === 0, `calls=${hidden.state.calls}`)
+    check('a hidden pane leaves no effect cleanup', hidden.out === undefined)
+  }
+  {
+    const shown = pollRun(true)
+    await sleep(10)
+    check('a visible pane polls at once', shown.state.calls === 1, `calls=${shown.state.calls}`)
+    check('a visible pane re-arms its timer', shown.state.timers >= 1, `timers=${shown.state.timers}`)
+  }
+  // An older desktop has no paneVisibility door: the chip's atom is then false, so the gate
+  // must fall back to visible or every poll would be off for good.
+  check('the poll gate falls back to visible on an older host',
+    /useValue\(PANE_VISIBLE\) \|\| typeof host\.paneVisibility !== 'function'/.test(source))
+}
+
 // ── run ──────────────────────────────────────────────────────────────────────
 for (const id of targets) {
   if (!plugins.includes(id)) {
@@ -1415,6 +1573,7 @@ if (targets.includes('git-ops')) {
   await gitopsBranchMenuChecks()
   gitopsCopyChecks()
   await gitopsBrowserChecks()
+  await gitopsPaneLoopChecks()
 }
 
 console.log(`\n${failures === 0 ? 'ALL PASS' : `${failures} FAILURE(S)`}`)
