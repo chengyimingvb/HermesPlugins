@@ -312,7 +312,17 @@ const MESSAGES = {
       gone: 'upstream 已删除',
       failed: '读取失败',
       switched: (name) => `已切换到 ${name}`,
-      switchFailed: (why) => `切换失败：${why}`
+      switchFailed: (why) => `切换失败：${why}`,
+      remote: {
+        menu: '切换远程分支',
+        none: '无上游',
+        loading: '读取远程分支…',
+        empty: '没有远程分支',
+        local: '本地已有',
+        created: (name, remote) => `已创建本地分支 ${name}（跟踪 ${remote}）`,
+        switched: (name) => `已切换到 ${name}`,
+        switchFailed: (why) => `切换失败：${why}`
+      }
     },
     tip: {
       row: '点击打开 diff（TortoiseGit / 编辑器）',
@@ -449,7 +459,17 @@ const MESSAGES = {
       gone: 'upstream deleted',
       failed: 'read failed',
       switched: (name) => `Switched to ${name}`,
-      switchFailed: (why) => `Switch failed: ${why}`
+      switchFailed: (why) => `Switch failed: ${why}`,
+      remote: {
+        menu: 'Switch remote branch',
+        none: 'No upstream',
+        loading: 'Reading remote branches…',
+        empty: 'No remote branch',
+        local: 'local exists',
+        created: (name, remote) => `Created local branch ${name} (tracking ${remote})`,
+        switched: (name) => `Switched to ${name}`,
+        switchFailed: (why) => `Switch failed: ${why}`
+      }
     },
     tip: {
       row: 'Click to open the diff (TortoiseGit / the editor)',
@@ -1294,6 +1314,151 @@ function BranchMenu({ repo, cwd, branch, disabled, onSwitched }) {
   })
 }
 
+// The pane's REMOTE-branch switcher, right under the local one: the row quotes the checked-out
+// branch's upstream (or 「无上游」) and one click opens the repo's remote-tracking branches.
+// The list is fetched when the menu OPENS (never by a timer) and a pick posts the remote ref
+// through the backend: a local branch of the same name is switched to AS IT IS, otherwise a
+// local tracking branch is created from the remote ref — the reply's `created` says which.
+// Same lifecycle as BranchMenu: one switch in flight, newest open wins, a dead pane stays mute.
+function RemoteBranchMenu({ repo, cwd, upstream, disabled, onSwitched }) {
+  const t = usePluginI18n(ID)
+  const [open, setOpen] = useState(false)
+  const [listing, setListing] = useState(null)
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState('')
+  const [switching, setSwitching] = useState(false)
+  const seq = useRef(0)
+  const alive = useRef(true)
+  useEffect(() => {
+    alive.current = true
+
+    return () => { alive.current = false }
+  }, [])
+  const busy = Boolean(disabled) || switching
+
+  const load = useCallback(async () => {
+    if (!repo) return
+    const mine = ++seq.current
+    setLoading(true)
+    setError('')
+    setListing(null)
+    try {
+      const data = await api(`/remote-branches?repo=${enc(repo)}&cwd=${enc(cwd || repo)}`)
+      if (!alive.current || mine !== seq.current) return
+      setListing(data)
+    } catch (err) {
+      if (!alive.current || mine !== seq.current) return
+      setError(err.message)
+    } finally {
+      if (alive.current && mine === seq.current) setLoading(false)
+    }
+  }, [repo, cwd])
+
+  const pick = useCallback(async (name) => {
+    // `busy` is re-read here, not just at render: a mutation can start while the menu is open.
+    if (!repo || !name || busy) return
+    setSwitching(true)
+    try {
+      const data = await api('/remote-branch', { repo, remote_branch: name, cwd: cwd || repo })
+      if (!alive.current) return
+      setOpen(false)
+      host.notify({
+        kind: 'success',
+        message: data.created
+          ? t('branch.remote.created', data.branch, data.remote)
+          : t('branch.remote.switched', data.branch)
+      })
+      onSwitched(data)
+    } catch (err) {
+      if (!alive.current) return
+      host.notify({ kind: 'error', message: t('branch.remote.switchFailed', err.message) })
+    } finally {
+      if (alive.current) setSwitching(false)
+    }
+  }, [repo, cwd, busy, t, onSwitched])
+
+  const rows = listing ? listing.branches : []
+  const current = listing && listing.current
+
+  return jsxs(DropdownMenu, {
+    open,
+    onOpenChange: (next) => {
+      if (next && (busy || !repo)) return
+      setOpen(next)
+      if (next) void load()
+    },
+    children: [
+      jsx(DropdownMenuTrigger, {
+        asChild: true,
+        children: jsxs('button', {
+          type: 'button',
+          disabled: busy || !repo,
+          title: t('branch.remote.menu'),
+          'data-gitops': 'remote-branch-menu',
+          className: 'flex w-full shrink-0 items-center gap-1 rounded border px-1.5 py-1 text-left text-xs'
+            + ' hover:bg-(--ui-row-hover-background) disabled:opacity-40',
+          style: { ...STROKE, color: 'var(--ui-text-primary)' },
+          children: [
+            jsx(Codicon, { name: 'cloud', size: '0.8rem' }),
+            jsx('span', { className: 'min-w-0 flex-1 truncate',
+              children: upstream || t('branch.remote.none') }),
+            jsx(Codicon, { name: 'chevron-down', size: '0.7rem' })
+          ]
+        })
+      }),
+      jsx(DropdownMenuContent, {
+        align: 'start',
+        className: 'w-64 p-0',
+        children: [
+          jsxs('div', {
+            className: 'flex items-center gap-2 px-2.5 py-1.5 text-[0.625rem] uppercase tracking-wide',
+            style: MUTED,
+            children: [
+              jsx('span', { className: 'flex-1 truncate',
+                children: repo ? repo.replace(/\\/g, '/').split('/').filter(Boolean).pop() : t('chip.label') }),
+              jsx('span', {
+                className: 'truncate normal-case tracking-normal',
+                children: loading ? t('branch.remote.loading')
+                  : error ? t('branch.failed')
+                    : (current || (listing ? t('branch.remote.empty') : ''))
+              })
+            ]
+          }),
+          error
+            ? jsx('div', { className: 'px-2.5 pb-2 text-xs break-words', style: MUTED, children: error })
+            : rows.length
+              ? jsx('div', { className: 'max-h-72 overflow-auto pb-1', children: rows.map((b) => jsxs(DropdownMenuItem, {
+                  onSelect: () => { if (!b.current && !busy) void pick(b.name) },
+                  disabled: Boolean(b.current) || busy,
+                  'data-gitops': 'remote-branch-row',
+                  children: [
+                    jsx(Codicon, { name: b.current ? 'check' : 'cloud', size: '0.75rem' }),
+                    jsx('span', { className: 'flex-1 truncate', children: b.name }),
+                    b.local
+                      ? jsx('span', { className: 'shrink-0 text-[0.625rem]', style: MUTED,
+                          children: t('branch.remote.local') })
+                      : null,
+                    b.local && (b.ahead || b.behind)
+                      ? jsx('span', {
+                          className: 'shrink-0 font-mono text-[0.625rem]',
+                          style: MUTED,
+                          children: (b.ahead ? `↑${b.ahead}` : '') + (b.behind ? `↓${b.behind}` : '')
+                        })
+                      : null
+                  ]
+                }, b.name))
+              })
+              : jsx('div', {
+                  className: 'px-2.5 pb-2 text-xs',
+                  style: MUTED,
+                  children: loading ? t('branch.remote.loading') : t('branch.remote.empty')
+                })
+        ]
+      })
+    ]
+  })
+}
+
 function GitPane() {
   const t = usePluginI18n(ID)
   const prefs = useValue($prefs)
@@ -1991,6 +2156,22 @@ function GitPane() {
           void refresh(repo, base)
         }
       }, repo),
+      // Remote-branch switcher, directly under the local one: quotes the current branch's
+      // upstream (or 「无上游」) and opens the repo's remote-tracking branches. A switch may
+      // create a local tracking branch, so the file index is dropped and the status re-read
+      // exactly like a local switch (the backend's own `branch` event reaches other windows).
+      jsx(RemoteBranchMenu, {
+        repo: repoReady ? repo : '',
+        cwd: base,
+        upstream: status ? status.upstream : '',
+        disabled: Boolean(busy) || Boolean(pending),
+        onSwitched: () => {
+          if (!repo) return
+          invalidateFiles(repo)
+          pokeCodingBar()
+          void refresh(repo, base)
+        }
+      }, `${repo}:remote`),
       // The operation banner sits between the repo list and its files: the conflicts it
       // talks about are in that list, and every mutation button below is disabled because
       // of it.

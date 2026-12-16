@@ -1,0 +1,257 @@
+"""plugin-importer dashboard backend: mounted at /api/plugins/plugin-importer/.
+
+POST /import  {"directory": "<本地插件目录>"}
+    扫描该目录下每个含 ``plugin.yaml`` 的子目录，两半都导入、同名覆盖、自动启用：
+      * 桌面半边 ``desktop/`` → ``<根 HERMES_HOME>/desktop-plugins/<name>/``
+        （应用监听该根目录，新目录/新文件自动加载；带 ``.hermes-package.json``
+        标记的目录把桌面文件同步写进标记指向的包内 ``desktop/``，避免被覆盖回去）。
+      * Python 半边（含 ``__init__.py``）→ 当前 profile 的 ``plugins/<name>/``
+        （默认根下已存在同名包时同步更新一份），并把 ``<name>`` 写进当前
+        profile ``config.yaml`` 的 ``plugins.enabled``，再通知运行中的网关重新发现插件。
+    返回 ``{"ok": true, "data": {...}}`` 或 ``{"ok": false, "error": "..."}``。
+
+Python 半边的启用走核心的 ``plugins_cmd`` / ``plugins_activation``（内部模块，仅
+validate 警告），与 `plugins.manage toggle` 是同一套事务写入；副本逻辑不依赖它们。
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import shutil
+from pathlib import Path
+from typing import Any
+
+from fastapi import APIRouter, Body
+
+router = APIRouter()
+logger = logging.getLogger(__name__)
+
+_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_WINDOWS_DEVICE = re.compile(r"^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|CLOCK\$|COM[0-9¹²³]|LPT[0-9¹²³])$", re.IGNORECASE)
+_SKIP_DIRS = frozenset({"tests", "__pycache__", "node_modules", ".git", ".venv", ".mypy_cache", ".pytest_cache"})
+_MARKER = ".hermes-package.json"
+
+
+def _hermes_homes() -> tuple[Path, Path]:
+    """``(active profile home, default root home)``：请求作用域决定 active（``?profile=`` 绑定 HERMES_HOME）。"""
+    from hermes_constants import get_default_hermes_root, get_hermes_home
+
+    return Path(get_hermes_home()), Path(get_default_hermes_root())
+
+
+def _valid_name(raw: object) -> str:
+    name = str(raw or "").strip()
+    if not name or not _NAME_RE.fullmatch(name) or name.upper() in ("CON", "PRN", "AUX", "NUL") or _WINDOWS_DEVICE.match(name):
+        raise ValueError(f"无效的插件名: {raw!r}")
+    return name
+
+
+def _read_manifest(plugin_dir: Path) -> dict[str, Any]:
+    text = (plugin_dir / "plugin.yaml").read_text(encoding="utf-8-sig")
+    try:
+        from hermes_yaml import safe_load
+    except ImportError:  # pragma: no cover - only outside a Hermes checkout
+        import yaml as _yaml
+
+        safe_load = _yaml.safe_load
+    data = safe_load(text)
+    return data if isinstance(data, dict) else {}
+
+
+def _within(path: Path, top: Path) -> bool:
+    try:
+        path.resolve(strict=False).relative_to(top.resolve(strict=False))
+        return True
+    except ValueError:
+        return False
+
+
+def _copy_files(src: Path, dst: Path, *, skip: frozenset[str] = frozenset()) -> list[str]:
+    """把 ``src`` 目录下的文件复制到 ``dst``，同名覆盖；返回实际改写的相对路径。"""
+    written: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(src):
+        dirnames[:] = sorted(d for d in dirnames if d not in skip)
+        base = Path(dirpath)
+        rel = base.relative_to(src)
+        (dst / rel).mkdir(parents=True, exist_ok=True)
+        for fname in sorted(filenames):
+            source = base / fname
+            if not source.is_file():
+                continue
+            target = dst / rel / fname
+            try:
+                data = source.read_bytes()
+            except OSError as exc:
+                logger.warning("skip unreadable %s: %s", source, exc)
+                continue
+            if target.is_file():
+                try:
+                    if target.read_bytes() == data:
+                        continue
+                except OSError:
+                    pass
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, target)
+            written.append((rel / fname).as_posix())
+    return written
+
+
+def _package_desktop_target(marker: Path, name: str, root: Path) -> Path | None:
+    """``.hermes-package.json`` 指向的包内 ``desktop/`` 目录（仅当它是 ``<root>/.../plugins/<name>/desktop``）。"""
+    try:
+        info = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    source = info.get("source") if isinstance(info, dict) else None
+    if not isinstance(source, str) or not source.strip():
+        return None
+    candidate = Path(source)
+    if candidate.name != "desktop" or candidate.parent.name != name or not _within(candidate, root):
+        return None
+    return candidate if candidate.is_dir() else None
+
+
+def _import_one(src: Path, name: str, active: Path, root: Path, desktop_root: Path) -> dict[str, Any]:
+    item: dict[str, Any] = {"name": name, "dir": src.name, "desktop": None, "python": None, "notes": []}
+    has_desktop = (src / "desktop" / "plugin.js").is_file()
+    has_python = (src / "__init__.py").is_file()
+    if not has_desktop and not has_python:
+        item["notes"].append("既没有 desktop/plugin.js 也没有 __init__.py，已跳过")
+        return item
+
+    if has_desktop:
+        target = desktop_root / name
+        existed = target.is_dir()
+        copied = _copy_files(src / "desktop", target)
+        desktop_info: dict[str, Any] = {
+            "copied": bool(copied),
+            "existed": existed,
+            "files": len(copied),
+            "target": str(target),
+        }
+        marker = target / _MARKER
+        if marker.is_file():
+            pkg_desktop = _package_desktop_target(marker, name, root)
+            if pkg_desktop is not None and pkg_desktop.resolve() != (src / "desktop").resolve():
+                synced = _copy_files(src / "desktop", pkg_desktop)
+                if synced:
+                    desktop_info["packageSynced"] = len(synced)
+        item["desktop"] = desktop_info
+
+    if has_python:
+        targets = [active / "plugins" / name]
+        root_pkg = root / "plugins" / name
+        if root_pkg.resolve(strict=False) != targets[0].resolve(strict=False) and root_pkg.exists():
+            targets.append(root_pkg)
+        copied_total = 0
+        skipped_targets: list[str] = []
+        for t in targets:
+            # 源目录与目标重叠（例如目录选的就是已安装的 plugins 目录）时不复制，避免自我覆盖。
+            if src.resolve(strict=False) == t.resolve(strict=False) or _within(t, src) or _within(src, t):
+                skipped_targets.append(str(t))
+                continue
+            copied_total += len(_copy_files(src, t, skip=_SKIP_DIRS))
+        item["python"] = {
+            "copied": copied_total > 0,
+            "files": copied_total,
+            "target": str(targets[0]),
+            "targets": [str(t) for t in targets],
+        }
+        if skipped_targets:
+            item["python"]["alreadyInPlace"] = skipped_targets
+    return item
+
+
+def _import_directory(directory: Path, active: Path, root: Path) -> dict[str, Any]:
+    """扫描 ``directory`` 并把每个插件子目录的两半复制到位（不写配置、不通知网关）。"""
+    desktop_root = root / "desktop-plugins"
+    desktop_root.mkdir(parents=True, exist_ok=True)
+    items: list[dict[str, Any]] = []
+    ignored: list[str] = []
+    errors: list[dict[str, str]] = []
+
+    entries = sorted((p for p in directory.iterdir() if p.is_dir()), key=lambda p: p.name.lower())
+    for entry in entries:
+        if entry.name.startswith("."):
+            continue
+        try:
+            manifest = _read_manifest(entry) if (entry / "plugin.yaml").is_file() else None
+        except Exception as exc:  # noqa: BLE001 - 报给界面，继续处理其它目录
+            errors.append({"dir": entry.name, "error": f"plugin.yaml 解析失败: {type(exc).__name__}: {exc}"})
+            continue
+        if manifest is None:
+            ignored.append(entry.name)
+            continue
+        try:
+            name = _valid_name(manifest.get("name") or entry.name)
+        except ValueError as exc:
+            errors.append({"dir": entry.name, "error": str(exc)})
+            continue
+        try:
+            items.append(_import_one(entry, name, active, root, desktop_root))
+        except Exception as exc:  # noqa: BLE001
+            errors.append({"dir": entry.name, "error": f"{type(exc).__name__}: {exc}"})
+
+    return {
+        "directory": str(directory),
+        "desktopRoot": str(desktop_root),
+        "items": items,
+        "ignored": ignored,
+        "errors": errors,
+    }
+
+
+def _enable_python(names: list[str]) -> dict[str, Any]:
+    """把 ``names`` 写进当前 profile 的 ``plugins.enabled``，并尽量让运行中的网关重新发现插件。"""
+    result: dict[str, Any] = {"enabled": [], "failed": [], "gateway_reloaded": False}
+    if not names:
+        return result
+    try:
+        from hermes_cli import plugins_cmd
+    except Exception as exc:  # noqa: BLE001
+        result["failed"] = [{"name": n, "error": f"{type(exc).__name__}: {exc}"} for n in names]
+        return result
+    changed = False
+    for name in names:
+        try:
+            key = plugins_cmd._resolve_plugin_key(name) or name
+            if plugins_cmd._activate_key(key, enable=True):
+                changed = True
+            result["enabled"].append(key)
+        except Exception as exc:  # noqa: BLE001
+            result["failed"].append({"name": name, "error": f"{type(exc).__name__}: {exc}"})
+    if changed:
+        try:
+            from hermes_cli.plugins_activation import reload_running_gateway
+
+            answer = reload_running_gateway()
+            result["gateway_reloaded"] = bool(answer and answer.get("reloaded"))
+        except Exception:  # noqa: BLE001 - 配置已写入，重载只是尽力而为
+            logger.debug("plugin-importer: gateway reload nudge failed", exc_info=True)
+    return result
+
+
+@router.post("/import")
+def import_directory(payload: dict = Body(...)) -> dict[str, Any]:
+    raw = str((payload or {}).get("directory") or "").strip()
+    if not raw:
+        return {"ok": False, "error": "缺少 directory 参数"}
+    directory = Path(raw).expanduser()
+    try:
+        if not directory.is_dir():
+            return {"ok": False, "error": f"不是目录: {raw}"}
+        directory = directory.resolve()
+    except OSError as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    try:
+        active, root = _hermes_homes()
+        data = _import_directory(directory, active, root)
+        python_names = [item["name"] for item in data["items"] if item.get("python") is not None]
+        data["enable"] = _enable_python(python_names)
+        return {"ok": True, "data": data}
+    except Exception as exc:  # noqa: BLE001 - 界面显示具体原因
+        logger.warning("plugin-importer: import failed for %s", raw, exc_info=True)
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}

@@ -1,0 +1,22 @@
+name: sidebar-toolkit
+version: "0.2.1"
+description: >-
+  Conversation-sidebar fixes and enhancements for the Hermes desktop app.
+  (1) Stops the Portal sidebar's brand-coloured agent-card outline from
+  lingering where it should not: the core SVG outline is hidden and the card's
+  own 1px outline paints the brand colour only while the card's disclosure
+  reports expanded. (2) Folds each project's older completed chats under an
+  Agent card: at most 5 (configurable) completed chats show directly, and a
+  completed chat past that limit folds once its last activity is older than
+  1 day (configurable) — running, selected and unsent chats never fold and
+  take no slot. A "Show more (N)" row reveals the folded chats and folds them
+  again. Both numbers live in Settings ▸ Plugins ▸ Sidebar toolkit. (3) Keeps
+  a collapsed project's live roll-up (running status), count and chevron
+  visible after a mouse click on its row leaves the button focused — core's
+  :focus-within rule hid them until focus moved (e.g. clicking an agent
+  toggle); keyboard focus still behaves as core does. Disable the plugin to
+  restore stock behaviour.
+author: CY
+license: MIT
+requires_hermes: ">=0.22.7"
+capabilities: {}

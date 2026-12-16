@@ -87,6 +87,33 @@ def main() -> int:
                                                "cwd": work}).json()
         check("POST /branch switches back", r.get("ok") and r["data"]["branch"] == "main", r)
 
+        # 远程分支行：列 refs/remotes，以及「本地无同名分支则建跟踪分支」的切换。
+        run("push", "origin", "HEAD:refs/heads/api-remote", cwd=fx.work, env=fx.env)
+        run("fetch", "origin", cwd=fx.work, env=fx.env)
+        r = client.get(f"{BASE}/remote-branches", params={"repo": ".", "cwd": work}).json()
+        rnames = {b["name"] for b in r["data"]["branches"]} if r.get("ok") else set()
+        check("GET /remote-branches lists the remote branches",
+              r.get("ok") and "origin/main" in rnames and "origin/api-remote" in rnames, r)
+        check("GET /remote-branches marks the checked-out branch's upstream",
+              bool(r.get("ok")) and r["data"]["current"] == "origin/main", r)
+        r = client.post(f"{BASE}/remote-branch",
+                        json={"repo": work, "remote_branch": "origin/api-remote",
+                              "cwd": work}).json()
+        check("POST /remote-branch creates and switches to a tracking branch",
+              r.get("ok") and r["data"]["branch"] == "api-remote"
+              and r["data"]["created"] is True, r)
+        r = client.post(f"{BASE}/remote-branch",
+                        json={"repo": work, "remote_branch": "origin/nope",
+                              "cwd": work}).json()
+        check("POST /remote-branch refuses a name it does not have", not r.get("ok"), r)
+        r = client.post(f"{BASE}/branch", json={"repo": work, "branch": "main",
+                                               "cwd": work}).json()
+        check("POST /branch switches back after the remote pick",
+              r.get("ok") and r["data"]["branch"] == "main", r)
+        run("branch", "-D", "api-remote", cwd=fx.work, env=fx.env)
+        run("push", "origin", "--delete", "api-remote", cwd=fx.work, env=fx.env)
+        run("fetch", "--prune", "origin", cwd=fx.work, env=fx.env)
+
         # 刷新按钮走 fresh=1：walk memo 还在有效期内也要重新走盘，否则新建的仓库看不见。
         r = client.get(f"{BASE}/repos", params={"roots": str(fx.root), "cwd": work,
                                                 "fresh": "true"}).json()

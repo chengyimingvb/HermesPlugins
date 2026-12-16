@@ -970,6 +970,90 @@ def switch_branch(repo: str, branch: str, cwd: str) -> dict:
                 "head": (after["oid"] or "")[:7], "dirty": len(after["files"])}
 
 
+# ── remote branches ──────────────────────────────────────────────────────
+# One `for-each-ref` over refs/remotes answers every remote-tracking branch. The refname
+# is split against the configured remote names (longest prefix first: a remote name may
+# itself contain a slash), and a symbolic ref (origin/HEAD -> origin/main) is an alias,
+# not a branch, so it is left out. The drift numbers come from the LOCAL branch whose
+# upstream is that ref — a remote branch no local branch tracks has none, and nothing is
+# invented for it.
+REMOTE_REF_FORMAT = "%(refname:lstrip=2)%00%(symref)"
+
+
+def _remote_branch_list(top: str) -> dict:
+    """Every remote-tracking branch of one work tree, with its local twin's drift."""
+    proc = _run(["for-each-ref", f"--format={REMOTE_REF_FORMAT}", "refs/remotes"],
+                cwd=top, timeout=GIT_TIMEOUT["status"])
+    if proc.returncode != 0:
+        raise GitOpsError(proc.stderr.strip() or "git for-each-ref failed")
+    remotes = sorted(
+        (r for r in _run(["remote"], cwd=top, timeout=GIT_TIMEOUT["status"]).stdout.split() if r),
+        key=len, reverse=True)
+    local_listing = _branch_list(top)
+    by_upstream = {row["upstream"]: row for row in local_listing["branches"] if row["upstream"]}
+    local_names = {row["name"] for row in local_listing["branches"]}
+    current = next((row["upstream"] for row in local_listing["branches"] if row.get("current")), "")
+    rows: list[dict] = []
+    for line in proc.stdout.split("\n"):
+        if not line.strip():
+            continue
+        name, symref = (line.split("\0") + ["", ""])[:2]
+        if symref:
+            continue
+        remote = next((r for r in remotes if name.startswith(r + "/")), "")
+        branch = name[len(remote) + 1:] if remote else name
+        twin = by_upstream.get(name)
+        rows.append({"name": name, "remote": remote, "branch": branch,
+                     "local": branch in local_names, "current": name == current,
+                     "ahead": twin["ahead"] if twin else None,
+                     "behind": twin["behind"] if twin else None})
+    return {"path": top, "current": current, "branches": rows}
+
+
+def remote_branches(repo: str, cwd: str) -> dict:
+    """Every remote-tracking branch (name / remote / branch / local twin / drift / current upstream)."""
+    return _remote_branch_list(resolve_repo(repo, cwd))
+
+
+def switch_remote_branch(repo: str, remote_branch: str, cwd: str) -> dict:
+    """Check out one remote-tracking branch.
+
+    A local branch of the same name that already exists is switched to AS IT IS (no reset,
+    no fast-forward: work on it is untouched). Otherwise a local tracking branch is created
+    from the remote ref with ``git switch -c <branch> --track <remote>/<branch>``. Uncommitted
+    work follows git's normal rule (it comes along, and git refuses only where the switch
+    would overwrite a local edit, naming the path): that refusal IS the answer, so nothing
+    here discards, stashes or force-checks-out.
+
+    The name is validated against the repo's own remote-branch listing before the switch
+    process runs; the reply says whether a local branch was created (``created``).
+    """
+    top = resolve_repo(repo, cwd)
+    name = remote_branch if isinstance(remote_branch, str) else ""
+    if not name:
+        raise GitOpsError("a remote branch name is required")
+    with _repo_lock(top):
+        _refuse_in_flight(top, "switch")
+        listing = _remote_branch_list(top)
+        entry = next((row for row in listing["branches"] if row["name"] == name), None)
+        if entry is None:
+            raise GitOpsError(f"no remote branch {name!r}")
+        local = entry["branch"]
+        local_listing = _branch_list(top)
+        exists = local in {row["name"] for row in local_listing["branches"]}
+        args = (["switch", "--", local] if exists
+                else ["switch", "-c", local, "--track", name])
+        proc = _run(args, cwd=top, timeout=GIT_TIMEOUT["pull"])
+        if proc.returncode != 0:
+            raise GitOpsError((proc.stderr or proc.stdout or "").strip()
+                              or f"git switch {name} failed")
+        after = _porcelain(top, untracked=False)
+        return {"path": top, "branch": after["branch"] or "DETACHED",
+                "previous": local_listing["current"], "remote": name,
+                "created": not exists, "head": (after["oid"] or "")[:7],
+                "dirty": len(after["files"])}
+
+
 # ── message validation ───────────────────────────────────────────────────
 
 def validate_message(message: str) -> Optional[str]:

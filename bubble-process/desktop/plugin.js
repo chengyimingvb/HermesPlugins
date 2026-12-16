@@ -302,6 +302,13 @@ const buildCss = p => {
       `[data-${LIVE_ATTR}] [data-slot="aui_response-loading"] { display: none !important; }\n`
   }
 
+  // A settled turn folds into one "Worked for 12s" line. Keep its time readout
+  // visible, but drop the handle: the line is read-only so the process never
+  // unfolds (blockWorkFoldToggle also swallows a keyboard activation).
+  css +=
+    `[data-slot="aui_turn-work-summary"] { pointer-events: none; cursor: default; }\n` +
+    `[data-slot="aui_turn-work-summary"] [data-slot="disclosure-row-toggle"] > span:last-child { display: none !important; }\n`
+
   return css + lineCss(p)
 }
 
@@ -1087,10 +1094,59 @@ export default {
       }
     }
 
+    /**
+     * The settled "Worked for Xs" line is a read-only time readout now, so its
+     * fold must never be open. A fold left open (a stored open state, or one
+     * opened before the stylesheet loaded) would show its process rows with no
+     * handle to close it, so click its toggle shut once. The data mark stops a
+     * second click before React has updated the toggle's aria-expanded.
+     */
+    const collapseOpenWorkFolds = () => {
+      if (typeof document === 'undefined') {
+        return
+      }
+
+      for (const toggle of document.querySelectorAll(
+        '[data-slot="aui_turn-work-summary"] [data-slot="disclosure-row-toggle"][aria-expanded="true"]'
+      )) {
+        if (toggle.hasAttribute('data-bp-fold-closed')) {
+          continue
+        }
+
+        toggle.setAttribute('data-bp-fold-closed', '')
+        toggle.click()
+      }
+    }
+
+    /**
+     * A real click or keyboard activation on the settled fold's toggle must not
+     * bring the process back. Capture on the document so React's delegated
+     * handler never sees it; a programmatic `.click()` is untrusted and still
+     * passes through — that is how collapseOpenWorkFolds closes a stored fold.
+     */
+    const blockWorkFoldToggle = event => {
+      if (!event.isTrusted) {
+        return
+      }
+
+      const target = event.target
+
+      if (
+        target &&
+        typeof target.closest === 'function' &&
+        target.closest('[data-slot="aui_turn-work-summary"] [data-slot="disclosure-row-toggle"]')
+      ) {
+        event.preventDefault()
+        event.stopPropagation()
+      }
+    }
+
     const paint = () => {
       if (disposed) {
         return
       }
+
+      collapseOpenWorkFolds()
 
       const focusThread = focusedThread()
 
@@ -1201,6 +1257,10 @@ export default {
         : null
 
     observer?.observe(document.body, { childList: true, subtree: true })
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('click', blockWorkFoldToggle, true)
+    }
 
     unsubscribePrefs = $prefs.subscribe(() => {
       if (styleEl) {
@@ -1627,6 +1687,9 @@ export default {
         }
 
         observer?.disconnect()
+        if (typeof document !== 'undefined') {
+          document.removeEventListener('click', blockWorkFoldToggle, true)
+        }
         resetLine()
         for (const [thread, state] of [...paneStates]) {
           dropPaneState(thread, state)
@@ -1643,6 +1706,7 @@ export default {
     }
 
     // The plugin can be enabled mid-turn, and a session can already be busy.
+    collapseOpenWorkFolds()
     if (focusedLive()) {
       live()
     }

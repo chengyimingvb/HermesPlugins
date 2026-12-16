@@ -234,6 +234,19 @@ def switch_branch(payload: dict = Body(...)) -> dict[str, Any]:
                      payload.get("branch") or "", _base(payload.get("cwd")))
 
 
+@router.get("/remote-branches")
+def remote_branches(repo: str = Query("."), cwd: str = Query("")) -> dict[str, Any]:
+    """Every remote-tracking branch of the repo, with its local twin's drift."""
+    return _envelope(gitops.remote_branches, repo, _base(cwd))
+
+
+@router.post("/remote-branch")
+def switch_remote_branch(payload: dict = Body(...)) -> dict[str, Any]:
+    """Check out a remote-tracking branch: a local twin if it exists, else a new tracking branch."""
+    return _mutating("branch", "switch_remote_branch", payload.get("repo") or ".",
+                     payload.get("remote_branch") or "", _base(payload.get("cwd")))
+
+
 @router.post("/operation")
 def operation(payload: dict = Body(...)) -> dict[str, Any]:
     """Finish a conflicted pull or merge: continue (conflicts already staged), abort or skip."""

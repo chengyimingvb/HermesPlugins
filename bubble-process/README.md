@@ -17,7 +17,7 @@ Hermes 桌面端（Electron）单文件插件：把**运行中**那一轮的执�
 | 运行中的工具行 | 仅在**本轮**（`data-bp-live` 的 turn-pair）内隐藏；历史折叠与手动展开照常 |
 | 运行中的思考行 | 本轮内隐藏核心 `aui_thinking-disclosure` / `aui_thinking-snippet`（「思考了 1 秒」等），由插件行承担「思考中」 |
 | 核心气泡下状态行 | 本轮内隐藏（`aui_turn-activity` 与等待首字的 `aui_response-loading`），避免两条行同时 narrate 同一次等待 |
-| 回合结束后 | 插件行消失，核心原生把过程折成一行 `Worked for Xs`（点开仍可看工具行）；收尾卡、审批卡不受影响 |
+| 回合结束后 | 插件行消失；核心折成的 `Worked for Xs` / `工作了 Xs` 行保留时间显示但变为只读——去掉展开箭头、不可点击也不可键盘展开，中间过程（工具行 / 思考 / 步间叙述）始终收起；此前打开过的折叠会被自动收回；收尾卡、审批卡不受影响 |
 | 挂载位置 | 优先挂到本轮**最新一块有可见内容**的 `aui_assistant-message-content` 末尾（文字或卡片）；没有可见内容时才落到最新 assistant 消息/该 turn-pair 末尾。这样不会再挂进只有隐藏工具行的空尾气泡，跑到气泡下方时不会隔着上一条消息的 `aui_msg-footer`（30px）+ 消息间距 |
 | 焦点切换 | 只认聚焦会话的**富状态行**：切到别的聊天立刻收起；但任何**正在跑的可见分屏/会话**（`data-message-streaming="true"` / 活动行 / 加载行）也各自收起为一条并隐藏其工具行、思考行——这些分屏的文案/步数/进度/计时从它自己的 DOM 读（`data-tool-summary`、`tool-title`、`tool-row`、`tool-progress`） |
 | 与正文的间距 | 设置项「与正文的间距（px）」，默认 `12`，范围 `0–48`；写进行 `margin-top`，覆盖 Portal 默认 `--paragraph-gap` 规则 |
@@ -71,6 +71,7 @@ node tools/sync-desktop-plugins.mjs bubble-process
 - **无轮询**：回合闩沿用 deadline timer（`armClose`/`close`），行挂载时每秒一次 tick 只改文字；文案来自 `ctx.onEvent` 的 `tool.start` / `tool.complete` / `tool.generating` / `tool.progress` / `message.delta` / `thinking.delta` / `status.update` / `message.complete` 与等待类 `*.request`，丢弃 `replayed`；`tool.start` 记步数、启动 `本步` 计时，`tool.progress` 写进度（`percent` 或 `progress/total` 换算），`tool.complete` 清掉本步计时与进度。
 - **只认聚焦会话的富状态**：富文案（工具命令、`tool.progress` 百分比、`tool.generating`、等待请求）来自网关事件，只喂聚焦会话；`focusedThread()` 用 `focusedStoredSessionId` 匹配 `[data-session-anchor="session-tile:<stored>"]`，否则落到 `workspace`，再退回旧的非 `data-chat-unfocused` 遍历。
 - **所有在跑的可见分屏**：其它可见 `thread` 用自身 DOM 判断在跑（`[data-message-streaming="true"]`、非 `sr-only` 的 `aui_turn-activity`、`aui_response-loading`、`tool-progress`），自己挂一条行、打 `data-bp-live`、隐藏其过程行；文案/步数/进度/计时从该分屏的 DOM 读取（`data-tool-summary`、`data-slot="tool-title"`、`data-tool-row` 数、`tool-progress`），停跑后同样按 `settleMs` 收回。聚焦会话的主状态行与其它分屏的标记互不清除（`markLive`/`clearLive` 只管聚焦那一个 pair）。
+- **结束回合只留时间行**：核心的 `aui_turn-work-summary`（`Worked for Xs`）不再隐藏——时间读数保留，但注入 `<style>` 给它 `pointer-events: none` 并藏掉 toggle 的箭头格（`> span:last-child`）；`document` 捕获期监听吞掉对 toggle 的真实 click / 键盘激活（只放行 `isTrusted === false` 的程序化 click）。`paint()` 与 `register()` 末尾调用 `collapseOpenWorkFolds()` 把 `aria-expanded="true"` 的折叠 toggle 点回关闭（应对 localStorage 里残留的 `turn-work:*` 展开态，`data-bp-fold-closed` 防连点），否则过程行会外露且没有可见入口收回。核心的折叠态本就不挂载过程节点（`turn-work-fold.tsx` 的 `useWorkFolded` 分支直接 `return null`），所以隐藏的是展开入口而非收起行本身。
 - **计时**：从本轮第一次 live 起算，`aria-hidden` 的秒数 span 不喂给读屏；根节点 `role="status"` + `aria-live="polite"`，`aria-label` 跟随文案。
 - **样式清理**：`<style>` 元素 id `bubble-process-css`（每次 `register()` 重写 `textContent`，热重载即新规则），`ctx.onDispose` 时移除样式、行节点与所有 `data-bp-live` 标记。
 

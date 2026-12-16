@@ -532,6 +532,210 @@ return { BranchMenu }`
   }
 }
 
+// ── 2e-3. git-ops · the REMOTE-branch switcher inside the pane (shipped source) ──
+/**
+ * The second row under the local switcher: it quotes the current branch's upstream (or says
+ * there is none), loads the remote-branch list only when its menu OPENS, marks the remote ref
+ * that is the current upstream, tags a row whose local twin exists, carries the local twin's
+ * drift, and posts exactly one /remote-branch for a pick — toasting "created" vs "switched"
+ * from the reply's `created` flag.
+ */
+async function gitopsRemoteBranchMenuChecks() {
+  console.log('\n[logic] git-ops · remote branch switcher in the pane (shipped source)')
+
+  const source = fs.readFileSync(path.join(REPO, 'git-ops', 'desktop', 'plugin.js'), 'utf8')
+  const line = name => {
+    const at = source.indexOf(`\nconst ${name} = `)
+
+    return at < 0 ? null : source.slice(at + 1, source.indexOf('\n', at + 1))
+  }
+  const menu = extract(source, ['function RemoteBranchMenu(', '\nfunction GitPane() {'])
+  const stroke = line('STROKE')
+  const muted = line('MUTED')
+  const encLine = line('enc')
+
+  if (!menu || !stroke || !muted || !encLine) {
+    fail('could not extract RemoteBranchMenu / STROKE / MUTED / enc')
+
+    return
+  }
+
+  const build = ({ repo = '/w/repo', upstream = 'origin/main', disabled = false, onFetch = null } = {}) => {
+    const state = { notified: [], calls: [], switched: [] }
+    const host = { notify: message => state.notified.push(message) }
+    const hooks = []
+    let at = 0
+
+    const api = async (route, body) => {
+      state.calls.push({ route, body })
+      if (onFetch) return onFetch(route, body)
+
+      return { path: repo, current: 'origin/main', branches: [] }
+    }
+    const useState = initial => {
+      const i = at++
+      if (!(i in hooks)) hooks[i] = typeof initial === 'function' ? initial() : initial
+
+      return [hooks[i], next => { hooks[i] = typeof next === 'function' ? next(hooks[i]) : next }]
+    }
+    const useRef = initial => {
+      const i = at++
+      if (!(i in hooks)) hooks[i] = { current: initial }
+
+      return hooks[i]
+    }
+    const useCallback = fn => {
+      at++
+
+      return fn
+    }
+    const useEffect = fn => {
+      at++
+      fn()
+    }
+    const part = name => (props, key) => ({ type: name, props, key })
+    const MenuItem = part('DropdownMenuItem')
+    const t = (key, ...args) => {
+      const value = ({
+        'branch.remote.menu': 'remote-menu', 'branch.remote.none': 'no-upstream',
+        'branch.remote.loading': 'remote-loading', 'branch.remote.empty': 'remote-empty',
+        'branch.remote.local': 'local-exists',
+        'branch.remote.created': (name, remote) => `created:${name}:${remote}`,
+        'branch.remote.switched': name => `switched:${name}`,
+        'branch.remote.switchFailed': why => `failed:${why}`,
+        'branch.failed': 'failed', 'chip.label': 'Git'
+      })[key] ?? key
+
+      return typeof value === 'function' ? value(...args) : value
+    }
+
+    const rendered = new Function(
+      'ID', 'host', 'usePluginI18n', 'jsx', 'jsxs', 'Codicon', 'console', 'api',
+      'useState', 'useRef', 'useCallback', 'useEffect',
+      'DropdownMenu', 'DropdownMenuTrigger', 'DropdownMenuContent', 'DropdownMenuItem',
+      `${[stroke, muted, encLine, menu].join('\n')}\nreturn { RemoteBranchMenu }`
+    )(
+      'git-ops', host, () => t,
+      (type, props, key) => ({ type, props, key }),
+      (type, props, key) => ({ type, props, key }),
+      'Codicon', { warn() {} }, api,
+      useState, useRef, useCallback, useEffect,
+      part('DropdownMenu'), part('DropdownMenuTrigger'), part('DropdownMenuContent'),
+      MenuItem
+    )
+
+    let tree = null
+    const props = { repo, cwd: repo, upstream, disabled }
+    const render = () => {
+      at = 0
+
+      return (tree = rendered.RemoteBranchMenu({ ...props,
+        onSwitched: data => state.switched.push(data) }))
+    }
+    const trigger = () => tree.props.children[0].props.children
+    const content = () => tree.props.children[1]
+    const flatten = node => !node || typeof node !== 'object'
+      ? []
+      : [node, ...(Array.isArray(node.props?.children)
+        ? node.props.children.flatMap(flatten)
+        : node.props?.children ? flatten(node.props.children) : [])]
+    const rows = () => flatten(content()).filter(child => child.type === MenuItem)
+    const labelOf = () => trigger().props.children[1].props.children
+
+    return { state, props, render, trigger, content, rows, labelOf }
+  }
+  const tick = () => new Promise(done => setTimeout(done, 0))
+  const listing = { path: '/w/repo', current: 'origin/main',
+    branches: [
+      { name: 'origin/main', remote: 'origin', branch: 'main', local: true, current: true,
+        ahead: 1, behind: 0 },
+      { name: 'origin/feature/x', remote: 'origin', branch: 'feature/x', local: false,
+        current: false, ahead: 1, behind: 0 },
+      { name: 'origin/old', remote: 'origin', branch: 'old', local: true, current: false,
+        ahead: null, behind: 2 }] }
+
+  {
+    const ctx = build()
+    ctx.render()
+    check('the remote row quotes the current upstream', ctx.labelOf() === 'origin/main', ctx.labelOf())
+    check('the remote row never opens a list before a click', ctx.state.calls.length === 0)
+  }
+
+  {
+    const ctx = build({ upstream: '' })
+    ctx.render()
+    check('no upstream shows the "no upstream" label', ctx.labelOf() === 'no-upstream', ctx.labelOf())
+  }
+
+  {
+    const ctx = build()
+    ctx.render()
+    ctx.props.disabled = true
+    ctx.render()
+    ctx.render().props.onOpenChange(true)
+    await tick()
+    check('a busy repo opens no remote menu', ctx.state.calls.length === 0,
+      JSON.stringify(ctx.state.calls))
+  }
+
+  {
+    const ctx = build({
+      onFetch: route => route.startsWith('/remote-branches')
+        ? listing
+        : { path: '/w/repo', branch: 'feature/x', previous: 'main', remote: 'origin/feature/x',
+          created: true, head: 'abcdef1', dirty: 0 }
+    })
+    const tree = ctx.render()
+    tree.props.onOpenChange(true)
+    await tick()
+    ctx.render()
+    check('opening asks /remote-branches for THIS repo',
+      ctx.state.calls.length === 1
+        && ctx.state.calls[0].route === '/remote-branches?repo=%2Fw%2Frepo&cwd=%2Fw%2Frepo',
+      JSON.stringify(ctx.state.calls))
+    check('every remote branch is a row', ctx.rows().length === 3, `${ctx.rows().length} rows`)
+    check('the current upstream is marked, not clickable',
+      ctx.rows()[0].props.disabled === true && ctx.rows()[0].props.children[0].props.name === 'check')
+    check('a row with a local twin is tagged', ctx.rows()[0].props.children[2].props.children === 'local-exists')
+    check('drift rides the row', ctx.rows()[2].props.children[3].props.children === '↓2')
+    check('a remote without a local twin carries no invented tag or drift badge',
+      ctx.rows()[1].props.children[2] === null && ctx.rows()[1].props.children[3] === null)
+
+    ctx.rows()[1].props.onSelect()
+    await tick()
+    const post = ctx.state.calls.find(call => call.route === '/remote-branch')
+    check('a pick posts one /remote-branch for that remote ref',
+      Boolean(post) && post.body.repo === '/w/repo'
+        && post.body.remote_branch === 'origin/feature/x', JSON.stringify(ctx.state.calls))
+    check('a pick that created a local branch reports the creation',
+      ctx.state.notified[0]?.message === 'created:feature/x:origin/feature/x',
+      JSON.stringify(ctx.state.notified))
+    check('a pick reports through onSwitched', ctx.state.switched.length === 1,
+      JSON.stringify(ctx.state.switched))
+  }
+
+  {
+    const ctx = build({
+      onFetch: route => route.startsWith('/remote-branches')
+        ? listing
+        : { path: '/w/repo', branch: 'old', previous: 'main', remote: 'origin/old',
+          created: false, head: 'abcdef1', dirty: 0 }
+    })
+    ctx.render().props.onOpenChange(true)
+    await tick()
+    ctx.render()
+    ctx.rows()[2].props.onSelect()
+    await tick()
+    check('a pick that reused the local twin toasts a plain switch',
+      ctx.state.notified[0]?.message === 'switched:old', JSON.stringify(ctx.state.notified))
+  }
+
+  // Wiring on the source itself: the second row sits in the pane and quotes status.upstream.
+  check('the pane mounts RemoteBranchMenu', source.includes('jsx(RemoteBranchMenu, {'))
+  check('the pane feeds it the checked-out branch upstream',
+    source.includes("upstream: status ? status.upstream : ''"))
+}
+
 // ── 2f. git-ops · the browser door for page files (shipped source) ───────────
 /**
  * Four rules decide whether a click lands in the browser or the editor, and each fails SILENTLY:
@@ -1365,7 +1569,20 @@ return { buildCss }`
         all.includes('[data-bp-live] [data-slot="aui_thinking-snippet"]')
     )
     const none = api.buildCss({ toolRows: false, coreRow: false, settleMs: 3000 })
-    check('with both hides off no hide rule is emitted', !none.includes('display: none !important'))
+    check(
+      'with both hides off no live-scoped hide rule is emitted',
+      !none.includes('[data-bp-live] [data-slot="tool-block"]') &&
+        !none.includes('[data-bp-live] [data-slot="aui_turn-activity"]')
+    )
+    check(
+      'the settled work line keeps its time readout but loses the unfold handle',
+      all.includes('[data-slot="aui_turn-work-summary"] { pointer-events: none; cursor: default; }') &&
+        all.includes(
+          '[data-slot="aui_turn-work-summary"] [data-slot="disclosure-row-toggle"] > span:last-child { display: none !important; }'
+        ) &&
+        !all.includes('[data-slot="aui_turn-work-summary"] { display: none') &&
+        none.includes('[data-slot="aui_turn-work-summary"] { pointer-events: none; cursor: default; }')
+    )
     check(
       'line geometry defaults (12px gap, 24px min-height) are written into the CSS',
       all.includes('margin-top: 12px;') && all.includes('min-height: 24px;')
@@ -1603,6 +1820,543 @@ return { live, bumpPending, resetPending, focusedLive, pinUnscoped, tick, state:
     'close() clears only the focused chat and never sweeps all when none is focused',
     closeCode.includes('if (focused) resetPending(focused)') && !/resetPending\(\)/.test(closeCode)
   )
+
+  // Settled fold: a stored open fold is closed once; a real activation on the
+  // read-only time line is swallowed, a programmatic click still closes it.
+  const foldBlock = extract(source, ['const collapseOpenWorkFolds = () =>', 'const paint = () => {'])
+  if (!foldBlock) {
+    fail('could not extract the settled-work fold guard from bubble-process')
+  } else {
+    let query = []
+    const document = { querySelectorAll: () => query }
+    const api = new Function('document', `${foldBlock}\nreturn { collapseOpenWorkFolds, blockWorkFoldToggle }`)(document)
+
+    let clicks = 0
+    const attrs = {}
+    const openToggle = {
+      hasAttribute: name => name in attrs,
+      setAttribute: (name, value) => {
+        attrs[name] = value
+      },
+      click: () => {
+        clicks += 1
+      }
+    }
+    query = [openToggle]
+    api.collapseOpenWorkFolds()
+    api.collapseOpenWorkFolds()
+    check('an open settled fold is clicked shut once', clicks === 1 && attrs['data-bp-fold-closed'] === '')
+
+    const ev = (isTrusted, onToggle) => {
+      const event = {
+        isTrusted,
+        prevented: false,
+        stopped: false,
+        preventDefault() {
+          this.prevented = true
+        },
+        stopPropagation() {
+          this.stopped = true
+        },
+        target: { closest: selector => (onToggle && selector.includes('disclosure-row-toggle') ? {} : null) }
+      }
+
+      api.blockWorkFoldToggle(event)
+
+      return event
+    }
+    const trusted = ev(true, true)
+    check('a real activation on the settled fold is swallowed', trusted.prevented && trusted.stopped)
+    const untrusted = ev(false, true)
+    check('a programmatic click still closes the fold', !untrusted.prevented && !untrusted.stopped)
+    const elsewhere = ev(true, false)
+    check('clicks elsewhere are untouched', !elsewhere.prevented && !elsewhere.stopped)
+  }
+}
+
+// ── 2g. sidebar-toolkit · outline rule + project chat fold (shipped source) ──
+function sidebarToolkitChecks() {
+  console.log('\n[logic] sidebar-toolkit · outline rule + project chat fold (shipped source)')
+
+  const source = fs.readFileSync(path.join(REPO, 'sidebar-toolkit', 'desktop', 'plugin.js'), 'utf8')
+  const atomStub = initial => {
+    let value = initial
+
+    return { get: () => value, set: next => { value = next }, subscribe: () => () => {} }
+  }
+  const block = extract(source, ['const ID =', 'export default'])
+
+  if (!block) {
+    fail('could not extract the stylesheet constants from the source')
+
+    return
+  }
+
+  const api = new Function(
+    'atom', 'useState', 'jsx', 'jsxs', 'Button', 'Input', 'host', 'usePluginI18n', 'useValue',
+    `${block}\nreturn { ID, STYLE_ID, CSS }`
+  )(
+    atomStub, v => [v, () => {}], () => null, () => null, () => null, () => null,
+    { notify() {} }, () => key => key, v => v
+  )
+  const css = api.CSS
+
+  check('plugin id matches the folder', api.ID === 'sidebar-toolkit')
+  check('style element id is stable', api.STYLE_ID === 'sidebar-toolkit-css')
+  check(
+    'rule is scoped to the portal sidebar agent heading',
+    /^\.portal-sidebar \[data-slot='agent-heading'\]/.test(css.trim())
+  )
+  check(
+    'core SVG outline is hidden unconditionally',
+    /\.portal-sidebar \[data-slot='agent-heading'\] \.portal-agent-outline \{\s*display: none;\s*\}/.test(css)
+  )
+  check(
+    'brand outline only when a card disclosure reports expanded',
+    css.includes(
+      ".portal-sidebar [data-slot='agent-heading'][data-outline-visible]:has(.portal-agent-collapse[aria-expanded='true'])"
+    )
+  )
+  check(
+    'brand outline uses the core token at the outline rect settled 60% opacity',
+    css.includes('outline-color: color-mix(in srgb, var(--portal-text-brand) 60%, transparent);')
+  )
+  check(
+    'no collapsed-state selector and no !important (the SVG is hidden always)',
+    !css.includes("aria-expanded='false'") && !css.includes('!important')
+  )
+  check(
+    'fold CSS hides marked project chat rows (item and branch cluster)',
+    /\.portal-project-chats \.portal-session-item\[data-stk-hidden='true'\],\s*\.portal-project-chats \.portal-session-cluster\[data-stk-hidden='true'\] \{\s*display: none;\s*\}/.test(css)
+  )
+  check(
+    'project row override restores roll-up / count / chevron after a mouse click',
+    /\.portal-sidebar\s+\.portal-project-item:focus-within:not\(:hover\):not\(:has\(:focus-visible\)\):not\(:has\(\[data-state='open'\]\)\)\s+\.portal-collapsed-rollup,/.test(
+      css
+    ) &&
+      /\.portal-project-item:focus-within:not\(:hover\):not\(:has\(:focus-visible\)\):not\(:has\(\[data-state='open'\]\)\)\s+\.portal-project-count,/.test(
+        css
+      ) &&
+      /\.portal-project-item:focus-within:not\(:hover\):not\(:has\(:focus-visible\)\):not\(:has\(\[data-state='open'\]\)\)\s+\.portal-project-chevron \{\s*opacity: 1;\s*\}/.test(
+        css
+      )
+  )
+  check(
+    'project row override hides the row actions under the same mouse-focus case',
+    /\.portal-project-item:focus-within:not\(:hover\):not\(:has\(:focus-visible\)\):not\(:has\(\[data-state='open'\]\)\)\s+\.portal-project-actions \{\s*opacity: 0;\s*\}/.test(
+      css
+    )
+  )
+  check(
+    'project row override is scoped to fine-pointer hover devices (touch keeps core)',
+    css.includes('@media (hover: hover) and (pointer: fine)')
+  )
+  check('the style element is reused by id, not duplicated', source.includes('getElementById(STYLE_ID)'))
+  check('the created style element carries the stable id', source.includes('style.id = STYLE_ID'))
+  check('register writes the shipped stylesheet', source.includes('style.textContent = CSS'))
+  check('dispose removes the style element', /style\.remove\(\)/.test(source))
+
+  // Prefs coercion: hand-edited storage must not poison the sweep.
+  const prefsBlock = extract(source, ['const PREF_KEY =', 'let store = null'])
+  const prefsApi = prefsBlock
+    ? new Function(`${prefsBlock}\nreturn { PREF_DEFAULTS, clampLimit, clampDays }`)()
+    : null
+
+  check('prefs block extracted', Boolean(prefsApi))
+  if (prefsApi) {
+    check(
+      'defaults are 5 completed chats and 1 day',
+      prefsApi.PREF_DEFAULTS.limit === 5 && prefsApi.PREF_DEFAULTS.days === 1
+    )
+    check(
+      'limit clamps to 1..50 and falls back on garbage',
+      prefsApi.clampLimit(0) === 1 &&
+        prefsApi.clampLimit(999) === 50 &&
+        prefsApi.clampLimit('7') === 7 &&
+        prefsApi.clampLimit('abc') === 5 &&
+        prefsApi.clampLimit('') === 5
+    )
+    check(
+      'days clamps to 0..365, keeps fractions and falls back on garbage',
+      prefsApi.clampDays(-3) === 0 &&
+        prefsApi.clampDays(999) === 365 &&
+        prefsApi.clampDays('0.5') === 0.5 &&
+        prefsApi.clampDays('') === 1
+    )
+  }
+
+  // Fold plan: the pure rule the sweep applies to each project's rows.
+  const foldBlock = extract(source, ['const LIVE_STATES =', 'function unitRow'])
+  const foldApi = foldBlock
+    ? new Function('DAY_MS', `${foldBlock}\nreturn { planProjectRows }`)(86_400_000)
+    : null
+
+  check('fold plan block extracted', Boolean(foldApi))
+  if (foldApi) {
+    const now = 1_800_000_000_000
+    const old = now - 2 * 86_400_000
+    const recent = now - 60_000
+    const oldRow = extra => ({ live: false, provisional: false, selected: false, time: old, ...extra })
+    const plan = (units, limit = 5, days = 1) => foldApi.planProjectRows(units, now, limit, days)
+
+    {
+      const out = plan(Array.from({ length: 8 }, () => oldRow()))
+
+      check(
+        'first 5 completed stay, older ones past rank 5 fold',
+        out.hidden.join(',') === 'false,false,false,false,false,true,true,true' && out.hiddenCount === 3,
+        JSON.stringify(out)
+      )
+    }
+    {
+      const out = plan([oldRow({ live: true }), ...Array.from({ length: 6 }, () => oldRow())])
+
+      check(
+        'a running chat never folds and takes no completed slot',
+        out.hidden[0] === false && out.hidden.slice(1).join(',') === 'false,false,false,false,false,true'
+      )
+    }
+    {
+      const out = plan([...Array.from({ length: 6 }, () => oldRow()), oldRow({ selected: true })])
+
+      check(
+        'the selected chat never folds even past the limit and old',
+        out.hidden[5] === true && out.hidden[6] === false
+      )
+    }
+    {
+      const out = plan([...Array.from({ length: 5 }, () => oldRow()), oldRow({ time: recent })])
+
+      check('a recent chat past the limit stays visible (within days)', out.hidden[5] === false && out.hiddenCount === 0)
+    }
+    {
+      const out = plan([...Array.from({ length: 5 }, () => oldRow()), oldRow({ time: now - 1 })], 5, 0)
+
+      check('days = 0 folds everything past the limit', out.hidden[5] === true && out.hiddenCount === 1)
+    }
+    {
+      const out = plan([...Array.from({ length: 5 }, () => oldRow()), oldRow({ time: Number.NaN })])
+
+      check('a row with no readable timestamp fails open', out.hidden[5] === false)
+    }
+    {
+      const out = plan([...Array.from({ length: 5 }, () => oldRow()), oldRow({ time: now - 86_400_000 })])
+
+      check('a chat exactly at the day boundary does not fold (strictly older)', out.hidden[5] === false)
+    }
+    {
+      const out = plan([oldRow({ provisional: true }), ...Array.from({ length: 3 }, () => oldRow())], 2, 1)
+
+      check(
+        'an unsent draft never folds and takes no completed slot; limit is configurable',
+        out.hidden[0] === false && out.hidden.join(',') === 'false,false,false,true' && out.hiddenCount === 1
+      )
+    }
+  }
+
+  // Register contract (document-less host: tests / webapp): the settings page,
+  // the plugin i18n bundle and the prefs read all land before the DOM guard.
+  const stripped = source.replace(/^import[^\n]*\n/gm, '').replace('export default {', 'const plugin = {')
+  const calls = { disposed: 0, i18n: 0, settings: null }
+  const storageData = {}
+
+  const plugin = new Function(
+    'atom', 'useState', 'jsx', 'jsxs', 'Button', 'Input', 'host', 'usePluginI18n', 'useValue', 'document',
+    `${stripped}\nreturn plugin`
+  )(
+    atomStub, v => [v, () => {}], () => null, () => null, () => null, () => null,
+    { notify() {} }, () => key => key, v => v, undefined
+  )
+
+  plugin.register({
+    storage: {
+      get: (key, fallback) => (key in storageData ? storageData[key] : fallback),
+      set: (key, value) => { storageData[key] = value }
+    },
+    i18n: {
+      register: () => {
+        calls.i18n += 1
+
+        return () => {}
+      }
+    },
+    registerSettingsPage: page => {
+      calls.settings = page
+
+      return () => {}
+    },
+    onDispose: () => {
+      calls.disposed += 1
+    }
+  })
+
+  check('register keeps the plugin id', plugin.id === 'sidebar-toolkit')
+  check('register registers the plugin i18n bundle once', calls.i18n === 1)
+  check(
+    'register contributes Settings ▸ Plugins ▸ Sidebar toolkit',
+    Boolean(calls.settings) && calls.settings.title === 'Sidebar toolkit' && typeof calls.settings.render === 'function'
+  )
+  check('document-less host returns before touching the DOM', calls.disposed === 0)
+  check(
+    'fold row prints Show more with the folded count and Show less when open',
+    /more:\s*n => `显示更多 \(\$\{n\}\)`/.test(source) && source.includes("less: '收起'")
+  )
+}
+
+// ── 2h. chat-switch-fade · chat-switch CSS contract (shipped source) ────────
+function chatSwitchFadeChecks() {
+  console.log('\n[logic] chat-switch-fade · switch fade stylesheet (shipped source)')
+
+  const source = fs.readFileSync(path.join(REPO, 'chat-switch-fade', 'desktop', 'plugin.js'), 'utf8')
+  const block = extract(source, ['const ID =', 'export default'])
+
+  if (!block) {
+    fail('could not extract the stylesheet constants from the source')
+
+    return
+  }
+
+  const atomStub = initial => {
+    let value = initial
+    const listeners = new Set()
+
+    return {
+      get: () => value,
+      set: next => {
+        value = next
+        listeners.forEach(fn => fn())
+      },
+      subscribe: fn => {
+        listeners.add(fn)
+        fn()
+
+        return () => listeners.delete(fn)
+      }
+    }
+  }
+  // Multi-line import statements (the SDK import block spans lines) — strip each
+  // whole statement, not just its first line.
+  const stripped = source
+    .replace(/^import[\s\S]*?from\s+'[^']+'\r?\n/gm, '')
+    .replace('export default {', 'const plugin = {')
+  const created = []
+  const documentStub = {
+    head: { appendChild: el => created.push(el) },
+    getElementById: id => created.find(el => el.id === id) || null,
+    createElement: () => ({ id: '', textContent: '', removed: false, remove() { this.removed = true } })
+  }
+  const disposeStubs = {
+    atom: atomStub,
+    useState: v => [v, () => {}],
+    jsx: () => null,
+    jsxs: () => null,
+    Button: () => null,
+    Input: () => null,
+    Select: () => null,
+    SelectContent: () => null,
+    SelectItem: () => null,
+    SelectTrigger: () => null,
+    SelectValue: () => null,
+    host: { notify() {} },
+    usePluginI18n: () => key => key,
+    useValue: v => v
+  }
+  const makeInstance = doc =>
+    new Function(
+      'atom', 'useState', 'jsx', 'jsxs', 'Button', 'Input', 'Select', 'SelectContent', 'SelectItem',
+      'SelectTrigger', 'SelectValue', 'host', 'usePluginI18n', 'useValue', 'document',
+      `${stripped}\nreturn { plugin, ID, STYLE_ID, VIEWPORT, SWITCHING, MESSAGES, PREF_DEFAULTS, EASINGS, PREF_KEY, buildCss, readPrefsFrom, clampDuration, clampOffset, normalizeEasing, savePrefs }`
+    )(
+      disposeStubs.atom, disposeStubs.useState, disposeStubs.jsx, disposeStubs.jsxs, disposeStubs.Button,
+      disposeStubs.Input, disposeStubs.Select, disposeStubs.SelectContent, disposeStubs.SelectItem,
+      disposeStubs.SelectTrigger, disposeStubs.SelectValue, disposeStubs.host, disposeStubs.usePluginI18n,
+      disposeStubs.useValue, doc
+    )
+  const api = makeInstance(documentStub)
+  const css = api.buildCss(api.PREF_DEFAULTS)
+
+  check('plugin id matches the folder', api.ID === 'chat-switch-fade')
+  check('style element id is stable', api.STYLE_ID === 'chat-switch-fade-css')
+  check(
+    'selectors target the transcript viewport inside a chat surface, on the switching marker',
+    api.VIEWPORT.includes('[data-chat-surface]') &&
+      api.VIEWPORT.includes("[data-slot='aui_thread-viewport']") &&
+      api.SWITCHING.includes('[data-chat-surface][data-session-switching]')
+  )
+
+  const viewportLines = css.split('\n').filter(line => line.includes('aui_thread-viewport'))
+
+  check(
+    'every viewport selector excludes the HUD band (base, hold, reduced-motion)',
+    viewportLines.length === 3 && viewportLines.every(line => line.includes(':not([data-hud-shell] *)')),
+    viewportLines.join(' | ')
+  )
+
+  const baseStart = css.indexOf(api.VIEWPORT) + api.VIEWPORT.length
+  const base = css.slice(baseStart, css.indexOf('}', baseStart) + 1)
+
+  check(
+    'defaults: resting rule declares only the fade transition (180ms ease)',
+    /^\s*\{\s*transition: opacity 180ms ease, translate 180ms ease;\s*\}$/.test(base) && !base.includes('opacity: 0'),
+    base.replace(/\s+/g, ' ').slice(0, 120)
+  )
+
+  const hold = css.slice(css.indexOf(api.SWITCHING) + api.SWITCHING.length)
+
+  check(
+    'hold rule hides instantly: no transition, opacity 0, 6px rise pending by default',
+    /^\s*\{\s*transition: none;\s*opacity: 0;\s*translate: 0 6px;\s*\}/.test(hold.slice(0, hold.indexOf('}') + 1)),
+    hold.split('\n').slice(0, 6).join(' ')
+  )
+  check('no !important', !css.includes('!important'))
+  check(
+    'reduced motion turns the transition off',
+    /@media \(prefers-reduced-motion: reduce\) \{\s*[^{]*\{\s*transition: none;\s*\}\s*\}/.test(css)
+  )
+
+  // Preference → stylesheet contract.
+  check('duration 0 turns the effect off (no rules injected)', api.buildCss({ ...api.PREF_DEFAULTS, durationMs: 0 }) === '')
+
+  const fadeOnly = api.buildCss({ durationMs: 300, translatePx: 0, easing: 'linear' })
+
+  check(
+    'offset 0 = pure fade: no translate declaration and no translate transition',
+    fadeOnly.includes('transition: opacity 300ms linear;') && !fadeOnly.includes('translate:') && !fadeOnly.includes('translate,')
+  )
+  check('fade-only hold rule still blanks the transcript', /transition: none;\s*opacity: 0;\s*\}/.test(fadeOnly))
+  check('negative offset sinks from above', api.buildCss({ ...api.PREF_DEFAULTS, translatePx: -8 }).includes('translate: 0 -8px;'))
+  check(
+    'easing reaches the transition',
+    api.buildCss({ ...api.PREF_DEFAULTS, easing: 'ease-out' }).includes(
+      'transition: opacity 180ms ease-out, translate 180ms ease-out;'
+    )
+  )
+
+  // Preference coercion: a hand-edited storage record must not poison the CSS.
+  check(
+    'duration clamps to 0..1000 and falls back on garbage',
+    api.clampDuration(-5) === 0 &&
+      api.clampDuration(9999) === 1000 &&
+      api.clampDuration('240') === 240 &&
+      api.clampDuration('abc') === 180 &&
+      api.clampDuration('') === 180
+  )
+  check(
+    'offset clamps to -24..24 and falls back on garbage',
+    api.clampOffset(-99) === -24 &&
+      api.clampOffset(99) === 24 &&
+      api.clampOffset('-4') === -4 &&
+      api.clampOffset('abc') === 6 &&
+      api.clampOffset(null) === 6
+  )
+  check(
+    'easing accepts only the three curves, else falls back to ease',
+    api.normalizeEasing('linear') === 'linear' &&
+      api.normalizeEasing('ease-out') === 'ease-out' &&
+      api.normalizeEasing('steps(4)') === 'ease' &&
+      api.normalizeEasing(undefined) === 'ease'
+  )
+  check(
+    'readPrefsFrom(garbage) yields the defaults',
+    JSON.stringify(api.readPrefsFrom({ durationMs: 'x', translatePx: {}, easing: 'bogus' })) ===
+      JSON.stringify(api.PREF_DEFAULTS) && JSON.stringify(api.readPrefsFrom(null)) === JSON.stringify(api.PREF_DEFAULTS)
+  )
+  check(
+    'easing options in the bundle match the accepted list',
+    api.EASINGS.join(',') === 'ease,ease-out,linear' &&
+      api.EASINGS.every(
+        option =>
+          typeof api.MESSAGES.zh.settings.easing[option] === 'string' &&
+          typeof api.MESSAGES.en.settings.easing[option] === 'string'
+      )
+  )
+
+  // Register contract: settings page, i18n, style injection, save → live CSS, dispose.
+  const plugin = api.plugin
+  const storageData = {}
+  const calls = { i18n: 0, settings: null }
+  const disposers = []
+  const makeCtx = () => ({
+    storage: {
+      get: (key, fallback) => (key in storageData ? storageData[key] : fallback),
+      set: (key, value) => { storageData[key] = value }
+    },
+    i18n: { register: () => { calls.i18n += 1; return () => {} } },
+    registerSettingsPage: page => { calls.settings = page; return () => {} },
+    onDispose: fn => disposers.push(fn)
+  })
+
+  plugin.register(makeCtx())
+
+  check('register keeps the plugin id', plugin.id === 'chat-switch-fade')
+  check('register registers the plugin i18n bundle once', calls.i18n === 1)
+  check(
+    'register contributes Settings ▸ Plugins ▸ Chat switch fade',
+    Boolean(calls.settings) && calls.settings.title === 'Chat switch fade' && typeof calls.settings.render === 'function'
+  )
+  check(
+    'register injects the default stylesheet into a stable <style id>',
+    created.length === 1 && created[0].id === 'chat-switch-fade-css' && created[0].textContent === css
+  )
+
+  // Saving one field lands in storage AND in the live <style>, without wiping the others.
+  api.savePrefs({ durationMs: 320 })
+
+  check(
+    'save lands in storage clamped and re-renders the live stylesheet',
+    storageData[api.PREF_KEY]?.durationMs === 320 &&
+      storageData[api.PREF_KEY]?.translatePx === 6 &&
+      created[0].textContent.includes('transition: opacity 320ms ease, translate 320ms ease;')
+  )
+
+  api.savePrefs({ durationMs: 99999, translatePx: -999, easing: 'bogus' })
+
+  check(
+    'out-of-range and bogus values clamp before they reach the CSS',
+    storageData[api.PREF_KEY]?.durationMs === 1000 &&
+      storageData[api.PREF_KEY]?.translatePx === -24 &&
+      storageData[api.PREF_KEY]?.easing === 'ease' &&
+      created[0].textContent.includes('translate: 0 -24px;')
+  )
+
+  api.savePrefs({ durationMs: 0 })
+
+  check('duration 0 empties the injected stylesheet (stock behaviour)', created[0].textContent === '')
+
+  api.savePrefs(api.PREF_DEFAULTS)
+
+  plugin.register(makeCtx())
+
+  check(
+    'a second register reuses the style element (no stacked duplicates)',
+    created.length === 1 && disposers.length === 2 && created[0].textContent === css
+  )
+
+  disposers[0]()
+
+  check('dispose removes the style element', created[0].removed === true)
+
+  // Document-less host (tests / webapp): settings page + i18n still register, DOM untouched.
+  const noDom = makeInstance(undefined)
+  const noDomCalls = { i18n: 0, settings: null }
+  const noDomDisposers = []
+  let threw = false
+
+  try {
+    noDom.plugin.register({
+      storage: { get: (key, fallback) => fallback, set() {} },
+      i18n: { register: () => { noDomCalls.i18n += 1; return () => {} } },
+      registerSettingsPage: page => { noDomCalls.settings = page; return () => {} },
+      onDispose: fn => noDomDisposers.push(fn)
+    })
+  } catch {
+    threw = true
+  }
+
+  check(
+    'document-less host returns before touching the DOM (settings + i18n still registered)',
+    !threw && noDomDisposers.length === 0 && Boolean(noDomCalls.settings) && noDomCalls.i18n === 1
+  )
 }
 
 // ── run ──────────────────────────────────────────────────────────────────────
@@ -1624,9 +2378,18 @@ if (targets.includes('bubble-layout')) {
   bubbleLayoutChecks()
 }
 
+if (targets.includes('sidebar-toolkit')) {
+  sidebarToolkitChecks()
+}
+
+if (targets.includes('chat-switch-fade')) {
+  chatSwitchFadeChecks()
+}
+
 if (targets.includes('git-ops')) {
   await gitopsChipChecks()
   await gitopsBranchMenuChecks()
+  await gitopsRemoteBranchMenuChecks()
   gitopsCopyChecks()
   await gitopsBrowserChecks()
   await gitopsPaneLoopChecks()

@@ -1,0 +1,347 @@
+/**
+ * chat-switch-fade — fade the transcript in when switching conversations.
+ *
+ * Core marks the chat surface with `data-session-switching` while it places a
+ * switched transcript: from the load frame until the rows are on screen and the
+ * restored scroll position has settled (components/assistant-ui/thread/
+ * session-switching.ts — "the supported hook for styling a chat switch").
+ * Portal CSS only HIDES the viewport for that window (redesign.css) and the new
+ * transcript snaps in on release; the classic shell does not mask at all.
+ *
+ * This plugin lets the same window hold the transcript blank and animates the
+ * release: opacity 0 -> 1 with a translate rise, both driven by preferences
+ * (Settings ▸ Plugins ▸ Chat switch fade, per profile via ctx.storage):
+ *   durationMs   180   0–1000  0 = off (returns the stock snap, no rules injected)
+ *   translatePx     6   -24–24  positive rises from below, negative sinks from above, 0 = pure fade
+ *   easing       ease   ease | ease-out | linear
+ * While the marker is set the transition is OFF, so the hide is instant (as
+ * stock) and the fade always plays from 0 no matter how short the hold was (a
+ * switch can settle in a few frames). The portal's `visibility: hidden` needs
+ * no override — it flips back to visible on release while opacity is still 0,
+ * so the fade starts from a blank column. The transcript spinner is a sibling
+ * of the viewport and stays visible.
+ *
+ * No core edit. Disable the plugin to restore the stock snap.
+ *
+ * Plain ESM; only react / react/jsx-runtime / @hermes/plugin-sdk resolve.
+ */
+
+import { useState } from 'react'
+import { jsx, jsxs } from 'react/jsx-runtime'
+import {
+  atom,
+  Button,
+  host,
+  Input,
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+  usePluginI18n,
+  useValue
+} from '@hermes/plugin-sdk'
+
+const ID = 'chat-switch-fade'
+
+/** Stable element id: renaming it strands the old <style> in the document. */
+const STYLE_ID = 'chat-switch-fade-css'
+
+/** The transcript scroller, excluding the HUD band (core excludes it too). */
+const VIEWPORT = "[data-chat-surface] [data-slot='aui_thread-viewport']:not([data-hud-shell] *)"
+const SWITCHING =
+  "[data-chat-surface][data-session-switching] [data-slot='aui_thread-viewport']:not([data-hud-shell] *)"
+
+// ── i18n ─────────────────────────────────────────────────────────────────
+// Strings live in this plugin's own bundles; the app's active locale picks one.
+
+const MESSAGES = {
+  zh: {
+    settings: {
+      intro: '按配置（profile）保存，保存后立即生效；恢复默认可随时退回。',
+      durationLabel: '淡入时长（ms）',
+      durationHint: '0–1000；0 = 关闭淡入，退回原生的直接切换。',
+      offsetLabel: '起始位移（px）',
+      offsetHint: '−24–24；正数从下方上浮，负数从上方下沉，0 = 只淡入不动。',
+      easingLabel: '缓动曲线',
+      easingHint: '淡入从 0 到 1 的速度曲线；ease-out 起手最快，linear 匀速。',
+      reducedMotionHint: '系统开启「减少动效」时始终不加过渡，不受以上设置影响。',
+      easing: { ease: 'ease（先快后慢）', 'ease-out': 'ease-out（起手最快）', linear: 'linear（匀速）' }
+    },
+    button: { save: '保存', reset: '恢复默认' },
+    toast: { saved: '已保存' }
+  },
+  en: {
+    settings: {
+      intro: 'Saved per profile and applied immediately; Reset restores the defaults.',
+      durationLabel: 'Fade duration (ms)',
+      durationHint: '0–1000; 0 turns the fade off and restores the stock snap.',
+      offsetLabel: 'Start offset (px)',
+      offsetHint: '−24–24; positive rises from below, negative sinks from above, 0 = pure fade.',
+      easingLabel: 'Easing curve',
+      easingHint: 'How the fade goes 0 → 1; ease-out starts fastest, linear is constant.',
+      reducedMotionHint: 'Reduced motion always disables the transition, whatever is set above.',
+      easing: { ease: 'ease (slow finish)', 'ease-out': 'ease-out (fast start)', linear: 'linear (constant)' }
+    },
+    button: { save: 'Save', reset: 'Reset' },
+    toast: { saved: 'Saved' }
+  }
+}
+
+// ── preferences (ctx.storage) ────────────────────────────────────────────
+// Read through a COERCING reader: a hand-edited or half-written record must
+// not poison the stylesheet. Read and write both clamp to range.
+
+const PREF_KEY = 'prefs'
+const PREF_DEFAULTS = { durationMs: 180, translatePx: 6, easing: 'ease' }
+const DURATION_MAX_MS = 1000
+const OFFSET_MAX_PX = 24
+const EASINGS = ['ease', 'ease-out', 'linear']
+
+function clampInt(value, min, max, fallback) {
+  // '' / null / false are not "0": Number() turns them into a finite zero, so a
+  // cleared input would silently persist 0 instead of falling back to the default.
+  const numeric = typeof value === 'number' || (typeof value === 'string' && value.trim() !== '')
+  const n = numeric ? Math.round(Number(value)) : NaN
+
+  return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback
+}
+
+const clampDuration = value => clampInt(value, 0, DURATION_MAX_MS, PREF_DEFAULTS.durationMs)
+const clampOffset = value => clampInt(value, -OFFSET_MAX_PX, OFFSET_MAX_PX, PREF_DEFAULTS.translatePx)
+const normalizeEasing = value => (EASINGS.includes(value) ? value : PREF_DEFAULTS.easing)
+
+let store = null
+
+function readPrefsFrom(raw) {
+  const source = raw && typeof raw === 'object' ? raw : {}
+
+  return {
+    durationMs: clampDuration(source.durationMs),
+    translatePx: clampOffset(source.translatePx),
+    easing: normalizeEasing(source.easing)
+  }
+}
+
+function readPrefs() {
+  let raw = {}
+
+  try {
+    raw = (store && store.get(PREF_KEY, {})) || {}
+  } catch (error) {
+    console.warn('[chat-switch-fade] prefs', error instanceof Error ? error.message : error)
+  }
+
+  return readPrefsFrom(raw)
+}
+
+/** Persist, normalised on the way IN as well as on the way out. Merges over the
+ *  STORED record (not the atom snapshot) so a caller that saves one field never
+ *  wipes another. */
+function savePrefs(next) {
+  const patch = next && typeof next === 'object' ? next : {}
+  const clean = readPrefsFrom({ ...readPrefs(), ...patch })
+
+  try {
+    if (store) {
+      store.set(PREF_KEY, clean)
+    }
+  } catch (error) {
+    console.warn('[chat-switch-fade] prefs save', error instanceof Error ? error.message : error)
+  }
+
+  // The atom is what the running instance reads (the stylesheet subscription
+  // and the settings page), so a saved record has to land in it too.
+  $prefs.set(clean)
+
+  return clean
+}
+
+const $prefs = atom(PREF_DEFAULTS)
+
+const prefs = () => $prefs.get()
+
+/**
+ * The stylesheet for one preference record. durationMs = 0 returns '' — the
+ * plugin injects no rules and the app behaves exactly as stock.
+ */
+function buildCss(p) {
+  const duration = clampDuration(p && p.durationMs)
+  const offset = clampOffset(p && p.translatePx)
+  const easing = normalizeEasing(p && p.easing)
+
+  if (duration === 0) {
+    return ''
+  }
+
+  const motion =
+    offset === 0
+      ? `opacity ${duration}ms ${easing}`
+      : `opacity ${duration}ms ${easing}, translate ${duration}ms ${easing}`
+
+  const lines = [
+    '/* the release of a chat switch: the transcript was blank, fade it in */',
+    `${VIEWPORT} {`,
+    `  transition: ${motion};`,
+    '}',
+    '/* held only while core is placing the transcript — no transition here, so the hide is instant',
+    '   and the fade starts at 0 on release however short the hold was */',
+    `${SWITCHING} {`,
+    '  transition: none;',
+    '  opacity: 0;'
+  ]
+
+  if (offset !== 0) {
+    lines.push(`  translate: 0 ${offset}px;`)
+  }
+
+  lines.push(
+    '}',
+    '@media (prefers-reduced-motion: reduce) {',
+    `  ${VIEWPORT} {`,
+    '    transition: none;',
+    '  }',
+    '}'
+  )
+
+  return lines.join('\n')
+}
+
+// ── settings page ─────────────────────────────────────────────────────────
+// A local draft that is written on Save, not per keystroke: a half-typed number
+// would otherwise land in the live stylesheet on every character.
+
+const MUTED = { color: 'var(--ui-text-tertiary)' }
+
+function SettingsPage() {
+  const t = usePluginI18n(ID)
+  const saved = useValue($prefs)
+  const [draft, setDraft] = useState(saved)
+  const set = key => event => setDraft(previous => ({ ...previous, [key]: event.target.value }))
+
+  const numberField = (key, label, hint, min, max) =>
+    jsxs('label', {
+      className: 'flex flex-col gap-1',
+      children: [
+        jsx('span', { className: 'text-xs font-medium', children: label }),
+        jsx(Input, { type: 'number', min, max, step: 1, value: draft[key], onChange: set(key) }),
+        jsx('span', { className: 'text-xs', style: MUTED, children: hint })
+      ]
+    })
+
+  return jsxs('div', {
+    className: 'flex flex-col gap-3 text-sm',
+    children: [
+      jsx('div', { className: 'text-xs', style: MUTED, children: t('settings.intro') }),
+      numberField(
+        'durationMs',
+        t('settings.durationLabel'),
+        t('settings.durationHint'),
+        0,
+        DURATION_MAX_MS
+      ),
+      numberField(
+        'translatePx',
+        t('settings.offsetLabel'),
+        t('settings.offsetHint'),
+        -OFFSET_MAX_PX,
+        OFFSET_MAX_PX
+      ),
+      jsxs('label', {
+        className: 'flex flex-col gap-1',
+        children: [
+          jsx('span', { className: 'text-xs font-medium', children: t('settings.easingLabel') }),
+          jsxs(Select, {
+            value: normalizeEasing(draft.easing),
+            onValueChange: value => setDraft(previous => ({ ...previous, easing: value })),
+            children: [
+              jsx(SelectTrigger, { style: { width: '14rem' }, children: jsx(SelectValue, {}) }),
+              jsx(SelectContent, {
+                children: EASINGS.map(option =>
+                  jsx(SelectItem, { value: option, children: t(`settings.easing.${option}`) }, option)
+                )
+              })
+            ]
+          }),
+          jsx('span', { className: 'text-xs', style: MUTED, children: t('settings.easingHint') })
+        ]
+      }),
+      jsx('div', { className: 'text-xs', style: MUTED, children: t('settings.reducedMotionHint') }),
+      jsxs('div', {
+        className: 'flex gap-2 pt-1',
+        children: [
+          jsx(Button, {
+            size: 'sm',
+            onClick: () => {
+              setDraft(savePrefs(draft))
+              host.notify({ kind: 'success', message: t('toast.saved') })
+            },
+            children: t('button.save')
+          }),
+          jsx(Button, {
+            size: 'sm',
+            variant: 'secondary',
+            onClick: () => setDraft(savePrefs(PREF_DEFAULTS)),
+            children: t('button.reset')
+          })
+        ]
+      })
+    ]
+  })
+}
+
+export default {
+  id: ID,
+  name: 'Chat switch fade',
+  register(ctx) {
+    store = ctx.storage
+    $prefs.set(readPrefs())
+
+    if (ctx.i18n && typeof ctx.i18n.register === 'function') {
+      ctx.i18n.register(MESSAGES)
+    }
+
+    if (typeof ctx.registerSettingsPage === 'function') {
+      ctx.registerSettingsPage({
+        id: 'prefs',
+        // A product name in both bundles, so the rail label stays literal.
+        title: 'Chat switch fade',
+        icon: 'pulse',
+        order: 74,
+        render: () => jsx(SettingsPage, {})
+      })
+    }
+
+    if (typeof document === 'undefined') {
+      return
+    }
+
+    // One element id, content rewritten on every register() and every save: a
+    // hot reload replaces the rule set in place instead of stacking a second
+    // <style>.
+    let style = document.getElementById(STYLE_ID)
+
+    if (!style) {
+      style = document.createElement('style')
+      style.id = STYLE_ID
+      document.head.appendChild(style)
+    }
+
+    // The subscription fires IMMEDIATELY (nanostores), so it writes the first
+    // paint too and every save lands in the live stylesheet without a reload.
+    const unsubscribe = $prefs.subscribe(() => {
+      style.textContent = buildCss(prefs())
+    })
+
+    // A <style> is not a registered contribution: disabling or unloading the
+    // plugin would leave it applied until the window reloads. The runtime
+    // loader disposes the previous incarnation BEFORE register() on a reload,
+    // so the next register() creates the element again.
+    if (typeof ctx.onDispose === 'function') {
+      ctx.onDispose(() => {
+        unsubscribe()
+        style.remove()
+      })
+    }
+  }
+}

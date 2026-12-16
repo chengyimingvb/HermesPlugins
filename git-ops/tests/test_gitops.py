@@ -225,6 +225,87 @@ class GitOpsTests(unittest.TestCase):
             gitops.switch_branch(".", "main", str(self.fx.work))
             run("update-ref", "-d", "refs/heads/-f", cwd=self.fx.work, env=self.fx.env)
 
+    def test_remote_branches_list_remote_refs_and_skip_the_symbolic_head(self):
+        """refs/remotes 列远程分支：origin/HEAD 是符号别名不列；当前上游被标记；
+        没有本地同名分支就不编造 drift。"""
+        run("push", "origin", "HEAD:refs/heads/remote-probe", cwd=self.fx.work, env=self.fx.env)
+        try:
+            run("fetch", "origin", cwd=self.fx.work, env=self.fx.env)
+            listing = gitops.remote_branches(".", str(self.fx.work))
+            names = [b["name"] for b in listing["branches"]]
+            self.assertIn("origin/main", names)
+            self.assertIn("origin/remote-probe", names)
+            self.assertNotIn("origin/HEAD", names)
+            self.assertEqual(listing["current"], "origin/main")
+            main = next(b for b in listing["branches"] if b["name"] == "origin/main")
+            self.assertTrue(main["local"])
+            self.assertTrue(main["current"])
+            self.assertEqual(main["remote"], "origin")
+            self.assertEqual(main["branch"], "main")
+            probe = next(b for b in listing["branches"] if b["name"] == "origin/remote-probe")
+            self.assertFalse(probe["local"])
+            self.assertFalse(probe["current"])
+            self.assertIsNone(probe["ahead"])
+            self.assertIsNone(probe["behind"])
+        finally:
+            run("push", "origin", "--delete", "remote-probe", cwd=self.fx.work, env=self.fx.env)
+            run("fetch", "--prune", "origin", cwd=self.fx.work, env=self.fx.env)
+
+    def test_remote_branches_split_a_remote_name_that_contains_a_slash(self):
+        """远端名本身可以带 `/`：按最长的已配置远端前缀切，不能按第一个 `/` 猜。"""
+        repo = self.fx.root / "remote-slash-probe"
+        run("init", "-b", "main", str(repo), env=self.fx.env)
+        self.fx.write(repo, "f.txt", "x\n")
+        run("add", "f.txt", cwd=repo, env=self.fx.env)
+        run("commit", "-m", "feat: seed", cwd=repo, env=self.fx.env)
+        run("remote", "add", "foo/bar", str(self.fx.origin), cwd=repo, env=self.fx.env)
+        sha = run("rev-parse", "HEAD", cwd=repo, env=self.fx.env).stdout.strip()
+        run("update-ref", "refs/remotes/foo/bar/x", sha, cwd=repo, env=self.fx.env)
+        listing = gitops.remote_branches(".", str(repo))
+        row = next(b for b in listing["branches"] if b["name"] == "foo/bar/x")
+        self.assertEqual(row["remote"], "foo/bar")
+        self.assertEqual(row["branch"], "x")
+
+    def test_switch_remote_branch_creates_a_tracking_branch_then_reuses_the_local_twin(self):
+        """本地无同名分支 → 建跟踪分支并切过去（created）；已有同名分支 → 原样切过去不 reset。"""
+        run("push", "origin", "HEAD:refs/heads/remote-switch", cwd=self.fx.work, env=self.fx.env)
+        try:
+            run("fetch", "origin", cwd=self.fx.work, env=self.fx.env)
+            out = gitops.switch_remote_branch(".", "origin/remote-switch", str(self.fx.work))
+            self.assertEqual(out["branch"], "remote-switch")
+            self.assertEqual(out["remote"], "origin/remote-switch")
+            self.assertEqual(out["previous"], "main")
+            self.assertTrue(out["created"])
+            local = next(b for b in gitops.branches(".", str(self.fx.work))["branches"]
+                         if b["name"] == "remote-switch")
+            self.assertEqual(local["upstream"], "origin/remote-switch")
+            # A local commit on the new branch survives picking the same remote ref again:
+            # `created=False` must mean `git switch --`, never a reset back to the remote ref.
+            self.fx.write(self.fx.work, "remote-probe.txt", "x\n")
+            run("add", "remote-probe.txt", cwd=self.fx.work, env=self.fx.env)
+            run("commit", "-m", "feat: local twin work", cwd=self.fx.work, env=self.fx.env)
+            local_head = run("rev-parse", "HEAD", cwd=self.fx.work, env=self.fx.env).stdout.strip()
+            gitops.switch_branch(".", "main", str(self.fx.work))
+            again = gitops.switch_remote_branch(".", "origin/remote-switch", str(self.fx.work))
+            self.assertFalse(again["created"])
+            self.assertEqual(again["branch"], "remote-switch")
+            self.assertEqual(again["head"], local_head[:7])
+            self.assertEqual(run("rev-parse", "HEAD", cwd=self.fx.work, env=self.fx.env).stdout.strip(),
+                             local_head)
+            self.assertTrue((self.fx.work / "remote-probe.txt").exists())
+        finally:
+            gitops.switch_branch(".", "main", str(self.fx.work))
+            run("branch", "-D", "remote-switch", cwd=self.fx.work, env=self.fx.env)
+            run("push", "origin", "--delete", "remote-switch", cwd=self.fx.work, env=self.fx.env)
+            run("fetch", "--prune", "origin", cwd=self.fx.work, env=self.fx.env)
+
+    def test_switch_remote_branch_refuses_a_name_that_is_not_a_remote_branch(self):
+        """名字先对着远程分支表校验：本地分支名、`origin` 本身或任何垃圾都不能送进 git。"""
+        for bad in ["nope", "origin", "--orphan", "", "main", 5]:
+            with self.assertRaises(gitops.GitOpsError):
+                gitops.switch_remote_branch(".", bad, str(self.fx.work))
+        self.assertEqual(gitops.status(".", str(self.fx.work))["branch"], "main")
+
     def test_branches_names_a_branch_that_shares_its_name_with_a_tag(self):
         """同名 tag 存在时 %(refname:short) 会答 heads/main，必须用完整的分支名。"""
         repo = self.fx.root / "refname-probe"
