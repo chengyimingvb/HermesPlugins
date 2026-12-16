@@ -130,7 +130,10 @@ function normalizeColor(value) {
 }
 
 const clampPercent = (value, fallback) => {
-  const n = Math.round(Number(value))
+  // '' / null / false are not "0": Number() turns them into a finite zero, so a
+  // cleared input would silently persist 0 instead of falling back to the default.
+  const numeric = typeof value === 'number' || (typeof value === 'string' && value.trim() !== '')
+  const n = numeric ? Math.round(Number(value)) : NaN
 
   return Number.isFinite(n) ? Math.min(STRENGTH_MAX, Math.max(STRENGTH_MIN, n)) : fallback
 }
@@ -246,7 +249,8 @@ const buildCss = p => {
     '  align-self: stretch;',
     '}',
     '/* bubble surface + metrics: the classic shell bubble, un-overriding redesign.css */',
-    `${SCOPE} .composer-human-message${NOT_HUD} {`,
+    '/* (an inline edit bubble is core\'s own state and keeps its core styling) */',
+    `${SCOPE} .composer-human-message${NOT_HUD}:not([data-slot='aui_edit-composer-root'] *) {`,
     '  border-radius: calc(var(--radius-scalar) * 1rem);',
     '  padding: 0.5rem 2.25rem 0.5rem 0.75rem;',
     `  background-color: ${fill};`,
@@ -255,7 +259,7 @@ const buildCss = p => {
     '  line-height: 1.5;',
     '  text-align: left;',
     '}',
-    `${SCOPE} .composer-human-message${NOT_HUD}:hover {`,
+    `${SCOPE} .composer-human-message${NOT_HUD}:not([data-slot='aui_edit-composer-root'] *):hover {`,
     '  border-color: var(--ui-stroke-secondary);',
     '}',
     '/* the assistant body stays left-aligned too (explicit, not inherited) */',

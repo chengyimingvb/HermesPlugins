@@ -2272,7 +2272,10 @@ export default {
       // 'Git' is a product name in both bundles, so the registration-time title stays literal.
       title: 'Git',
       order: 60,
-      data: { placement: 'right', width: '380px' },
+      // uncloseable: PaneChrome takes the tab's close verb (✕, middle/⌘-click, Close menu, ⌘W) off
+      // the pane, so the Git tab stays on the right rail. Trade-off: a zone holding an uncloseable
+      // pane cannot be minimized/collapsed (tree-group `minimizable`).
+      data: { placement: 'right', width: '380px', uncloseable: true },
       render: () => jsx(GitPane, {})
     })
 

@@ -80,6 +80,7 @@ node tools/sync-desktop-plugins.mjs bubble-layout --home "C:/Users/admin/AppData
 ## 已知边界
 
 - 只影响 Portal 界面的主对话流；Bot Mode 群聊房间与 HUD 悬浮条保持原样。
+- 行内编辑态气泡（`aui_edit-composer-root` 内的 `.composer-human-message`）保留核心自身样式，不被本插件铺满/换色。
 - 只改视觉样式，DOM 结构不变；仍可选中/复制/编辑气泡。
 
 ## 目录

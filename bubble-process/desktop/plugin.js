@@ -22,7 +22,7 @@
  * node plus a MutationObserver that re-attaches it is the only way without
  * core edits.
  *
- * Data: host.state atoms + gateway events, same latch as turn-indicator (the
+ * Data: host.state atoms + gateway events, same latch (the
  * gateway's `busy` drops between two tool calls; the turn is held by its own
  * live signals and closed after `settleMs` of silence). Only the FOCUSED chat
  * narrates.
@@ -93,7 +93,10 @@ const GAP_MIN_PX = 0
 const GAP_MAX_PX = 48
 
 const clampInt = (value, min, max, fallback) => {
-  const n = Math.round(Number(value))
+  // '' / null / false are not "0": Number() turns them into a finite zero, so a
+  // cleared input would silently persist the lower bound instead of the default.
+  const numeric = typeof value === 'number' || (typeof value === 'string' && value.trim() !== '')
+  const n = numeric ? Math.round(Number(value)) : NaN
 
   return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback
 }
@@ -1220,13 +1223,47 @@ export default {
      *  turn is still open while the card waits, so the line must stay too. */
     const waitingBySession = new Set()
 
-    const pendingKey = event => String(event?.session_id || 'unknown')
+    /** Session a stream event belongs to. An unscoped event (no session_id)
+     *  follows core's pin: the session that received this stream's `message.start`
+     *  (else the focused chat). Pinning keeps a start and its late completion on
+     *  ONE key even when the user switches chats mid-turn — keying by "whoever
+     *  is focused now" would leave the old chat's count stuck at 1. */
+    let unscopedOwner = null
+
+    const pinUnscoped = event => {
+      if (!event?.session_id && !unscopedOwner) {
+        const focused = host.state.focusedSessionId.get()
+        if (focused) {
+          unscopedOwner = String(focused)
+        }
+      }
+    }
+
+    const sessionKey = event => {
+      if (event?.session_id) {
+        return String(event.session_id)
+      }
+
+      pinUnscoped(event)
+
+      return String(unscopedOwner || host.state.focusedSessionId.get() || '')
+    }
+
+    const pendingKey = event => sessionKey(event) || 'unknown'
 
     const bumpPending = (event, delta) => {
+      pinUnscoped(event)
       const key = pendingKey(event)
       const next = (pendingBySession[key] || 0) + delta
 
       pendingBySession[key] = next > 0 ? next : 0
+    }
+
+    const dropWait = event => {
+      const session = sessionKey(event)
+      if (session) {
+        waitingBySession.delete(session)
+      }
     }
 
     const resetPending = session => {
@@ -1313,7 +1350,11 @@ export default {
       }
 
       stopTurn()
-      resetPending()
+      // Only THIS chat's bookkeeping ends with its turn: other panes' counts
+      // and wait flags must survive a focused turn's close. No focused chat
+      // means no bookkeeping of ours to end (resetPending() would wipe ALL).
+      const focused = host.state.focusedSessionId.get()
+      if (focused) resetPending(focused)
     }
 
     /** Open (or keep open) the turn; `close()` ends it. */
@@ -1388,9 +1429,7 @@ export default {
 
         // Any real turn activity means the user is no longer the one being
         // waited on.
-        if (event?.session_id) {
-          waitingBySession.delete(String(event.session_id))
-        }
+        dropWait(event)
 
         live()
         handler?.(event)
@@ -1405,8 +1444,9 @@ export default {
           return
         }
 
-        if (event?.session_id) {
-          waitingBySession.add(String(event.session_id))
+        const session = sessionKey(event)
+        if (session) {
+          waitingBySession.add(session)
         }
 
         live()
@@ -1421,9 +1461,7 @@ export default {
       bumpPending(event, 1)
 
       if (isMine(event)) {
-        if (event?.session_id) {
-          waitingBySession.delete(String(event.session_id))
-        }
+        dropWait(event)
 
         live()
         $step.set($step.get() + 1)
@@ -1448,9 +1486,7 @@ export default {
       bumpPending(event, -1)
 
       if (isMine(event)) {
-        if (event?.session_id) {
-          waitingBySession.delete(String(event.session_id))
-        }
+        dropWait(event)
 
         live()
         $stepSince.set(0)
@@ -1472,12 +1508,15 @@ export default {
 
       setProgress([message, pct != null ? `${pct}%` : ''].filter(Boolean).join(' '))
     })
-    onLive('message.start')
+    onLive('message.start', event => {
+      pinUnscoped(event)
+    })
     onLive('message.interim')
     onLive('message.delta', () => setActivity(zh('生成回复', 'Writing the reply')))
     onLive('thinking.delta', () => setActivity(''))
     onLive('reasoning.delta')
 
+    onWaiting('approval.request', zh('等待批准', 'Waiting for approval'))
     onWaiting('clarify.request', zh('等待你的回复', 'Waiting for your answer'))
     onWaiting('connection.request', zh('等待确认连接', 'Waiting for connection approval'))
     onWaiting('secret.request', zh('等待填写凭据', 'Waiting for a credential'))
@@ -1492,11 +1531,69 @@ export default {
       }
     })
 
+    /** The wait ended without a real activity event (cancel / timeout / another
+     *  viewer answered): drop the wait flag for THAT chat only — never sweep
+     *  every session — so the latch can settle instead of holding the line
+     *  open until the next turn. */
+    const clearWaiting = event => {
+      const session = sessionKey(event)
+
+      if (session) {
+        waitingBySession.delete(session)
+      }
+    }
+
+    ctx.onEvent('request.cancel', event => {
+      if (event.replayed || !isMine(event)) {
+        return
+      }
+
+      clearWaiting(event)
+      setActivity('')
+
+      if ($turn.get()) {
+        live()
+      }
+    })
+
+    for (const type of [
+      'approval.settled',
+      'clarify.settled',
+      'vault.code.expire',
+      'vault.save_login.expire',
+      'vault.unlock.expire'
+    ]) {
+      ctx.onEvent(type, event => {
+        if (event.replayed || !isMine(event)) {
+          return
+        }
+
+        clearWaiting(event)
+        setActivity('')
+
+        if ($turn.get()) {
+          live()
+        }
+      })
+    }
+
     ctx.onEvent('message.complete', event => {
       if (event.replayed || !isMine(event)) {
         return
       }
 
+      // Core seals every open tool part at message.complete (a `tool.complete`
+      // lost to a degraded socket would otherwise pin the latch forever), so
+      // reconcile this chat's in-flight count and wait flag here too.
+      const session = sessionKey(event)
+
+      if (session) {
+        resetPending(session)
+      }
+
+      // The unscoped stream pinned to that chat is over; the next one starts
+      // from a fresh `message.start` pin.
+      unscopedOwner = null
       setActivity('')
     })
 

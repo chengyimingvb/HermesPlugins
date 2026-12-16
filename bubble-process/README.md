@@ -65,9 +65,10 @@ node tools/sync-desktop-plugins.mjs bubble-process
 - **挂载点**：插件自己 `document.createElement` 的行节点，挂到聚焦会话最新 `aui_turn-pair` 内**最新一块有可见内容的** `aui_assistant-message-content` 末尾（`contentHasVisible` 跳过隐藏的工具/思考/状态子节点；空尾气泡不算），没有可见内容时才落到最后一个 content 或 turn-pair 末尾。实测：每次工具调用后核心会新建一个只有工具行的空尾气泡，锚在那里会让行离上一条气泡隔着一个 30px 的 `aui_msg-footer` + 消息间距；锚到上一条真实文字气泡后行就在文字下面。
 - **只藏本轮**：给最新 turn-pair 打 `data-bp-live`，CSS 写成 `[data-bp-live] [data-slot="tool-block"]{display:none!important}` 这类后代选择器；历史回合与其它聊天完全不受影响。
 - **React 重排兜底**：`MutationObserver`（`childList`+`subtree`）看到转录变动时——行节点被卸掉或挂上新的 `aui_turn-pair` / `aui_assistant-message-content`——立即 `paint()`（同一微任务、绘制前重贴）；其余变动 200ms 防抖重贴；线程一瞬不可见时不删行；行自身文字/秒数变化产生的 mutation 被忽略，不会自激。
-- **等待用户也不消失**：`clarify.request` / `connection.request` / `secret.request` / `sudo.request` / `vault.*.request` 记入 `waitingBySession`，`focusedLive()` 保持为真，直到下一次真实活动（tool / message / thinking）才清除；这段时间文案显示「等待你的回复 / 等待确认权限 …」。
+- **等待用户也不消失**：`approval.request` / `clarify.request` / `connection.request` / `secret.request` / `sudo.request` / `vault.*.request` 记入 `waitingBySession`，`focusedLive()` 保持为真，直到下一次真实活动（tool / message / thinking）才清除；`request.cancel` / `approval.settled` / `clarify.settled` / `vault.*.expire` 与 `message.complete` 也会清掉该会话的等待标记并清掉等待文案（被取消或另一端已处理的等待不会把行挂到下一回合）；这段时间文案显示「等待你的回复 / 等待确认权限 / 等待批准 …」。
+- **计数按会话对账**：无 `session_id` 的流事件（核心按 `message.start` 把它钉在发起回合的会话上）用同一个钉住键记账，中途切会话后迟到的 complete 仍扣回原会话，不会把旧会话的计数留成 1；`message.complete` 时按核心同一套「回合已结束」语义清掉该会话的在途工具计数与等待标记（丢失的 `tool.complete` 不会把闩永久钉住）；收尾时只清聚焦会话自己的计数（无聚焦会话时不清任何会话），不动其它会话。
 - **样式放在注入的 `<style>` 里**（不写内联样式），所以核心的 `data-conversation-scaffold` 淡入淡出/悬停提亮、新版 Portal 的 token 与字号缩放都能沿用；节点上只留 `data-bubble-process-line` / `data-conversation-scaffold` / `role=status` / `aria-live`。
-- **无轮询**：回合闩沿用 turn-indicator 的 deadline timer（`armClose`/`close`），行挂载时每秒一次 tick 只改文字；文案来自 `ctx.onEvent` 的 `tool.start` / `tool.complete` / `tool.generating` / `tool.progress` / `message.delta` / `thinking.delta` / `status.update` / `message.complete` 与等待类 `*.request`，丢弃 `replayed`；`tool.start` 记步数、启动 `本步` 计时，`tool.progress` 写进度（`percent` 或 `progress/total` 换算），`tool.complete` 清掉本步计时与进度。
+- **无轮询**：回合闩沿用 deadline timer（`armClose`/`close`），行挂载时每秒一次 tick 只改文字；文案来自 `ctx.onEvent` 的 `tool.start` / `tool.complete` / `tool.generating` / `tool.progress` / `message.delta` / `thinking.delta` / `status.update` / `message.complete` 与等待类 `*.request`，丢弃 `replayed`；`tool.start` 记步数、启动 `本步` 计时，`tool.progress` 写进度（`percent` 或 `progress/total` 换算），`tool.complete` 清掉本步计时与进度。
 - **只认聚焦会话的富状态**：富文案（工具命令、`tool.progress` 百分比、`tool.generating`、等待请求）来自网关事件，只喂聚焦会话；`focusedThread()` 用 `focusedStoredSessionId` 匹配 `[data-session-anchor="session-tile:<stored>"]`，否则落到 `workspace`，再退回旧的非 `data-chat-unfocused` 遍历。
 - **所有在跑的可见分屏**：其它可见 `thread` 用自身 DOM 判断在跑（`[data-message-streaming="true"]`、非 `sr-only` 的 `aui_turn-activity`、`aui_response-loading`、`tool-progress`），自己挂一条行、打 `data-bp-live`、隐藏其过程行；文案/步数/进度/计时从该分屏的 DOM 读取（`data-tool-summary`、`data-slot="tool-title"`、`data-tool-row` 数、`tool-progress`），停跑后同样按 `settleMs` 收回。聚焦会话的主状态行与其它分屏的标记互不清除（`markLive`/`clearLive` 只管聚焦那一个 pair）。
 - **计时**：从本轮第一次 live 起算，`aria-hidden` 的秒数 span 不喂给读屏；根节点 `role="status"` + `aria-live="polite"`，`aria-label` 跟随文案。
@@ -76,7 +77,7 @@ node tools/sync-desktop-plugins.mjs bubble-process
 ## 已知边界
 
 - 只影响桌面端；CLI / 消息平台不受影响。
-- 纯前端 DOM 触达：`hermes plugins validate ./bubble-process` 会带 `app DOM reach` / `app markup selector` 复核提示（与 `turn-indicator` 同级），自装可用，走官方 catalog 前需要 SDK 正路。
+- 纯前端 DOM 触达：`hermes plugins validate ./bubble-process` 会带 `app DOM reach` / `app markup selector` 复核提示，自装可用，走官方 catalog 前需要 SDK 正路。
 - 行节点由插件自己维护，React 极端重排后可能短暂消失，靠 MutationObserver 重贴。
 - 隐藏是视觉层（`display:none`），DOM 仍渲染；要从渲染层去掉需改核心 `message-parts.tsx`。
 
