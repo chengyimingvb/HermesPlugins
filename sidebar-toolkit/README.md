@@ -9,7 +9,7 @@ Hermes 桌面端（Electron）单文件插件：**对话侧边栏**（Sessions �
 | 功能 | 行为 |
 |---|---|
 | Agent 卡片描边修正 | 新版（Portal）侧栏的 Agent 卡片展开时描一圈品牌色描边（核心用 SVG `.portal-agent-outline rect`，颜色 `var(--portal-text-brand)`，强调色为绿色时即绿色）。插件把核心 SVG 描边整体隐藏，改用卡片自带 1px `outline` 只在「折叠按钮报 `aria-expanded="true"`」时画品牌色 60%；因此：展开的卡片显示描边且不再闪（核心重画动画首帧 .6 的问题消失）；收起的卡片无边框；**没有项目/聊天的 Agent**（不可折叠、没有折叠按钮，核心 `open` 恒为 true 一直画 SVG 描边）也无边框 |
-| 项目内旧对话折叠 | 每个 Agent 下的每个项目：**已完成**对话按显示顺序最多直接显示 **5 个**（可配），排在其后且最后活跃时间**超过 1 天**（可配）的才隐藏；其余（未超过数量、或还在天数内）照常显示。**运行中 / 当前选中 / 未发送草稿**永远不隐藏，且不占这 5 个名额（最近活跃的对话始终在屏幕上）。列表末尾出现 `显示更多 (N)`，点开显示全部并变成 `收起`。配置在 **Settings ▸ Plugins ▸ Sidebar toolkit**（按 profile 保存，保存即生效） |
+| 项目内旧对话折叠 | 每个 Agent 下的每个项目：**已完成**对话按显示顺序最多直接显示 **5 个**（可配），排在其后且最后活跃时间**超过 24 小时**（可配）的才隐藏；其余（未超过数量、或还在小时数内）照常显示。**运行中 / 当前选中 / 未发送草稿**永远不隐藏，且不占这 5 个名额（最近活跃的对话始终在屏幕上）。列表末尾出现 `显示更多 (N)`，点开显示全部并变成 `收起`。配置在 **Settings ▸ Plugins ▸ Sidebar toolkit**（按 profile 保存，保存即生效） |
 
 ### 实现要点
 
@@ -37,11 +37,11 @@ Hermes 桌面端（Electron）单文件插件：**对话侧边栏**（Sessions �
   - 行来源：`.portal-project-chats .portal-session-list` 的直接子元素 `.portal-session-item`（或带分支的 `.portal-session-cluster`，整簇一起折叠）。
   - 时间：每行 `[data-slot="session-meta"] time[datetime]`（核心 `SessionRowTrailingMeta` 从 `last_active || started_at` 画，默认 row meta 含 `updated` 就有；没有时间戳的行按「无法判定」放行，不隐藏）。
   - 运行中/未读等状态：行内 `[data-slot="session-status"]` 的 `data-state`（`working` / `background` / `delegating` / `stalled` / `needs-input` 视为进行中，永不隐藏）；当前选中看 `[aria-current="page"]`；草稿看 `[data-provisional="true"]` 或项目草稿占位行 `[data-slot="portal-project-draft-chat"]`。
-  - 判定：纯函数 `planProjectRows(units, now, limit, days)` —— 选中/进行中/草稿不隐藏也不占名额；其余按顺序编号，前 `limit` 个始终显示；编号 ≥ limit 的只有「时间可读且早于 `now - days*24h`」才隐藏。`days = 0` 表示超出的全隐藏。
+  - 判定：纯函数 `planProjectRows(units, now, limit, hours)` —— 选中/进行中/草稿不隐藏也不占名额；其余按顺序编号，前 `limit` 个始终显示；编号 ≥ limit 的只有「时间可读且早于 `now - hours*1h`」才隐藏。`hours = 0` 表示超出的全隐藏。
   - 落盘：被折叠的行打 `data-stk-hidden="true"`，CSS 隐藏（`.portal-project-chats .portal-session-item[data-stk-hidden='true']` 与 `.portal-session-cluster[...]`）；列表后面插一行 `[data-stk-more]`（`portal-session-more-row` + `portal-session-more` 沿用核心样式），`显示更多 (N)` / `收起`，点开按「Agent 标签 + 项目名」记住展开态（内存 Set，重开应用还原）。
-  - 触发：`MutationObserver` 观察 `document.body`（`childList` + `attributes`：`aria-current` / `data-state` / `data-working` / `data-provisional` / `data-open`），只对落在 `.portal-sidebar` 内的记录排 150ms 防抖巡视（正文流式输出不会触发）；每分钟一次 `ctx.setInterval` 复查跨天；设置变更订阅 `$prefs` 立即生效；点击「显示更多」走 `document` 委托监听。
+  - 触发：`MutationObserver` 观察 `document.body`（`childList` + `attributes`：`aria-current` / `data-state` / `data-working` / `data-provisional` / `data-open`），只对落在 `.portal-sidebar` 内的记录排 150ms 防抖巡视（正文流式输出不会触发）；每分钟一次 `ctx.setInterval` 复查跨边界；设置变更订阅 `$prefs` 立即生效；点击「显示更多」走 `document` 委托监听。记录过滤只认「目标已在侧栏内」或「新增节点挂载了侧栏」，**不遍历被移除节点的子树**（切会话会整棵卸下 transcript，逐个 `querySelector` 会卡住点击那一帧）。
   - 清理：`ctx.onDispose` 断开观察器、取消定时器、移除隐藏标记与「显示更多」行、移除 `<style>`。
-- 配置（`ctx.storage`，键 `prefs`）：`limit` 1–50 整数、默认 5；`days` 0–365、默认 1（可小数，如 0.5）。读取与写入都夹范围（`clampLimit` / `clampDays`），脏值回落默认。
+- 配置（`ctx.storage`，键 `prefs`）：`limit` 1–50 整数、默认 5；`hours` 0–8760、默认 24（可小数，如 0.5）。读取与写入都夹范围（`clampLimit` / `clampHours`），脏值回落默认。
 
 ## 已知边界
 

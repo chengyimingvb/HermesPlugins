@@ -9,6 +9,7 @@ Hermes 桌面端（Electron）单文件插件：**切换对话时给对话区的
 | 功能 | 行为 |
 |---|---|
 | 切换对话淡入 | 侧栏点另一个对话（或任何触发会话切换的入口）时：核心在「新转录落位 + 恢复滚动位置」期间给聊天面根节点打 `data-session-switching`，插件让对话滚动区在这段时间保持**空白**（`opacity: 0`，可带起始位移），标记撤掉时淡入（`opacity 0 → 1`，可带位移回正）。原实现（Portal）只是这段窗口 `visibility: hidden`，撤掉时新转录直接跳出。跟随 `prefers-reduced-motion: reduce` 关闭过渡（仍保持切时不露跳位）。 |
+| 新对话不参与淡入 | 点「新对话」时核心也会打 `data-session-switching`（清空旧会话那一帧，路由 `/` 还没提交），但那是一个没有转录可淡入的草稿：插件给该聊天面打 `data-csf-skip`，隐藏与淡入规则都跳过它，切过去保持原生瞬时。标记撤掉或路由不再是草稿时撤掉该标记。 |
 
 ### 设置（Settings ▸ Plugins ▸ Chat switch fade）
 
@@ -46,6 +47,11 @@ Hermes 桌面端（Electron）单文件插件：**切换对话时给对话区的
   ```
 
   `translatePx = 0` 时不输出 `translate` 声明、过渡只列 `opacity`；`durationMs = 0` 时整个 `<style>` 内容为空。
+- **新对话草稿不淡入**：点「新对话」时 `startFreshSessionDraft` 先清空 `activeSessionId`/`messages`（同一批紧急更新），`navigate('/')` 走 `startTransition`，
+  于是有一帧是「路由还是旧会话 + 无 runtime + 消息为空」→ 核心 `isRouteSessionMismatch` 为 true → 打上 `data-session-switching`。
+  但 HashRouter 已先把 `location.hash` 写成 `#/`，插件用 `MutationObserver`（`attributeFilter: ['data-session-switching']`，
+  回调是同一 commit 的微任务，落在这一帧绘制前）读路由是 `/` 就给聊天面打 `data-csf-skip`，隐藏规则带 `:not([data-csf-skip])` 跳过它（不隐藏则 `opacity` 不变，淡入也不会发生）；
+  标记撤掉或路由不再是草稿时移除该标记。省掉草稿上「空白等待 + 180ms 淡入」的 ~180ms 观感延迟。
 - **切中态 `transition: none` 是关键**：切换落位通常只有几帧（30–80ms），若隐藏也走过渡，
   淡出根本来不及归零，撤标记后 `opacity` 从 0.7 之类的位置弹回，淡入几乎看不见。
   关掉切中过渡 = 隐藏瞬时（与原生一致），撤标记那一帧起从 0 开始完整淡入，与持有时间无关。

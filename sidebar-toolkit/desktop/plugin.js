@@ -24,8 +24,8 @@
  *
  * 2. Project chat fold: inside each Agent card, every project shows at most
  *    `limit` (default 5) completed conversations; a completed conversation
- *    past that rank folds once its last activity is older than `days`
- *    (default 1) days. Running chats, the selected chat and unsent drafts
+ *    past that rank folds once its last activity is older than `hours`
+ *    (default 24) hours. Running chats, the selected chat and unsent drafts
  *    are never hidden and do not take one of the `limit` slots — so the
  *    most recently active chat is always on screen. A `Show more (N)` row
  *    after the project's chats reveals the folded ones, `Show less` folds
@@ -111,8 +111,8 @@ const MESSAGES = {
       intro: '按配置（profile）保存，保存后立即生效。控制每个 Agent 下每个项目直接显示多少个较早的对话。',
       limitLabel: '最多显示（已完成对话数）',
       limitHint: '每个项目直接显示的已完成对话数量上限，默认 5。正在运行、当前选中和未发送的对话始终显示，不占名额。',
-      daysLabel: '隐藏超过多少天的对话（天）',
-      daysHint: '超出上面数量的对话，只有最后活跃时间早于该天数的才隐藏，默认 1 天；填 0 = 超出的全部隐藏。',
+      hoursLabel: '隐藏超过多少小时的对话（小时）',
+      hoursHint: '超出上面数量的对话，只有最后活跃时间早于该小时数的才隐藏，默认 24 小时；填 0 = 超出的全部隐藏。',
       windowedHint: '加载超过 60 条对话的项目（虚拟列表）暂不折叠，保持原样显示。'
     },
     button: { save: '保存', reset: '恢复默认' },
@@ -125,8 +125,8 @@ const MESSAGES = {
       intro: 'Saved per profile and applied immediately. Controls how many older chats each project under an agent shows directly.',
       limitLabel: 'Show at most (completed chats)',
       limitHint: 'How many completed chats a project shows directly; default 5. Running, selected and unsent chats always show and take no slot.',
-      daysLabel: 'Hide chats older than (days)',
-      daysHint: 'Past the limit above, only chats whose last activity is older than this many days fold; default 1. 0 = fold everything past the limit.',
+      hoursLabel: 'Hide chats older than (hours)',
+      hoursHint: 'Past the limit above, only chats whose last activity is older than this many hours fold; default 24. 0 = fold everything past the limit.',
       windowedHint: 'Projects with more than 60 loaded chats (windowed list) are left unfolded.'
     },
     button: { save: 'Save', reset: 'Reset' },
@@ -169,12 +169,12 @@ function translate(key, ...args) {
 // sweep. Both fields clamp to their range on read and on write.
 
 const PREF_KEY = 'prefs'
-const PREF_DEFAULTS = { days: 1, limit: 5 }
+const PREF_DEFAULTS = { hours: 24, limit: 5 }
 const LIMIT_MIN = 1
 const LIMIT_MAX = 50
-const DAYS_MIN = 0
-const DAYS_MAX = 365
-const DAY_MS = 86_400_000
+const HOURS_MIN = 0
+const HOURS_MAX = 8760
+const HOUR_MS = 3_600_000
 
 function clampLimit(value) {
   const numeric = typeof value === 'number' || (typeof value === 'string' && value.trim() !== '')
@@ -183,15 +183,15 @@ function clampLimit(value) {
   return Number.isFinite(n) ? Math.min(LIMIT_MAX, Math.max(LIMIT_MIN, n)) : PREF_DEFAULTS.limit
 }
 
-function clampDays(value) {
+function clampHours(value) {
   const numeric = typeof value === 'number' || (typeof value === 'string' && value.trim() !== '')
   const n = numeric ? Number(value) : NaN
 
   if (!Number.isFinite(n)) {
-    return PREF_DEFAULTS.days
+    return PREF_DEFAULTS.hours
   }
 
-  const clamped = Math.min(DAYS_MAX, Math.max(DAYS_MIN, n))
+  const clamped = Math.min(HOURS_MAX, Math.max(HOURS_MIN, n))
 
   return Math.round(clamped * 100) / 100
 }
@@ -201,7 +201,7 @@ let store = null
 function readPrefsFrom(raw) {
   const source = raw && typeof raw === 'object' ? raw : {}
 
-  return { days: clampDays(source.days), limit: clampLimit(source.limit) }
+  return { hours: clampHours(source.hours), limit: clampLimit(source.limit) }
 }
 
 function readPrefs() {
@@ -243,13 +243,13 @@ const $prefs = atom(PREF_DEFAULTS)
 // A row the user owns (selected), a row still working (live) or an unsent
 // draft never folds and never takes one of the `limit` completed slots.
 // Among the completed rows the first `limit` always stay; past that a row
-// folds only when its last activity is older than `days` (unknown time fails
+// folds only when its last activity is older than `hours` (unknown time fails
 // open — a row with no readable timestamp is never hidden).
 
 const LIVE_STATES = new Set(['background', 'delegating', 'needs-input', 'stalled', 'working'])
 
-function planProjectRows(units, now, limit, days) {
-  const cutoff = now - days * DAY_MS
+function planProjectRows(units, now, limit, hours) {
+  const cutoff = now - hours * HOUR_MS
   const hidden = []
   let completed = 0
   let hiddenCount = 0
@@ -419,7 +419,7 @@ function sweepProject(chats, prefs, now, blocked) {
 
   const key = projectKey(chats)
   const expanded = expandedProjects.has(key)
-  const plan = planProjectRows(units.map(readUnit), now, prefs.limit, prefs.days)
+  const plan = planProjectRows(units.map(readUnit), now, prefs.limit, prefs.hours)
 
   if (expanded && plan.hiddenCount === 0) {
     expandedProjects.delete(key)
@@ -483,7 +483,7 @@ function SettingsPage() {
     children: [
       jsx('div', { className: 'text-xs', style: MUTED, children: t('settings.intro') }),
       numberField('limit', t('settings.limitLabel'), t('settings.limitHint'), LIMIT_MIN, LIMIT_MAX, 1),
-      numberField('days', t('settings.daysLabel'), t('settings.daysHint'), DAYS_MIN, DAYS_MAX, 1),
+      numberField('hours', t('settings.hoursLabel'), t('settings.hoursHint'), HOURS_MIN, HOURS_MAX, 1),
       jsx('div', { className: 'text-xs', style: MUTED, children: t('settings.windowedHint') }),
       jsxs('div', {
         className: 'flex gap-2 pt-1',
@@ -700,16 +700,16 @@ function touchesSidebar(record) {
     return true
   }
 
-  for (const node of [...record.addedNodes, ...record.removedNodes]) {
+  // Anything the record's target is not already inside can only bring the
+  // sidebar in by MOUNTING it. Removed nodes are never walked: a chat switch
+  // detaches the whole transcript subtree (thousands of nodes) in one commit,
+  // and `querySelector` over each removed node froze that click frame.
+  for (const node of record.addedNodes) {
     if (node.nodeType !== 1) {
       continue
     }
 
-    if (
-      node.matches('.portal-sidebar') ||
-      (node.querySelector && node.querySelector('.portal-sidebar')) ||
-      (node.closest && node.closest('.portal-sidebar'))
-    ) {
+    if (node.matches('.portal-sidebar') || (node.querySelector && node.querySelector('.portal-sidebar'))) {
       return true
     }
   }

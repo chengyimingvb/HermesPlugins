@@ -49,8 +49,16 @@ const STYLE_ID = 'chat-switch-fade-css'
 
 /** The transcript scroller, excluding the HUD band (core excludes it too). */
 const VIEWPORT = "[data-chat-surface] [data-slot='aui_thread-viewport']:not([data-hud-shell] *)"
-const SWITCHING =
-  "[data-chat-surface][data-session-switching] [data-slot='aui_thread-viewport']:not([data-hud-shell] *)"
+
+/**
+ * Stamped on a surface whose switch lands on a new-chat draft (route `/`).
+ * A draft has no transcript to fade in: holding it blank and then fading it in
+ * only makes the New chat click read slower. The stamp keeps the hold/fade rule
+ * off that surface; it is set the frame the route becomes a draft, so nothing
+ * is ever hidden for it.
+ */
+const SKIP_ATTR = 'data-csf-skip'
+const SWITCHING = `[data-chat-surface][data-session-switching]:not([${SKIP_ATTR}]) [data-slot='aui_thread-viewport']:not([data-hud-shell] *)`
 
 // ── i18n ─────────────────────────────────────────────────────────────────
 // Strings live in this plugin's own bundles; the app's active locale picks one.
@@ -290,6 +298,38 @@ function SettingsPage() {
   })
 }
 
+// ── new-chat skip ─────────────────────────────────────────────────────────
+// The core marks a chat switch from the frame it clears the old session, which
+// on a New chat click is a frame BEFORE React commits the `/` route (HashRouter
+// navigates in a transition; the hash itself is written first). That marker is
+// what used to hide the landing and fade it in. Stamp the surface for a draft
+// route so the hold/fade rule skips it.
+
+/** The route core keeps a new-chat draft on (`NEW_CHAT_ROUTE = '/'`). */
+function onNewChatRoute() {
+  if (typeof window === 'undefined' || !window.location) {
+    return false
+  }
+
+  const { hash, pathname } = window.location
+  const raw = hash && hash !== '#' ? hash.replace(/^#/, '') : pathname || ''
+  const path = (raw.split(/[?#]/)[0] || '/').replace(/\/+$/, '') || '/'
+
+  return path === '/'
+}
+
+function syncSkipStamp(surface) {
+  if (!surface || surface.nodeType !== 1 || typeof surface.hasAttribute !== 'function') {
+    return
+  }
+
+  if (surface.hasAttribute('data-session-switching') && onNewChatRoute()) {
+    surface.setAttribute(SKIP_ATTR, '')
+  } else if (surface.hasAttribute(SKIP_ATTR)) {
+    surface.removeAttribute(SKIP_ATTR)
+  }
+}
+
 export default {
   id: ID,
   name: 'Chat switch fade',
@@ -333,6 +373,31 @@ export default {
       style.textContent = buildCss(prefs())
     })
 
+    // Stamp/unstamp a surface the frame the core arms or clears its switch
+    // marker. The observer callback is a microtask of that same commit, so the
+    // stamp lands before the frame paints and a draft is never hidden.
+    let observer = null
+    const canQuery = typeof document.querySelectorAll === 'function'
+
+    if (typeof MutationObserver === 'function' && canQuery) {
+      observer = new MutationObserver(records => {
+        for (const record of records) {
+          if (record.attributeName === 'data-session-switching') {
+            syncSkipStamp(record.target)
+          }
+        }
+      })
+      observer.observe(document.documentElement || document.body, {
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['data-session-switching']
+      })
+
+      for (const surface of document.querySelectorAll('[data-chat-surface]')) {
+        syncSkipStamp(surface)
+      }
+    }
+
     // A <style> is not a registered contribution: disabling or unloading the
     // plugin would leave it applied until the window reloads. The runtime
     // loader disposes the previous incarnation BEFORE register() on a reload,
@@ -341,6 +406,13 @@ export default {
       ctx.onDispose(() => {
         unsubscribe()
         style.remove()
+        observer?.disconnect()
+
+        if (canQuery) {
+          for (const el of document.querySelectorAll(`[${SKIP_ATTR}]`)) {
+            el.removeAttribute(SKIP_ATTR)
+          }
+        }
       })
     }
   }

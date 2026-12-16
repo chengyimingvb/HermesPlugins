@@ -1959,14 +1959,14 @@ function sidebarToolkitChecks() {
   // Prefs coercion: hand-edited storage must not poison the sweep.
   const prefsBlock = extract(source, ['const PREF_KEY =', 'let store = null'])
   const prefsApi = prefsBlock
-    ? new Function(`${prefsBlock}\nreturn { PREF_DEFAULTS, clampLimit, clampDays }`)()
+    ? new Function(`${prefsBlock}\nreturn { PREF_DEFAULTS, clampLimit, clampHours }`)()
     : null
 
   check('prefs block extracted', Boolean(prefsApi))
   if (prefsApi) {
     check(
-      'defaults are 5 completed chats and 1 day',
-      prefsApi.PREF_DEFAULTS.limit === 5 && prefsApi.PREF_DEFAULTS.days === 1
+      'defaults are 5 completed chats and 24 hours',
+      prefsApi.PREF_DEFAULTS.limit === 5 && prefsApi.PREF_DEFAULTS.hours === 24
     )
     check(
       'limit clamps to 1..50 and falls back on garbage',
@@ -1977,27 +1977,27 @@ function sidebarToolkitChecks() {
         prefsApi.clampLimit('') === 5
     )
     check(
-      'days clamps to 0..365, keeps fractions and falls back on garbage',
-      prefsApi.clampDays(-3) === 0 &&
-        prefsApi.clampDays(999) === 365 &&
-        prefsApi.clampDays('0.5') === 0.5 &&
-        prefsApi.clampDays('') === 1
+      'hours clamps to 0..8760, keeps fractions and falls back on garbage',
+      prefsApi.clampHours(-3) === 0 &&
+        prefsApi.clampHours(99999) === 8760 &&
+        prefsApi.clampHours('0.5') === 0.5 &&
+        prefsApi.clampHours('') === 24
     )
   }
 
   // Fold plan: the pure rule the sweep applies to each project's rows.
   const foldBlock = extract(source, ['const LIVE_STATES =', 'function unitRow'])
   const foldApi = foldBlock
-    ? new Function('DAY_MS', `${foldBlock}\nreturn { planProjectRows }`)(86_400_000)
+    ? new Function('HOUR_MS', `${foldBlock}\nreturn { planProjectRows }`)(3_600_000)
     : null
 
   check('fold plan block extracted', Boolean(foldApi))
   if (foldApi) {
     const now = 1_800_000_000_000
-    const old = now - 2 * 86_400_000
+    const old = now - 48 * 3_600_000
     const recent = now - 60_000
     const oldRow = extra => ({ live: false, provisional: false, selected: false, time: old, ...extra })
-    const plan = (units, limit = 5, days = 1) => foldApi.planProjectRows(units, now, limit, days)
+    const plan = (units, limit = 5, hours = 24) => foldApi.planProjectRows(units, now, limit, hours)
 
     {
       const out = plan(Array.from({ length: 8 }, () => oldRow()))
@@ -2027,12 +2027,12 @@ function sidebarToolkitChecks() {
     {
       const out = plan([...Array.from({ length: 5 }, () => oldRow()), oldRow({ time: recent })])
 
-      check('a recent chat past the limit stays visible (within days)', out.hidden[5] === false && out.hiddenCount === 0)
+      check('a recent chat past the limit stays visible (within hours)', out.hidden[5] === false && out.hiddenCount === 0)
     }
     {
       const out = plan([...Array.from({ length: 5 }, () => oldRow()), oldRow({ time: now - 1 })], 5, 0)
 
-      check('days = 0 folds everything past the limit', out.hidden[5] === true && out.hiddenCount === 1)
+      check('hours = 0 folds everything past the limit', out.hidden[5] === true && out.hiddenCount === 1)
     }
     {
       const out = plan([...Array.from({ length: 5 }, () => oldRow()), oldRow({ time: Number.NaN })])
@@ -2040,12 +2040,12 @@ function sidebarToolkitChecks() {
       check('a row with no readable timestamp fails open', out.hidden[5] === false)
     }
     {
-      const out = plan([...Array.from({ length: 5 }, () => oldRow()), oldRow({ time: now - 86_400_000 })])
+      const out = plan([...Array.from({ length: 5 }, () => oldRow()), oldRow({ time: now - 3_600_000 })])
 
-      check('a chat exactly at the day boundary does not fold (strictly older)', out.hidden[5] === false)
+      check('a chat exactly at the hour boundary does not fold (strictly older)', out.hidden[5] === false)
     }
     {
-      const out = plan([oldRow({ provisional: true }), ...Array.from({ length: 3 }, () => oldRow())], 2, 1)
+      const out = plan([oldRow({ provisional: true }), ...Array.from({ length: 3 }, () => oldRow())], 2, 24)
 
       check(
         'an unsent draft never folds and takes no completed slot; limit is configurable',
@@ -2101,6 +2101,49 @@ function sidebarToolkitChecks() {
     'fold row prints Show more with the folded count and Show less when open',
     /more:\s*n => `显示更多 \(\$\{n\}\)`/.test(source) && source.includes("less: '收起'")
   )
+
+  // Observer filter: a record outside the sidebar must not walk its removed
+  // subtree — a chat switch detaches the whole transcript in one commit.
+  const touchesBlock = extract(source, ['function touchesSidebar(', 'function isForeignRecord('])
+  const touchesSidebar = touchesBlock ? new Function(`${touchesBlock}\nreturn touchesSidebar`)() : null
+
+  check('sidebar observer filter block extracted', typeof touchesSidebar === 'function')
+  if (touchesSidebar) {
+    const outside = { nodeType: 1, closest: () => null, matches: () => false, querySelector: () => null }
+    const removedTrap = {
+      nodeType: 1,
+      closest: () => null,
+      matches: () => false,
+      querySelector: () => {
+        throw new Error('removed subtree was walked')
+      }
+    }
+    let walkedRemoved = false
+
+    try {
+      walkedRemoved = touchesSidebar({ target: outside, addedNodes: [], removedNodes: [removedTrap] }) === true
+    } catch {
+      walkedRemoved = true
+    }
+
+    check('removed transcript nodes are never walked by querySelector', !walkedRemoved)
+    check(
+      'a sidebar mount (added node containing .portal-sidebar) still schedules a sweep',
+      touchesSidebar({
+        target: outside,
+        addedNodes: [{ nodeType: 1, matches: sel => sel === '.portal-sidebar', querySelector: () => null }],
+        removedNodes: []
+      }) === true
+    )
+    check(
+      'a record whose target sits inside the sidebar is still accepted',
+      touchesSidebar({
+        target: { nodeType: 1, closest: sel => (sel === '.portal-sidebar' ? {} : null) },
+        addedNodes: [],
+        removedNodes: []
+      }) === true
+    )
+  }
 }
 
 // ── 2h. chat-switch-fade · chat-switch CSS contract (shipped source) ────────
@@ -2183,6 +2226,38 @@ function chatSwitchFadeChecks() {
       api.VIEWPORT.includes("[data-slot='aui_thread-viewport']") &&
       api.SWITCHING.includes('[data-chat-surface][data-session-switching]')
   )
+  check('new-chat draft stamp keeps the hold rule off that surface', api.SWITCHING.includes(':not([data-csf-skip])'))
+  check(
+    'marker changes are watched on the session-switching attribute only',
+    source.includes("attributeFilter: ['data-session-switching']") && source.includes("record.attributeName === 'data-session-switching'")
+  )
+  check(
+    'dispose disconnects the marker observer and drops the draft stamp',
+    /observer\?\.disconnect\(\)/.test(source) && source.includes('el.removeAttribute(SKIP_ATTR)')
+  )
+
+  // Draft route detection: HashRouter keeps the route in location.hash and
+  // writes it before React commits the `/` route.
+  const routeBlock = extract(source, ['function onNewChatRoute(', 'function syncSkipStamp('])
+  const newChatRoute = routeBlock
+    ? new Function(`let window = { location: {} }\n${routeBlock}\nreturn location => { window.location = location; return onNewChatRoute() }`)()
+    : null
+
+  check('draft route helper extracted', typeof newChatRoute === 'function')
+  if (newChatRoute) {
+    const at = location => newChatRoute(location)
+    check(
+      'new-chat route (hash #/ or bare /) is recognised',
+      at({ hash: '#/', pathname: '/' }) === true && at({ hash: '', pathname: '/' }) === true && at({ hash: '#', pathname: '/' }) === true
+    )
+    check(
+      'a session route is not mistaken for a draft',
+      at({ hash: '#/session/abc', pathname: '/' }) === false &&
+        at({ hash: '#/session/abc?profile=default', pathname: '/' }) === false &&
+        at({ hash: '', pathname: '/session/abc' }) === false &&
+        at({ hash: '#/settings', pathname: '/' }) === false
+    )
+  }
 
   const viewportLines = css.split('\n').filter(line => line.includes('aui_thread-viewport'))
 
