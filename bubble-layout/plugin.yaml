@@ -1,0 +1,7 @@
+name: bubble-layout
+version: "0.1.0"
+description: Make the user's chat bubble span the conversation column like the assistant body — lifts the portal shell's fit-content / 60% cap, keeps text left-aligned, widens the attachment row, and moves the hover time/restore tail back inside the bubble's corner. Bubble fill defaults to the new UI's bubble colour with the app accent mixed in; accent strength, an extra overlay colour + strength, and a custom base colour are preferences in Settings ▸ Plugins ▸ Bubble layout. Classic shell and the HUD band are left untouched.
+author: CY
+license: MIT
+requires_hermes: ">=0.22.7"
+capabilities: {}

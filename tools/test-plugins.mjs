@@ -12,6 +12,9 @@
  *       * turn-indicator's rising-edge bookkeeping: session-store churn must not
  *         zero a running tool's count or wipe its label.
  *       * turn-indicator's `describeTool` label mapping.
+ *       * bubble-layout's injected CSS contract: portal-scoped, out of the HUD,
+ *         more specific than core's unlayered rules, full-width bubble + left text,
+ *         and the hover tail moved back inside the bubble.
  *       * turn-glow's injected CSS contract: exactly one animated target (the
  *         bubble), a `from`/`to` + `alternate` loop, no invented radius, no
  *         `!important` fighting core, and the `sr-only` un-clip core needs.
@@ -1550,6 +1553,424 @@ async function gitopsPaneLoopChecks() {
     /useValue\(PANE_VISIBLE\) \|\| typeof host\.paneVisibility !== 'function'/.test(source))
 }
 
+// ── 2e. bubble-layout: the injected CSS contract + fill preferences ─────────
+function bubbleLayoutChecks() {
+  console.log('\n[logic] bubble-layout · injected CSS contract + fill preferences')
+
+  const source = fs.readFileSync(path.join(REPO, 'bubble-layout', 'desktop', 'plugin.js'), 'utf8')
+  const block = extract(source, ['const SCOPE =', 'const MUTED ='])
+
+  if (!block) {
+    fail('could not extract the prefs + CSS builder from the source')
+
+    return
+  }
+
+  // `atom` is stubbed with a mutable atom; `store` is injected through setStore.
+  const api = new Function('atom', `${block}\nreturn { buildCss, bubbleFill, prefs, readPrefsFrom, savePrefs, PREF_DEFAULTS, normalizeColor, $prefs, setStore: s => { store = s } }`)(
+    initial => {
+      let value = initial
+
+      return { get: () => value, set: next => { value = next }, subscribe: () => () => {} }
+    }
+  )
+  const storeData = {}
+  api.setStore({
+    get: (key, fallback) => (key in storeData ? storeData[key] : fallback),
+    set: (key, value) => { storeData[key] = value }
+  })
+
+  const defaults = api.PREF_DEFAULTS
+  const css = api.buildCss(defaults)
+  const selectors = css
+    .split('\n')
+    .filter(line => line.trim().endsWith('{'))
+    .map(line => line.trim())
+  // The base bubble rule (not its :hover variant) — the surface claims read from it.
+  const bubbleRule = /\.composer-human-message:not\(\[data-hud-shell\] \*\) \{([^}]*)\}/.exec(css)?.[1] ?? ''
+  const PORTAL_BASE = 'var(--portal-conversation-fill, var(--ui-chat-bubble-background))'
+  const DEFAULT_FILL =
+    `color-mix(in srgb, color-mix(in srgb, var(--ui-accent) 15%, ${PORTAL_BASE}) var(--user-bubble-keep, 100%), transparent)`
+  const PLAIN_FILL = `color-mix(in srgb, ${PORTAL_BASE} var(--user-bubble-keep, 100%), transparent)`
+
+  // ── style element + settings wiring (static) ───────────────────────────────
+  check('style element id is stable', source.includes("const STYLE_ID = 'bubble-layout-css'"))
+  check('the style element is reused by id, not duplicated', source.includes('getElementById(STYLE_ID)'))
+  check('the stylesheet follows the prefs atom', source.includes('style.textContent = buildCss(prefs())'))
+  check(
+    'the prefs subscription rewrites the live stylesheet',
+    /\$prefs\.subscribe\(\(\) => \{[\s\S]*?style\.textContent = buildCss\(prefs\(\)\)/.test(source)
+  )
+  check('rules are removed on dispose', /onDispose\(\(\) => \{[\s\S]*?style\.remove\(\)/.test(source))
+  check('dispose unsubscribes first', /onDispose\(\(\) => \{[\s\S]*?unsubscribe\(\)[\s\S]*?style\.remove\(\)/.test(source))
+  check('register reads stored prefs into the atom', source.includes('$prefs.set(readPrefs())'))
+  check('register declares the settings page', /ctx\.registerSettingsPage\(\{[\s\S]*?title: 'Bubble layout'/.test(source))
+  check('settings page is i18n-driven', source.includes('usePluginI18n(ID)') && source.includes('ctx.i18n.register(MESSAGES)'))
+  check(
+    'settings page edits every fill knob and saves through savePrefs',
+    ["colourField('bubbleColor'", "percentField('accentStrength'", "colourField('overlayColor'", "percentField("].every(part => source.includes(part)) &&
+      source.includes("'overlayStrength'") &&
+      /setDraft\(savePrefs\(draft\)\)/.test(source)
+  )
+
+  // ── scope ─────────────────────────────────────────────────────────────────
+  // Scope: portal shell only, transcript column, never the HUD band. No !important:
+  // core's portal rules are unlayered, so the extra ancestor + :not() is what wins.
+  check(
+    'every rule sits in the portal transcript column',
+    selectors.length > 0 &&
+      selectors.every(sel => sel.startsWith(":root[data-shell='portal'] [data-slot='aui_thread-content']"))
+  )
+  check(
+    'every rule excludes the HUD band',
+    selectors.every(sel => sel.includes(':not([data-hud-shell] *)'))
+  )
+  check('no !important in the stylesheet', !css.includes('!important'))
+
+  // ── geometry / alignment ──────────────────────────────────────────────────
+  check(
+    'user bubble wrapper fills the column',
+    /\[data-slot='aui_user-bubble-actions'\][^{]*\{[^}]*width: 100%;[^}]*max-width: none;[^}]*align-self: stretch;[^}]*\}/.test(
+      css
+    )
+  )
+  check('bubble text is explicitly left-aligned', bubbleRule.includes('text-align: left;'))
+  check(
+    'assistant markdown is explicitly left-aligned',
+    /\[data-slot='aui_assistant-message-content'\][^{]*\.aui-md \{[^}]*text-align: left;[^}]*\}/.test(css)
+  )
+
+  // ── surface + metrics: the classic shell bubble (USER_BUBBLE_BASE_CLASS) ──
+  check(
+    'bubble radius is the classic rounded-xl token',
+    bubbleRule.includes('border-radius: calc(var(--radius-scalar) * 1rem);')
+  )
+  check(
+    'bubble padding is the classic px-3 py-2 pr-9 box',
+    bubbleRule.includes('padding: 0.5rem 2.25rem 0.5rem 0.75rem;')
+  )
+  check(
+    'default bubble fill mixes the accent at the default strength over the new UI bubble fill',
+    bubbleRule.includes(`background-color: ${DEFAULT_FILL};`)
+  )
+  check(
+    'fill does not take --dt-user-bubble (would apply the transparency lever twice)',
+    !css.includes('--dt-user-bubble')
+  )
+  check('bubble border is the classic tertiary stroke', bubbleRule.includes('border-color: var(--ui-stroke-tertiary);'))
+  check(
+    'bubble ink is the classic 95% foreground',
+    bubbleRule.includes('color: color-mix(in oklab, var(--dt-foreground) 95%, transparent);')
+  )
+  check('bubble line height is the classic 1.5', bubbleRule.includes('line-height: 1.5;'))
+  check(
+    'bubble hover border is the classic secondary stroke',
+    /[.\s]composer-human-message:not\(\[data-hud-shell\] \*\):hover \{[^}]*border-color: var\(--ui-stroke-secondary\);[^}]*\}/.test(
+      css
+    )
+  )
+  check(
+    'the hover time/restore tail moves inside the bubble corner',
+    /\[data-slot='aui_user-bubble-tail'\][^{]*\{[^}]*inset: auto 0\.5rem 0\.5rem auto;[^}]*\}/.test(css)
+  )
+  check(
+    'the tail plate carries the same fill as the bubble',
+    css.split(`background-color: ${DEFAULT_FILL};`).length - 1 === 2
+  )
+  check(
+    'attachments follow the bubble width and start edge',
+    /\[data-slot='aui_user-message-attachments'\][^{]*\{[^}]*width: 100%;[^}]*max-width: none;[^}]*align-self: stretch;[^}]*justify-content: flex-start;[^}]*text-align: left;[^}]*\}/.test(
+      css
+    )
+  )
+  check(
+    'embedded images in attachments start-align too',
+    /\[data-slot='aui_user-message-attachments'\][^{]*\[data-slot='aui_embedded-images'\][^{]*\{[^}]*justify-content: flex-start;[^}]*\}/.test(
+      css
+    )
+  )
+
+  // ── fill preferences: base colour, accent strength, overlay colour + strength ─
+  check(
+    'defaults: blank base, 15% accent, blank overlay, 15% overlay strength',
+    defaults.bubbleColor === '' &&
+      defaults.accentStrength === 15 &&
+      defaults.overlayColor === '' &&
+      defaults.overlayStrength === 15
+  )
+  check('an empty record reads as the defaults', JSON.stringify(api.readPrefsFrom({})) === JSON.stringify(defaults))
+  check('accentStrength 0 removes the accent mix entirely', api.bubbleFill({ ...defaults, accentStrength: 0 }) === PLAIN_FILL)
+  check(
+    'accentStrength changes the accent percentage',
+    api.bubbleFill({ ...defaults, accentStrength: 40 }) ===
+      `color-mix(in srgb, color-mix(in srgb, var(--ui-accent) 40%, ${PORTAL_BASE}) var(--user-bubble-keep, 100%), transparent)`
+  )
+  check(
+    'a custom base colour leads the mix (accentStrength 0)',
+    api.bubbleFill({ ...defaults, bubbleColor: '#112233', accentStrength: 0 }) ===
+      'color-mix(in srgb, #112233 var(--user-bubble-keep, 100%), transparent)'
+  )
+  check(
+    'a custom base colour is the base the accent mixes into',
+    api.bubbleFill({ ...defaults, bubbleColor: '#112233', accentStrength: 20, overlayColor: '', overlayStrength: 0 }) ===
+      'color-mix(in srgb, color-mix(in srgb, var(--ui-accent) 20%, #112233) var(--user-bubble-keep, 100%), transparent)'
+  )
+  check(
+    'an overlay colour mixes over the accent result at its own strength',
+    api.bubbleFill({ bubbleColor: '#101010', accentStrength: 10, overlayColor: '#ffffff', overlayStrength: 5 }) ===
+      'color-mix(in srgb, color-mix(in srgb, #ffffff 5%, color-mix(in srgb, var(--ui-accent) 10%, #101010)) var(--user-bubble-keep, 100%), transparent)'
+  )
+  check(
+    'a blank overlay colour is ignored whatever its strength',
+    api.bubbleFill({ ...defaults, accentStrength: 0, overlayColor: '', overlayStrength: 80 }) === PLAIN_FILL
+  )
+  check(
+    'overlayStrength 0 disables a set overlay colour',
+    api.bubbleFill({ ...defaults, accentStrength: 0, overlayColor: '#ff0000', overlayStrength: 0 }) === PLAIN_FILL
+  )
+  check('accentStrength clamps high and low', api.readPrefsFrom({ accentStrength: 999 }).accentStrength === 100 && api.readPrefsFrom({ accentStrength: -5 }).accentStrength === 0)
+  check('a numeric string is parsed', api.readPrefsFrom({ accentStrength: '40' }).accentStrength === 40)
+  check('an unparsable strength falls back to the default', api.readPrefsFrom({ accentStrength: 'abc' }).accentStrength === 15)
+  check('overlayStrength clamps too', api.readPrefsFrom({ overlayStrength: 999 }).overlayStrength === 100)
+  check('a valid base hex colour survives (trimmed)', api.readPrefsFrom({ bubbleColor: ' #1f6feb ' }).bubbleColor === '#1f6feb')
+  check('a valid overlay rgb() colour survives', api.readPrefsFrom({ overlayColor: 'rgba(255, 255, 255, 0.08)' }).overlayColor === 'rgba(255, 255, 255, 0.08)')
+  check('a non-string colour falls back to blank', api.readPrefsFrom({ bubbleColor: 7, overlayColor: [] }).bubbleColor === '' && api.readPrefsFrom({ overlayColor: [] }).overlayColor === '')
+  check(
+    'a declaration-breaking colour is refused on both fields',
+    api.readPrefsFrom({ bubbleColor: 'red; } body { display: none' }).bubbleColor === '' &&
+      api.readPrefsFrom({ overlayColor: '#fff\n} body{' }).overlayColor === ''
+  )
+  check('an over-long colour is refused', api.readPrefsFrom({ bubbleColor: '#1f6feb'.repeat(30) }).bubbleColor === '')
+  check('a non-colour word is refused', api.readPrefsFrom({ overlayColor: 'not a colour' }).overlayColor === '')
+  check(
+    'refused colours fall back to the exact default stylesheet',
+    api.buildCss({ bubbleColor: 'red; } body{display:none', overlayColor: 'x;}' }) === css
+  )
+
+  // Storage round-trip: savePrefs normalises, writes the store AND the atom.
+  const saved = api.savePrefs({ bubbleColor: ' #112233 ', accentStrength: 30 })
+  check(
+    'savePrefs normalises and writes every field',
+    saved.bubbleColor === '#112233' && saved.accentStrength === 30 && saved.overlayColor === '' && storeData.prefs.accentStrength === 30
+  )
+  check('savePrefs updates the atom the stylesheet reads', api.prefs().bubbleColor === '#112233' && api.prefs().accentStrength === 30)
+  check(
+    'savePrefs merges over the stored record (one field keeps the rest)',
+    (() => {
+      const next = api.savePrefs({ overlayColor: ' #ffffff ' })
+      return next.bubbleColor === '#112233' && next.accentStrength === 30 && next.overlayColor === '#ffffff' && next.overlayStrength === 15
+    })()
+  )
+  check('savePrefs keeps the stored colour when the patch omits it', api.savePrefs({}).overlayColor === '#ffffff')
+  check('savePrefs clamps an out-of-range strength', api.savePrefs({ overlayStrength: 999 }).overlayStrength === 100)
+  check(
+    'an invalid saved colour resets only that field',
+    (() => {
+      const next = api.savePrefs({ bubbleColor: 'red; }' })
+      return next.bubbleColor === '' && next.accentStrength === 30 && next.overlayColor === '#ffffff'
+    })()
+  )
+  const reset = api.savePrefs(defaults)
+  check('the reset path writes the defaults', JSON.stringify(reset) === JSON.stringify(defaults) && JSON.stringify(api.prefs()) === JSON.stringify(defaults))
+}
+
+// ── 2f. bubble-process · CSS scope, labels, prefs, turn latch ─────────────────
+function bubbleProcessChecks() {
+  console.log('\n[logic] bubble-process · CSS, labels, prefs, latch (shipped source)')
+
+  const file = path.join(REPO, 'bubble-process', 'desktop', 'plugin.js')
+  const source = fs.readFileSync(file, 'utf8')
+
+  // 1) CSS contract: every hide rule is scoped to the live turn pair.
+  const cssBlock = extract(source, ['const lineCss = p =>', 'const setActivityAtom'])
+  if (!cssBlock) {
+    fail('could not extract buildCss from bubble-process')
+  } else {
+    const api = new Function(
+      `const LIVE_ATTR = 'bp-live'
+const LINE_ATTR = 'bubble-process-line'
+${cssBlock}
+return { buildCss }`
+    )()
+    const all = api.buildCss({ toolRows: true, coreRow: true, settleMs: 3000 })
+    check(
+      'tool rows are hidden only inside the live turn pair',
+      all.includes('[data-bp-live] [data-slot="tool-block"] { display: none !important; }') &&
+        !/^\[data-slot="tool-block"\]/m.test(all)
+    )
+    check(
+      'core activity and loading rows are hidden inside the live pair',
+      all.includes('[data-bp-live] [data-slot="aui_turn-activity"]') &&
+        all.includes('[data-bp-live] [data-slot="aui_response-loading"]')
+    )
+    check(
+      'thinking rows are hidden inside the live pair too',
+      all.includes('[data-bp-live] [data-slot="aui_thinking-disclosure"]') &&
+        all.includes('[data-bp-live] [data-slot="aui_thinking-snippet"]')
+    )
+    const none = api.buildCss({ toolRows: false, coreRow: false, settleMs: 3000 })
+    check('with both hides off no hide rule is emitted', !none.includes('display: none !important'))
+    check(
+      'line geometry defaults (12px gap, 24px min-height) are written into the CSS',
+      all.includes('margin-top: 12px;') && all.includes('min-height: 24px;')
+    )
+    check(
+      'line height and gap prefs reach the CSS',
+      api.buildCss({ toolRows: true, coreRow: true, settleMs: 3000, lineHeightPx: 32, gapPx: 4 }).includes(
+        'margin-top: 4px;'
+      ) &&
+        api.buildCss({ toolRows: true, coreRow: true, settleMs: 3000, lineHeightPx: 32, gapPx: 4 }).includes(
+          'min-height: 32px;'
+        )
+    )
+    check(
+      'the two hides toggle independently',
+      !api.buildCss({ toolRows: false, coreRow: true, settleMs: 3000 }).includes('tool-block') &&
+        !api.buildCss({ toolRows: true, coreRow: false, settleMs: 3000 }).includes('aui_turn-activity')
+    )
+    check(
+      'the line itself is always styled (scaffold tokens + Portal live-row look)',
+      all.includes('[data-bubble-process-line]') &&
+        all.includes('var(--conversation-tool-font-size') &&
+        all.includes(':root[data-shell="portal"]') &&
+        all.includes('[data-bp-glyph="spin"]') &&
+        all.includes('--portal-text-quiet-opacity') &&
+        all.includes('bubble-process-spin') &&
+        all.includes('[data-bp-steptimer]')
+    )
+    check('the line carries the scaffold mark core fades on', source.includes("setAttribute('data-conversation-scaffold', '')"))
+  }
+
+  // 2) Tool → label mapping (same families as turn-indicator).
+  const helpers = extract(source, ['const isChinese = () =>', 'const $activity'])
+  const verbsStart = source.indexOf('const baseName = path =>')
+  const verbsEnd = source.indexOf('function makeSpinGlyph', verbsStart)
+  const verbs = verbsStart >= 0 && verbsEnd > verbsStart ? source.slice(verbsStart, verbsEnd) : null
+  if (!helpers || !verbs) {
+    fail('could not extract describeTool from bubble-process')
+  } else {
+    const api = new Function(
+      `const document = { documentElement: { lang: 'zh-CN' } }
+const navigator = { language: 'zh-CN' }
+${helpers}
+${verbs}
+return { describeTool, baseName, label }`
+    )()
+    check('patch a/b/c.js → 编辑 c.js', api.describeTool({ name: 'patch', args: { path: 'a/b/c.js' } }) === '编辑 c.js')
+    check('terminal → 执行命令', api.describeTool({ name: 'terminal', args: {} }) === '执行命令')
+    check(
+      'terminal shows the command detail',
+      api.describeTool({ name: 'terminal', args: { command: 'npm test -- --watch' } }) === '执行命令 · npm test -- --watch'
+    )
+    check(
+      'search shows the pattern detail',
+      api.describeTool({ name: 'search_files', args: { pattern: 'bubble-process' } }) === '搜索代码 · bubble-process'
+    )
+    check(
+      'unknown tool keeps its name plus preview detail',
+      api.describeTool({ name: 'x_tool', args: {}, preview: 'first line\nsecond' }) === '调用 x_tool · first line second'
+    )
+    check('empty payload names no tool', api.describeTool({}) === '')
+    check('idle label', api.label() === '思考中')
+    check('long detail is clipped', api.describeTool({ name: 'terminal', args: { command: 'x'.repeat(100) } }).length < 60)
+  }
+
+  // 3) Prefs coercion.
+  const prefBlock = extract(source, ["const PREF_KEY = 'prefs'", 'const $prefs = atom(PREF_DEFAULTS)'])
+  if (!prefBlock) {
+    fail('could not extract prefs helpers from bubble-process')
+  } else {
+    const api = new Function(
+      `${prefBlock}
+const $prefs = { set: () => {} }
+return { readPrefsFrom, savePrefs, PREF_DEFAULTS }`
+    )()
+    const defaults = api.PREF_DEFAULTS
+    const junk = api.readPrefsFrom({ toolRows: 'yes', coreRow: 0, settleMs: 'abc' })
+    check('an empty record reads as the defaults', JSON.stringify(api.readPrefsFrom({})) === JSON.stringify(defaults))
+    check('a non-boolean toggle falls back to the default', junk.toolRows === defaults.toolRows && junk.coreRow === defaults.coreRow)
+    check('a real boolean is kept', api.readPrefsFrom({ toolRows: false }).toolRows === false)
+    check('an unparsable number falls back to the default', junk.settleMs === defaults.settleMs)
+    check('a too-large delay clamps to the top', api.readPrefsFrom({ settleMs: 999999 }).settleMs === 20000)
+    check('a negative delay clamps to the bottom', api.readPrefsFrom({ settleMs: -5 }).settleMs === 500)
+    check(
+      'line height / gap clamp to their bounds',
+      api.readPrefsFrom({ lineHeightPx: 999, gapPx: -3 }).lineHeightPx === 64 &&
+        api.readPrefsFrom({ lineHeightPx: 999, gapPx: -3 }).gapPx === 0
+    )
+    check('line height / gap default cleanly', api.readPrefsFrom({}).lineHeightPx === 24 && api.readPrefsFrom({}).gapPx === 12)
+    check('savePrefs clamps on the way in', api.savePrefs({ settleMs: 1 }).settleMs === 500)
+    check('junk input cannot throw', typeof api.savePrefs(null).settleMs === 'number')
+    check(
+      'the settings page offers every knob',
+      source.includes("checkbox('toolRows'") &&
+        source.includes("checkbox('coreRow'") &&
+        source.includes("'lineHeightPx',") &&
+        source.includes("'gapPx',") &&
+        source.includes("'settleMs',")
+    )
+  }
+
+  // 4) Turn latch: holds while a tool is in flight, closes only after settleMs.
+  const settleMs = Number(/settleMs: (\d+)/.exec(source)?.[1] || NaN)
+  const latch = extract(source, [
+    'const pendingBySession = Object.create(null)',
+    '    const onLive = (type, handler) =>'
+  ])
+  if (!settleMs || !latch) {
+    fail('could not extract the latch block from bubble-process')
+  } else {
+    const api = new Function(
+      `let __busy = false, __awaiting = false, __focused = 's1', __bySession = {}, __turn = false
+let __now = 0, __timers = [], __activity = '', __prefs = { settleMs: ${settleMs} }, __paints = 0
+const prefs = () => __prefs
+const Date = { now: () => __now }
+const $activity = { get: () => __activity, set: value => { __activity = value } }
+const $turn = { get: () => __turn, set: value => { __turn = value } }
+const $step = { set: () => {}, get: () => 0 }
+const $stepSince = { set: () => {} }
+const $progress = { set: () => {} }
+const stateAtom = get => ({ get, subscribe: () => () => {} })
+const host = { state: {
+  busy: stateAtom(() => __busy),
+  awaitingResponse: stateAtom(() => __awaiting),
+  busyBySession: stateAtom(() => __bySession),
+  focusedSessionId: stateAtom(() => __focused)
+} }
+const scheduleTimeout = (fn, ms) => { __timers.push({ at: __now + ms, fn }) }
+const clearLive = () => {}
+const resetLine = () => {}
+const paint = () => { __paints += 1 }
+let turnStartedAt = 0
+${latch}
+const tick = ms => {
+  __now += ms
+  for (;;) {
+    const due = __timers.filter(t => t.at <= __now).sort((a, b) => a.at - b.at)[0]
+    if (!due) break
+    __timers.splice(__timers.indexOf(due), 1)
+    due.fn()
+  }
+}
+return { live, bumpPending, focusedLive, tick, state: () => ({ turn: __turn, paints: __paints }) }`
+    )()
+
+    api.bumpPending({ session_id: 's1' }, 1)
+    api.live()
+    check('a live event opens the turn and paints once', api.state().turn === true && api.state().paints === 1)
+    api.tick(settleMs - 100)
+    check('a tool in flight holds the turn open past the close window', api.state().turn === true)
+    api.bumpPending({ session_id: 's1' }, -1)
+    api.tick(100)
+    check('with the tool done the turn closes after settleMs', api.state().turn === false)
+    api.live()
+    api.tick(settleMs - 1)
+    check('the turn stays open just under settleMs', api.state().turn === true)
+    api.tick(1)
+    check('the turn closes at settleMs of silence', api.state().turn === false)
+  }
+}
+
 // ── run ──────────────────────────────────────────────────────────────────────
 for (const id of targets) {
   if (!plugins.includes(id)) {
@@ -1566,6 +1987,14 @@ if (targets.includes('turn-indicator')) {
   labelChecks()
   glowCssChecks()
   prefsChecks()
+}
+
+if (targets.includes('bubble-process')) {
+  bubbleProcessChecks()
+}
+
+if (targets.includes('bubble-layout')) {
+  bubbleLayoutChecks()
 }
 
 if (targets.includes('git-ops')) {
