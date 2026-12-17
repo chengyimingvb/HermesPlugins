@@ -11,9 +11,9 @@
  * This plugin lets the same window hold the transcript blank and animates the
  * release: opacity 0 -> 1 with a translate rise, both driven by preferences
  * (knobs on the Veneer settings page, per profile via ctx.storage):
- *   durationMs   180   0–1000  0 = off (returns the stock snap, no rules injected)
- *   translatePx     6   -24–24  positive rises from below, negative sinks from above, 0 = pure fade
- *   easing       ease   ease | ease-out | linear
+ *   durationMs   360   0–1000  0 = off (returns the stock snap, no rules injected)
+ *   translatePx     0   -24–24  positive rises from below, negative sinks from above, 0 = pure fade
+ *   easing     linear   ease | ease-out | linear
  * While the marker is set the transition is OFF, so the hide is instant (as
  * stock) and the fade always plays from 0 no matter how short the hold was (a
  * switch can settle in a few frames). The portal's `visibility: hidden` needs
@@ -107,7 +107,7 @@ const MESSAGES = {
 // not poison the stylesheet. Read and write both clamp to range.
 
 const PREF_KEY = 'prefs'
-const PREF_DEFAULTS = { durationMs: 180, translatePx: 6, easing: 'ease' }
+const PREF_DEFAULTS = { durationMs: 360, translatePx: 0, easing: 'linear' }
 const DURATION_MAX_MS = 1000
 const OFFSET_MAX_PX = 24
 const EASINGS = ['ease', 'ease-out', 'linear']

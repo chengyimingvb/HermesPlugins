@@ -72,7 +72,7 @@ const VENEER_MESSAGES = {
     switches: {
       layout: {
         label: '气泡布局（铺满对话列）',
-        hint: '用户气泡占满对话列、文字左对齐，气泡底色随强调色混色；参数见下方。'
+        hint: '用户气泡占满对话列、文字左对齐，气泡底色随强调色混色，最新一条消息出现动画；参数见下方。'
       },
       process: {
         label: '运行过程折叠成一行',
@@ -87,6 +87,7 @@ const VENEER_MESSAGES = {
         hint: '切换对话时对话区淡入（可加上浮）；参数见下方。'
       }
     },
+    enable: '启用此功能',
     button: { save: '保存', reset: '恢复默认' },
     toast: { saved: '已保存' }
   },
@@ -96,7 +97,7 @@ const VENEER_MESSAGES = {
     switches: {
       layout: {
         label: 'Bubble layout (full column)',
-        hint: 'User bubble spans the conversation column, left-aligned, fill mixed with the accent; knobs below.'
+        hint: 'User bubble spans the conversation column, left-aligned, fill mixed with the accent, newest-message entry animation; knobs below.'
       },
       process: {
         label: 'Running turn as one line',
@@ -111,6 +112,7 @@ const VENEER_MESSAGES = {
         hint: 'Fades (optionally lifts) the transcript when switching chats; knobs below.'
       }
     },
+    enable: 'Enable this feature',
     button: { save: 'Save', reset: 'Reset' },
     toast: { saved: 'Saved' }
   }
@@ -166,6 +168,13 @@ function saveSwitches(next) {
 
 const MUTED = { color: 'var(--ui-text-tertiary)' }
 const SECTION_STYLE = { borderTop: '1px solid var(--ui-stroke-tertiary)', paddingTop: 12 }
+const TITLE_STYLE = {
+  borderLeft: '4px solid var(--ui-accent)',
+  backgroundColor: 'color-mix(in srgb, var(--ui-accent) 16%, transparent)',
+  padding: '6px 10px',
+  borderRadius: 6,
+  lineHeight: 1.3
+}
 
 function VeneerSettingsPage({ modules }) {
   const rawT = usePluginI18n(VENEER_ID)
@@ -184,6 +193,11 @@ function VeneerSettingsPage({ modules }) {
             className: 'flex flex-col gap-2',
             style: SECTION_STYLE,
             children: [
+              jsx('div', {
+                className: 'flex items-center text-lg font-semibold',
+                style: { ...TITLE_STYLE, color: 'var(--ui-text-primary)' },
+                children: t(`switches.${ns}.label`)
+              }),
               jsxs('label', {
                 className: 'flex items-center gap-2',
                 children: [
@@ -191,7 +205,7 @@ function VeneerSettingsPage({ modules }) {
                     checked: Boolean(draft[ns]),
                     onCheckedChange: value => setDraft(previous => ({ ...previous, [ns]: value === true }))
                   }),
-                  jsx('span', { className: 'text-xs font-medium', children: t(`switches.${ns}.label`) })
+                  jsx('span', { className: 'text-xs font-medium', children: t('enable') })
                 ]
               }),
               jsx('span', { className: 'text-xs', style: MUTED, children: t(`switches.${ns}.hint`) }),
@@ -326,7 +340,7 @@ function createModuleScope(ctx, ns, legacyId, offs) {
 export default {
   id: VENEER_ID,
   name: 'Veneer',
-  description: 'One appearance bundle for the desktop UI — bubble layout, running-turn process line, sidebar fixes and chat-switch fade, each behind its own switch and teardown on the Veneer settings page.',
+  description: 'One appearance bundle for the desktop UI — bubble layout + entry animation, running-turn line, sidebar fixes and chat-switch fade, each with its own switch and teardown on the Veneer page.',
   register(ctx) {
     veneerStore = ctx.storage
     $switches.set(readSwitches())
@@ -458,6 +472,18 @@ function createBubbleLayoutModule() {
  * running window without a reload; var(--ui-accent) keeps it following live
  * accent changes.
  *
+ * Entry animation: the newest turn only — the message group that carries the
+ * `data-bubble-layout-newest` stamp, written from a MutationObserver microtask
+ * in register() (a CSS `:has(~ …)` / `:nth-last-child(… of …)` selector names
+ * the same row but costs 20–30ms of style recalc per mutation on a long
+ * transcript, which stalls the send frame and breaks follow-to-bottom). A CSS
+ * animation plays once per mount, so the row the user just sent rises and fades
+ * in while already-mounted history stays still. Only the user bubble animates:
+ * core already slides every assistant message in (`useEnterAnimation`, 180ms),
+ * and a second transform on the content read as a double motion. Knobs
+ * (duration / offset / easing) sit on the Veneer settings page; duration 0
+ * injects no animation rules at all.
+ *
  * No core edit. Disable the plugin to restore the stock layout.
  *
  * Plain ESM, loaded uncompiled. Only react / react/jsx-runtime /
@@ -476,6 +502,11 @@ const STYLE_ID = 'bubble-layout-css'
 /** The portal shell's transcript column, excluding the HUD band. */
 const SCOPE = ":root[data-shell='portal'] [data-slot='aui_thread-content']"
 const NOT_HUD = ':not([data-hud-shell] *)'
+
+/** Newest-turn stamp: written by the observer in register(), read by the CSS. */
+const NEWEST_ATTR = 'data-bubble-layout-newest'
+const GROUP_SLOT = "[data-slot='aui_message-group']"
+const CONTENT_SLOT = "[data-slot='aui_thread-content']"
 
 // ── i18n ─────────────────────────────────────────────────────────────────
 // Strings live in this plugin's own bundles; the app's active locale picks one.
@@ -496,7 +527,20 @@ const MESSAGES = {
       overlayHint: '在底色（含强调色混合）之上再叠一层颜色，如 #ffffff（配合下方强度，通常设 5–15）；留空不生效。',
       overlayStrengthLabel: '叠加色强度（%）',
       overlayStrengthHint: '叠加色在最终气泡底色里占的比例；叠加色留空时不生效。',
-      transparencyHint: '透明度仍由「设置 ▸ 外观 ▸ 消息气泡透明度」控制。'
+      transparencyHint: '透明度仍由「设置 ▸ 外观 ▸ 消息气泡透明度」控制。',
+      enterLabel: '新消息出现动画（ms）',
+      enterHint:
+        '0–1000；0 = 关闭动画，气泡直接出现。从下方上浮并淡入，只作用于最新一回合（后面没有更新的消息行），加载历史或切换对话时该对话最新那条也会播一次。',
+      enterOffsetLabel: '出现位移（px）',
+      enterOffsetHint: '−24–24；正数从下方上浮，负数从上方落下，0 = 只淡入不动。',
+      enterEasingLabel: '缓动曲线',
+      enterEasingHint: '出现动画从 0 到 1 的速度曲线；snap 起手快、末尾平滑吸附到位（无回弹）。',
+      enterEasing: {
+        snap: 'snap（上滑吸附）',
+        'ease-out': 'ease-out（起手最快）',
+        ease: 'ease（先快后慢）',
+        linear: 'linear（匀速）'
+      }
     },
     button: { save: '保存', reset: '恢复默认' },
     toast: { saved: '已保存' }
@@ -516,7 +560,20 @@ const MESSAGES = {
       overlayHint: 'An extra colour layered over the base (after the accent mix), e.g. #ffffff with a small strength (5–15); blank disables it.',
       overlayStrengthLabel: 'Overlay strength (%)',
       overlayStrengthHint: 'Share of the overlay colour in the final bubble fill; ignored while the overlay colour is blank.',
-      transparencyHint: 'The native transparency setting (Settings ▸ Appearance ▸ Message Bubble) still applies.'
+      transparencyHint: 'The native transparency setting (Settings ▸ Appearance ▸ Message Bubble) still applies.',
+      enterLabel: 'New-message entry animation (ms)',
+      enterHint:
+        '0–1000; 0 turns it off and bubbles appear instantly. Rises from below while fading in, newest turn only (no later message row); loading history or switching chats replays it once for that transcript’s newest row.',
+      enterOffsetLabel: 'Entry offset (px)',
+      enterOffsetHint: '−24–24; positive rises from below, negative drops from above, 0 = fade only.',
+      enterEasingLabel: 'Easing curve',
+      enterEasingHint: 'How the entry goes 0 → 1; snap starts fast and settles into place without overshoot.',
+      enterEasing: {
+        snap: 'snap (slide up and settle)',
+        'ease-out': 'ease-out (fast start)',
+        ease: 'ease (slow finish)',
+        linear: 'linear (constant)'
+      }
     },
     button: { save: 'Save', reset: 'Reset' },
     toast: { saved: 'Saved' }
@@ -534,13 +591,27 @@ const MESSAGES = {
 const PREF_KEY = 'prefs'
 const PREF_DEFAULTS = {
   bubbleColor: '',
-  accentStrength: 15,
+  accentStrength: 2,
   overlayColor: '',
-  overlayStrength: 15
+  overlayStrength: 15,
+  enterMs: 260,
+  enterOffsetPx: 10,
+  enterEasing: 'snap'
 }
 const COLOR_MAX = 100
 const STRENGTH_MIN = 0
 const STRENGTH_MAX = 100
+const ENTER_MS_MAX = 1000
+const ENTER_OFFSET_MAX = 24
+const ENTER_EASINGS = ['snap', 'ease-out', 'ease', 'linear']
+/** CSS easing for each option: `snap` decelerates into place with no overshoot
+ *  (an overshoot read as a wobble on the sticky prompt). */
+const ENTER_EASING_CSS = {
+  snap: 'cubic-bezier(0.16, 1, 0.3, 1)',
+  'ease-out': 'ease-out',
+  ease: 'ease',
+  linear: 'linear'
+}
 
 const COLOR_PATTERN =
   /^(?:#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})|(?:rgb|rgba|hsl|hsla|hwb|lab|lch|oklab|oklch|color|color-mix)\([^()]*\)|[a-z]+)$/i
@@ -576,6 +647,17 @@ const clampPercent = (value, fallback) => {
   return Number.isFinite(n) ? Math.min(STRENGTH_MAX, Math.max(STRENGTH_MIN, n)) : fallback
 }
 
+const clampInt = (value, min, max, fallback) => {
+  const numeric = typeof value === 'number' || (typeof value === 'string' && value.trim() !== '')
+  const n = numeric ? Math.round(Number(value)) : NaN
+
+  return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback
+}
+
+const clampEnterMs = value => clampInt(value, 0, ENTER_MS_MAX, PREF_DEFAULTS.enterMs)
+const clampEnterOffset = value => clampInt(value, -ENTER_OFFSET_MAX, ENTER_OFFSET_MAX, PREF_DEFAULTS.enterOffsetPx)
+const normalizeEnterEasing = value => (ENTER_EASINGS.includes(value) ? value : PREF_DEFAULTS.enterEasing)
+
 let store = null
 
 /** `readPrefs`' coercion over an in-memory draft (the settings page's shape). */
@@ -586,7 +668,10 @@ function readPrefsFrom(raw) {
     bubbleColor: normalizeColor(source.bubbleColor),
     accentStrength: clampPercent(source.accentStrength, PREF_DEFAULTS.accentStrength),
     overlayColor: normalizeColor(source.overlayColor),
-    overlayStrength: clampPercent(source.overlayStrength, PREF_DEFAULTS.overlayStrength)
+    overlayStrength: clampPercent(source.overlayStrength, PREF_DEFAULTS.overlayStrength),
+    enterMs: clampEnterMs(source.enterMs),
+    enterOffsetPx: clampEnterOffset(source.enterOffsetPx),
+    enterEasing: normalizeEnterEasing(source.enterEasing)
   }
 }
 
@@ -676,6 +761,40 @@ const bubbleFill = p => {
  * --dt-line-height (1.5 on the classic root — the portal transcript shadows
  * that var to 1.6, so the number is pinned).
  */
+
+/** Keyframes name for the newest-turn entry animation. */
+const ENTER_KEYFRAMES = 'bubble-layout-enter'
+
+/**
+ * Entry animation for the NEWEST turn only: the message group with no later
+ * group. A CSS animation plays once per mount, so scoping to that group makes
+ * the bubble the user just sent animate while already-mounted history stays
+ * still. Only the user bubble animates — core already slides every assistant
+ * message in (useEnterAnimation, 180ms), so a second transform there reads as
+ * a double motion. duration 0 returns no lines at all (stock snap). No
+ * fill-mode: the translate must not outlive the animation on a sticky bubble.
+ */
+const enterCss = p => {
+  const source = p && typeof p === 'object' ? p : {}
+  const duration = clampEnterMs(source.enterMs)
+  const offset = clampEnterOffset(source.enterOffsetPx)
+  const easing = ENTER_EASING_CSS[normalizeEnterEasing(source.enterEasing)]
+
+  if (duration === 0) {
+    return []
+  }
+
+  return [
+    '/* entry animation: newest turn only (stamped by the observer), user bubble only —',
+    '   core already slides each assistant message in (useEnterAnimation, 180ms), so a',
+    '   second transform there reads as a double motion */',
+    `${SCOPE} ${GROUP_SLOT}[${NEWEST_ATTR}] [data-slot='aui_turn-pair']${NOT_HUD} .composer-human-message:not([data-slot='aui_edit-composer-root'] *) {`,
+    `  animation: ${ENTER_KEYFRAMES} ${duration}ms ${easing};`,
+    '}',
+    `@keyframes ${ENTER_KEYFRAMES} { from { opacity: 0; translate: 0 ${offset}px; } to { opacity: 1; translate: 0 0; } }`
+  ]
+}
+
 const buildCss = p => {
   const fill = bubbleFill(p)
 
@@ -722,7 +841,92 @@ const buildCss = p => {
     '  padding: 0 0 0 0.25rem;',
     `  background-color: ${fill};`,
     '}',
+    ...enterCss(p)
   ].join('\n')
+}
+
+// ── newest-turn stamp ───────────────────────────────────────────────────────
+
+/** Last message group inside one transcript content root, or null. */
+const newestGroupOf = root => {
+  const groups = root.querySelectorAll(GROUP_SLOT)
+
+  return groups.length ? groups[groups.length - 1] : null
+}
+
+/**
+ * Write the newest-turn stamp for one content root as a DIFFERENCE write and
+ * return the group it now belongs to (null when the root has no group).
+ * `animate` false (a removal-only batch) drops a stale stamp without replaying
+ * the entry animation on the older row that becomes newest.
+ */
+function stampNewest(root, previous, animate) {
+  const newest = newestGroupOf(root)
+
+  if (previous && previous !== newest) {
+    previous.removeAttribute(NEWEST_ATTR)
+  }
+
+  if (!newest) {
+    return null
+  }
+
+  // Re-add when the attribute is missing too: a node that was detached and
+  // re-inserted is the same object (newest === previous) but lost its stamp.
+  if (animate && (newest !== previous || newest.getAttribute(NEWEST_ATTR) === null)) {
+    newest.setAttribute(NEWEST_ATTR, '')
+  }
+
+  return newest
+}
+
+/**
+ * A mutation only matters when it brings or removes a whole message group (or
+ * a content root carrying them): streaming text inside the newest group leaves
+ * the stamp alone.
+ */
+const carriesGroup = node =>
+  node.nodeType === 1 &&
+  (node.getAttribute('data-slot') === 'aui_message-group' || Boolean(node.querySelector(GROUP_SLOT)))
+
+/** Drop the stamp from a node or any descendant leaving the document. */
+function stripStampsIn(node) {
+  if (node.nodeType !== 1) {
+    return
+  }
+
+  if (node.getAttribute(NEWEST_ATTR) !== null) {
+    node.removeAttribute(NEWEST_ATTR)
+  }
+
+  for (const el of node.querySelectorAll(`[${NEWEST_ATTR}]`)) {
+    el.removeAttribute(NEWEST_ATTR)
+  }
+}
+
+/** Whether one mutation batch added or removed a message group / content root. */
+function groupBatchEffect(records) {
+  let added = false
+  let touched = false
+
+  for (const record of records) {
+    for (const node of record.addedNodes) {
+      if (carriesGroup(node)) {
+        touched = true
+        added = true
+      }
+    }
+
+    if (!added) {
+      for (const node of record.removedNodes) {
+        if (carriesGroup(node)) {
+          touched = true
+        }
+      }
+    }
+  }
+
+  return { touched, added }
 }
 
 // ── settings page ─────────────────────────────────────────────────────────
@@ -780,6 +984,35 @@ function SettingsPage() {
         jsx('span', { className: 'text-xs', style: MUTED, children: hint })
       ]
     })
+  const numberField = (key, label, hint, min, max) =>
+    jsxs('label', {
+      className: 'flex flex-col gap-1',
+      children: [
+        jsx('span', { className: 'text-xs font-medium', children: label }),
+        jsx(Input, { type: 'number', min, max, step: 1, value: draft[key], onChange: set(key) }),
+        jsx('span', { className: 'text-xs', style: MUTED, children: hint })
+      ]
+    })
+  const easingField = (key, label, hint) =>
+    jsxs('label', {
+      className: 'flex flex-col gap-1',
+      children: [
+        jsx('span', { className: 'text-xs font-medium', children: label }),
+        jsxs(Select, {
+          value: normalizeEnterEasing(draft[key]),
+          onValueChange: value => setDraft(previous => ({ ...previous, [key]: value })),
+          children: [
+            jsx(SelectTrigger, { style: { width: '14rem' }, children: jsx(SelectValue, {}) }),
+            jsx(SelectContent, {
+              children: ENTER_EASINGS.map(option =>
+                jsx(SelectItem, { value: option, children: t(`settings.enterEasing.${option}`) }, option)
+              )
+            })
+          ]
+        }),
+        jsx('span', { className: 'text-xs', style: MUTED, children: hint })
+      ]
+    })
 
   return jsxs('div', {
     className: 'flex flex-col gap-3 text-sm',
@@ -794,6 +1027,15 @@ function SettingsPage() {
         t('settings.overlayStrengthHint')
       ),
       jsx('div', { className: 'text-xs', style: MUTED, children: t('settings.transparencyHint') }),
+      numberField('enterMs', t('settings.enterLabel'), t('settings.enterHint'), 0, ENTER_MS_MAX),
+      numberField(
+        'enterOffsetPx',
+        t('settings.enterOffsetLabel'),
+        t('settings.enterOffsetHint'),
+        -ENTER_OFFSET_MAX,
+        ENTER_OFFSET_MAX
+      ),
+      easingField('enterEasing', t('settings.enterEasingLabel'), t('settings.enterEasingHint')),
       jsxs('div', {
         className: 'flex gap-2 pt-1',
         children: [
@@ -820,7 +1062,7 @@ function SettingsPage() {
 return {
   id: ID,
   name: 'Bubble layout',
-  description: 'Makes the user chat bubble span the conversation column in the Portal shell, with classic bubble styling, left-aligned text and accent-mixed fill — knobs on the Veneer settings page.',
+  description: 'Makes the user chat bubble span the conversation column in the Portal shell: classic styling, left-aligned text, accent-mixed fill, newest-turn entry animation — knobs on the Veneer page.',
   messages: MESSAGES,
   settings: SettingsPage,
   register(ctx) {
@@ -848,6 +1090,57 @@ return {
       style.textContent = buildCss(prefs())
     })
 
+    // ── newest-turn stamp ──────────────────────────────────────────────────
+    // CSS has no cheap way to name "the last message group": `:has(~ …)` and
+    // `:nth-last-child(1 of …)` both re-run a sibling match over the whole
+    // transcript on every mutation — measured 27–29ms (has) / 21ms (nth) per
+    // appended row at 1,200 turns / 15.6k nodes, vs ~1ms without, and 1.7ms
+    // with this attribute. That stall is what made sending a message hitch and
+    // broke the follow-to-bottom settle, so the row is stamped from a
+    // MutationObserver microtask instead: before paint, so the animation still
+    // starts on the mount frame, and as a DIFFERENCE write, so an unchanged
+    // newest row is never re-stamped (re-adding the attribute restarts it).
+    const stamped = new WeakMap()
+    let observer = null
+
+    const restamp = (root, animate) => {
+      const stamp = stampNewest(root, stamped.get(root) || null, animate)
+
+      if (stamp) {
+        stamped.set(root, stamp)
+      } else {
+        stamped.delete(root)
+      }
+    }
+
+    if (typeof MutationObserver === 'function') {
+      observer = new MutationObserver(records => {
+        for (const record of records) {
+          for (const node of record.removedNodes) {
+            stripStampsIn(node)
+          }
+        }
+
+        const { touched, added } = groupBatchEffect(records)
+
+        if (!touched) {
+          return
+        }
+
+        // Rescan every content root: a chat switch can swap or drop the whole
+        // root, whose mutation target sits outside any content slot.
+        for (const root of document.querySelectorAll(CONTENT_SLOT)) {
+          restamp(root, added || !stamped.has(root))
+        }
+      })
+
+      observer.observe(document.documentElement || document.body, { childList: true, subtree: true })
+
+      for (const root of document.querySelectorAll(CONTENT_SLOT)) {
+        restamp(root, true)
+      }
+    }
+
     // A <style> is not a registered contribution: disabling or unloading the
     // plugin would leave it applied until the window reloads. The runtime
     // loader disposes the previous incarnation BEFORE register() on a reload,
@@ -856,6 +1149,11 @@ return {
       ctx.onDispose(() => {
         unsubscribe()
         style.remove()
+        observer?.disconnect()
+
+        for (const el of document.querySelectorAll(`[${NEWEST_ATTR}]`)) {
+          el.removeAttribute(NEWEST_ATTR)
+        }
       })
     }
   }
@@ -945,7 +1243,7 @@ const PREF_DEFAULTS = {
   toolRows: true,
   coreRow: true,
   settleMs: 3000,
-  lineHeightPx: 24,
+  lineHeightPx: 16,
   gapPx: 12
 }
 const SETTLE_MIN_MS = 500
@@ -1033,7 +1331,7 @@ const STYLE_ID = 'bubble-process-css'
  * paragraph rhythm under prose. Classic keeps the dither square.
  */
 const lineCss = p => {
-  const lineHeightPx = Number.isFinite(p?.lineHeightPx) ? p.lineHeightPx : 24
+  const lineHeightPx = Number.isFinite(p?.lineHeightPx) ? p.lineHeightPx : 16
   const gapPx = Number.isFinite(p?.gapPx) ? p.gapPx : 12
 
   return (
@@ -2644,6 +2942,13 @@ function createSidebarToolkitModule() {
  *    to unmount. Knob `projectAnim` on the Settings page; reduced motion
  *    skips both directions.
  *
+ * 6. Agent disclosure curve: core builds the Agent card's expand / collapse
+ *    height tween as WAAPI on the disclosure clip. The sweep rewrites that
+ *    animation's easing in place (`updateTiming`), using the per-direction
+ *    curves on the settings page; a collapse click has no DOM mutation to
+ *    sweep on, so a microtask after the click re-runs the pass. Core frame
+ *    timings (400/190ms) and every other tween stay as shipped.
+ *
  * Plain ESM, loaded uncompiled. No bare imports beyond `@hermes/plugin-sdk`,
  * `react` and `react/jsx-runtime`.
  */
@@ -2764,7 +3069,11 @@ const MESSAGES = {
       agentArcLabel: 'Agent 运行中流光',
       agentArcHint: 'Agent 下有对话正在运行时，在其卡片边缘叠加品牌色流光（保留展开时的描边）。',
       projectAnimLabel: '项目展开 / 收起动画',
-      projectAnimHint: '展开或收起侧栏中的项目时，对话列表以高度和淡入淡出过渡；关闭则恢复即时显隐。'
+      projectAnimHint: '展开或收起侧栏中的项目时，对话列表以高度和淡入淡出过渡；关闭则恢复即时显隐。',
+      agentExpandEaseLabel: 'Agent 展开曲线',
+      agentExpandEaseHint: '默认 cubic-bezier(0.45, 0, 0.55, 1)（原生）。可填 linear / ease / ease-in / ease-out / ease-in-out 或 cubic-bezier(x1, y1, x2, y2)，x 需在 0–1；无效值回落默认。',
+      agentCollapseEaseLabel: 'Agent 收起曲线',
+      agentCollapseEaseHint: '默认 ease-in（原生）。填法同展开曲线；无效值回落默认。'
     },
     button: { save: '保存', reset: '恢复默认' },
     toast: { saved: '已保存' },
@@ -2781,7 +3090,11 @@ const MESSAGES = {
       agentArcLabel: 'Running-agent arc',
       agentArcHint: 'While a chat under an Agent is running, overlays a brand-coloured travelling arc on the Agent card (the expanded outline stays).',
       projectAnimLabel: 'Project expand / collapse animation',
-      projectAnimHint: 'Height and fade tween when a sidebar project expands or collapses; off restores the instant swap.'
+      projectAnimHint: 'Height and fade tween when a sidebar project expands or collapses; off restores the instant swap.',
+      agentExpandEaseLabel: 'Agent expand curve',
+      agentExpandEaseHint: 'Default cubic-bezier(0.45, 0, 0.55, 1) (stock). Accepts linear / ease / ease-in / ease-out / ease-in-out or cubic-bezier(x1, y1, x2, y2) with x in 0-1; an invalid value falls back to the default.',
+      agentCollapseEaseLabel: 'Agent collapse curve',
+      agentCollapseEaseHint: 'Default ease-in (stock). Same syntax as the expand curve; an invalid value falls back to the default.'
     },
     button: { save: 'Save', reset: 'Reset' },
     toast: { saved: 'Saved' },
@@ -2825,7 +3138,14 @@ function translate(key, ...args) {
 // sweep. The field clamps to its range on read and on write.
 
 const PREF_KEY = 'prefs'
-const PREF_DEFAULTS = { limit: 5, agentArc: true, projectAnim: true }
+const PREF_DEFAULTS = {
+  limit: 5,
+  agentArc: true,
+  projectAnim: true,
+  // Core's own curves (portal-sidebar-motion.ts): expand cubic-bezier(.45,0,.55,1), collapse ease-in.
+  agentExpandEase: 'cubic-bezier(0.45, 0, 0.55, 1)',
+  agentCollapseEase: 'ease-in'
+}
 const LIMIT_MIN = 1
 const LIMIT_MAX = 50
 
@@ -2834,6 +3154,63 @@ function clampLimit(value) {
   const n = numeric ? Math.round(Number(value)) : NaN
 
   return Number.isFinite(n) ? Math.min(LIMIT_MAX, Math.max(LIMIT_MIN, n)) : PREF_DEFAULTS.limit
+}
+
+const EASING_KEYWORDS = new Set(['linear', 'ease', 'ease-in', 'ease-out', 'ease-in-out'])
+/** Inputs longer than this are not a curve; rejects before the regex runs (ReDoS guard). */
+const EASING_MAX_LEN = 64
+/** magnitude cap keeps every number in fixed notation (toFixed throws above 1e21) */
+const EASING_NUMBER_MAX = 1e6
+const BEZIER_RE =
+  /^cubic-bezier\(\s*(-?(?:\d+(?:\.\d+)?|\.\d+))\s*,\s*(-?(?:\d+(?:\.\d+)?|\.\d+))\s*,\s*(-?(?:\d+(?:\.\d+)?|\.\d+))\s*,\s*(-?(?:\d+(?:\.\d+)?|\.\d+))\s*\)$/
+
+/** Fixed-notation text for a parsed number: String() switches to exponent form
+ *  below 1e-6 (or from 1e21), which the regex would reject on the next read. */
+function formatEasingNumber(value) {
+  const raw = String(value)
+
+  if (!raw.includes('e')) {
+    return raw
+  }
+
+  const fixed = value.toFixed(10).replace(/\.?0+$/, '')
+
+  // a tiny negative y rounds to '-0'; canonical output must re-read identically
+  return fixed === '-0' ? '0' : fixed
+}
+
+/** A CSS easing `updateTiming` accepts: the keywords or a cubic-bezier with x in 0..1. */
+function normalizeEasing(value, fallback) {
+  const text = typeof value === 'string' ? value.trim() : ''
+
+  if (text.length > EASING_MAX_LEN) {
+    return fallback
+  }
+
+  if (EASING_KEYWORDS.has(text)) {
+    return text
+  }
+
+  const match = BEZIER_RE.exec(text)
+
+  if (!match) {
+    return fallback
+  }
+
+  const nums = match.slice(1, 5).map(Number)
+
+  if (
+    !nums.every(Number.isFinite) ||
+    nums.some(n => Math.abs(n) > EASING_NUMBER_MAX) ||
+    nums[0] < 0 ||
+    nums[0] > 1 ||
+    nums[2] < 0 ||
+    nums[2] > 1
+  ) {
+    return fallback
+  }
+
+  return `cubic-bezier(${nums.map(formatEasingNumber).join(', ')})`
 }
 
 let store = null
@@ -2846,7 +3223,9 @@ function readPrefsFrom(raw) {
   return {
     limit: clampLimit(source.limit),
     agentArc: typeof source.agentArc === 'boolean' ? source.agentArc : PREF_DEFAULTS.agentArc,
-    projectAnim: typeof source.projectAnim === 'boolean' ? source.projectAnim : PREF_DEFAULTS.projectAnim
+    projectAnim: typeof source.projectAnim === 'boolean' ? source.projectAnim : PREF_DEFAULTS.projectAnim,
+    agentExpandEase: normalizeEasing(source.agentExpandEase, PREF_DEFAULTS.agentExpandEase),
+    agentCollapseEase: normalizeEasing(source.agentCollapseEase, PREF_DEFAULTS.agentCollapseEase)
   }
 }
 
@@ -3024,7 +3403,54 @@ function retargetHeightFrames(frames, targetPx) {
   return next
 }
 
-function retargetClipAnimations(sidebar) {
+/**
+ * Direction of a disclosure clip's height tween, read from its last frame:
+ * `0px` is a collapse (core's collapse keyframes end at zero), a positive px
+ * is an expand. Anything else (a row tween, an unexpected shape) is `''`.
+ */
+function clipAnimationDirection(frames) {
+  if (!Array.isArray(frames) || frames.length === 0) {
+    return ''
+  }
+
+  const last = frames[frames.length - 1]
+  const height = last && typeof last.height === 'string' ? Number.parseFloat(last.height) : NaN
+
+  if (!Number.isFinite(height)) {
+    return ''
+  }
+
+  return height === 0 ? 'collapse' : 'expand'
+}
+
+/** Rewrite the running clip tween's easing in place to the user's curve for its
+ *  direction (read from the pre-retarget frames: a transient scrollHeight of 0
+ *  must not turn an expand into a collapse). */
+function applyClipEasing(effect, frames, prefs) {
+  const direction = clipAnimationDirection(frames)
+
+  if (!direction || !prefs || typeof effect.updateTiming !== 'function') {
+    return
+  }
+
+  const easing = direction === 'collapse' ? prefs.agentCollapseEase : prefs.agentExpandEase
+
+  if (typeof easing !== 'string' || !easing) {
+    return
+  }
+
+  if (typeof effect.getTiming === 'function' && effect.getTiming()?.easing === easing) {
+    return
+  }
+
+  try {
+    effect.updateTiming({ easing })
+  } catch {
+    // An engine refusal leaves core's own curve in place.
+  }
+}
+
+function retargetClipAnimations(sidebar, prefs) {
   if (typeof sidebar.querySelectorAll !== 'function') {
     return
   }
@@ -3045,11 +3471,14 @@ function retargetClipAnimations(sidebar) {
         continue
       }
 
-      const next = retargetHeightFrames(effect.getKeyframes(), clip.scrollHeight)
+      const frames = effect.getKeyframes()
+      const next = retargetHeightFrames(frames, clip.scrollHeight)
 
       if (next) {
         effect.setKeyframes(next)
       }
+
+      applyClipEasing(effect, frames, prefs)
     }
   }
 }
@@ -3065,7 +3494,9 @@ function retargetClipAnimations(sidebar) {
 // reduce case is checked here and leaves both directions to core.
 
 const PROJECT_MOTION_MS = 180
-const PROJECT_MOTION_EASE = 'cubic-bezier(0.2, 0.8, 0.2, 1)'
+// linear: the project list's own expand / collapse curve (user-tuned: ease-out
+// over the list read as a lagging start next to core's Agent disclosure).
+const PROJECT_MOTION_EASE = 'linear'
 const PROJECT_ROW_SELECTOR = '.portal-project-row'
 const PROJECT_GROUP_SELECTOR = '[data-slot="portal-project-group"]'
 
@@ -3675,7 +4106,24 @@ function sweep() {
 
     sweepLiveMarks(sidebar)
     sweepAgentArcs(sidebar, prefs)
-    retargetClipAnimations(sidebar)
+    retargetClipAnimations(sidebar, prefs)
+  }
+}
+
+/**
+ * Re-run the disclosure pass outside a sweep: a collapse click produces no
+ * DOM mutation, so its height tween is only reachable in a microtask after
+ * React's click commit.
+ */
+function syncClipDisclosures() {
+  if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') {
+    return
+  }
+
+  const prefs = $prefs.get()
+
+  for (const sidebar of document.querySelectorAll('.portal-sidebar')) {
+    retargetClipAnimations(sidebar, prefs)
   }
 }
 
@@ -3695,6 +4143,15 @@ function SettingsPage() {
       children: [
         jsx('span', { className: 'text-xs font-medium', children: label }),
         jsx(Input, { type: 'number', min, max, step, value: draft[key], onChange: set(key) }),
+        jsx('span', { className: 'text-xs', style: MUTED, children: hint })
+      ]
+    })
+  const textField = (key, label, hint) =>
+    jsxs('label', {
+      className: 'flex flex-col gap-1',
+      children: [
+        jsx('span', { className: 'text-xs font-medium', children: label }),
+        jsx(Input, { type: 'text', value: draft[key], onChange: set(key) }),
         jsx('span', { className: 'text-xs', style: MUTED, children: hint })
       ]
     })
@@ -3727,6 +4184,8 @@ function SettingsPage() {
         ]
       }),
       jsx('div', { className: 'text-xs', style: MUTED, children: t('settings.projectAnimHint') }),
+      textField('agentExpandEase', t('settings.agentExpandEaseLabel'), t('settings.agentExpandEaseHint')),
+      textField('agentCollapseEase', t('settings.agentCollapseEaseLabel'), t('settings.agentCollapseEaseHint')),
       jsxs('div', {
         className: 'flex gap-2 pt-1',
         children: [
@@ -3845,7 +4304,27 @@ return {
     })
 
     const onClick = event => {
-      const target = event.target instanceof Element ? event.target.closest(`${MORE_SELECTOR} button`) : null
+      const origin = event.target instanceof Element ? event.target : null
+
+      // Any click inside the sidebar may have toggled a disclosure (the Agent
+      // card's collapse tween has no DOM mutation to sweep on). React commits
+      // the state synchronously in this click, so a microtask sees the tween
+      // and re-applies the user's easing curve before the first frame paints.
+      if (origin && origin.closest('.portal-sidebar')) {
+        const sync = () => {
+          if (!disposed) {
+            syncClipDisclosures()
+          }
+        }
+
+        if (typeof queueMicrotask === 'function') {
+          queueMicrotask(sync)
+        } else {
+          Promise.resolve().then(sync)
+        }
+      }
+
+      const target = origin ? origin.closest(`${MORE_SELECTOR} button`) : null
 
       if (!target) {
         return
@@ -4142,9 +4621,9 @@ function createChatSwitchFadeModule() {
  * This plugin lets the same window hold the transcript blank and animates the
  * release: opacity 0 -> 1 with a translate rise, both driven by preferences
  * (knobs on the Veneer settings page, per profile via ctx.storage):
- *   durationMs   180   0–1000  0 = off (returns the stock snap, no rules injected)
- *   translatePx     6   -24–24  positive rises from below, negative sinks from above, 0 = pure fade
- *   easing       ease   ease | ease-out | linear
+ *   durationMs   360   0–1000  0 = off (returns the stock snap, no rules injected)
+ *   translatePx     0   -24–24  positive rises from below, negative sinks from above, 0 = pure fade
+ *   easing     linear   ease | ease-out | linear
  * While the marker is set the transition is OFF, so the hide is instant (as
  * stock) and the fade always plays from 0 no matter how short the hold was (a
  * switch can settle in a few frames). The portal's `visibility: hidden` needs
@@ -4223,7 +4702,7 @@ const MESSAGES = {
 // not poison the stylesheet. Read and write both clamp to range.
 
 const PREF_KEY = 'prefs'
-const PREF_DEFAULTS = { durationMs: 180, translatePx: 6, easing: 'ease' }
+const PREF_DEFAULTS = { durationMs: 360, translatePx: 0, easing: 'linear' }
 const DURATION_MAX_MS = 1000
 const OFFSET_MAX_PX = 24
 const EASINGS = ['ease', 'ease-out', 'linear']

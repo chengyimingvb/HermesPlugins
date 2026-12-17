@@ -1404,7 +1404,7 @@ function bubbleLayoutChecks() {
   }
 
   // `atom` is stubbed with a mutable atom; `store` is injected through setStore.
-  const api = new Function('atom', `${block}\nreturn { buildCss, bubbleFill, prefs, readPrefsFrom, savePrefs, PREF_DEFAULTS, normalizeColor, $prefs, setStore: s => { store = s } }`)(
+  const api = new Function('atom', `${block}\nreturn { buildCss, bubbleFill, prefs, readPrefsFrom, savePrefs, PREF_DEFAULTS, normalizeColor, $prefs, stampNewest, groupBatchEffect, stripStampsIn, setStore: s => { store = s } }`)(
     initial => {
       let value = initial
 
@@ -1431,7 +1431,7 @@ function bubbleLayoutChecks() {
   const bubbleRule = /\.composer-human-message:not\(\[data-hud-shell\] \*\):not\(\[data-slot='aui_edit-composer-root'\] \*\) \{([^}]*)\}/.exec(css)?.[1] ?? ''
   const PORTAL_BASE = 'var(--portal-conversation-fill, var(--ui-chat-bubble-background))'
   const DEFAULT_FILL =
-    `color-mix(in srgb, color-mix(in srgb, var(--ui-accent) 15%, ${PORTAL_BASE}) var(--user-bubble-keep, 100%), transparent)`
+    `color-mix(in srgb, color-mix(in srgb, var(--ui-accent) ${defaults.accentStrength}%, ${PORTAL_BASE}) var(--user-bubble-keep, 100%), transparent)`
   const PLAIN_FILL = `color-mix(in srgb, ${PORTAL_BASE} var(--user-bubble-keep, 100%), transparent)`
 
   // ── style element + settings wiring (static) ───────────────────────────────
@@ -1459,6 +1459,13 @@ function bubbleLayoutChecks() {
     ["colourField('bubbleColor'", "percentField('accentStrength'", "colourField('overlayColor'", "percentField("].every(part => source.includes(part)) &&
       source.includes("'overlayStrength'") &&
       /setDraft\(savePrefs\(draft\)\)/.test(source)
+  )
+  check(
+    'settings page exposes the entry animation knobs',
+    stripJsComments(source).includes("numberField('enterMs'") &&
+      stripJsComments(source).includes("'enterOffsetPx'") &&
+      stripJsComments(source).includes("easingField('enterEasing'") &&
+      stripJsComments(source).includes('ENTER_EASINGS.map(')
   )
 
   // ── scope ─────────────────────────────────────────────────────────────────
@@ -1540,11 +1547,15 @@ function bubbleLayoutChecks() {
 
   // ── fill preferences: base colour, accent strength, overlay colour + strength ─
   check(
-    'defaults: blank base, 15% accent, blank overlay, 15% overlay strength',
+    'defaults: blank base, 2% accent, blank overlay, 15% overlay strength',
     defaults.bubbleColor === '' &&
-      defaults.accentStrength === 15 &&
+      defaults.accentStrength === 2 &&
       defaults.overlayColor === '' &&
       defaults.overlayStrength === 15
+  )
+  check(
+    'entry animation defaults: 260ms, 10px rise, snap easing',
+    defaults.enterMs === 260 && defaults.enterOffsetPx === 10 && defaults.enterEasing === 'snap'
   )
   check('an empty record reads as the defaults', JSON.stringify(api.readPrefsFrom({})) === JSON.stringify(defaults))
   check('accentStrength 0 removes the accent mix entirely', api.bubbleFill({ ...defaults, accentStrength: 0 }) === PLAIN_FILL)
@@ -1578,7 +1589,7 @@ function bubbleLayoutChecks() {
   )
   check('accentStrength clamps high and low', api.readPrefsFrom({ accentStrength: 999 }).accentStrength === 100 && api.readPrefsFrom({ accentStrength: -5 }).accentStrength === 0)
   check('a numeric string is parsed', api.readPrefsFrom({ accentStrength: '40' }).accentStrength === 40)
-  check('an unparsable strength falls back to the default', api.readPrefsFrom({ accentStrength: 'abc' }).accentStrength === 15)
+  check('an unparsable strength falls back to the default', api.readPrefsFrom({ accentStrength: 'abc' }).accentStrength === 2)
   check('overlayStrength clamps too', api.readPrefsFrom({ overlayStrength: 999 }).overlayStrength === 100)
   check('a valid base hex colour survives (trimmed)', api.readPrefsFrom({ bubbleColor: ' #1f6feb ' }).bubbleColor === '#1f6feb')
   check('a valid overlay rgb() colour survives', api.readPrefsFrom({ overlayColor: 'rgba(255, 255, 255, 0.08)' }).overlayColor === 'rgba(255, 255, 255, 0.08)')
@@ -1614,6 +1625,184 @@ function bubbleLayoutChecks() {
     'the inline edit bubble is excluded from the bubble restyle',
     css.includes(":not([data-slot='aui_edit-composer-root'] *)")
   )
+
+  // ── entry animation: newest turn only ─────────────────────────────────────
+  const enterSelector = css
+    .split('\n')
+    .find(
+      line =>
+        line.includes('.composer-human-message') &&
+        line.includes('[data-bubble-layout-newest]') &&
+        line.trim().endsWith('{')
+    )
+
+  check(
+    'the entry animation targets only the stamped newest message group',
+    css.includes("[data-slot='aui_message-group'][data-bubble-layout-newest]") &&
+      Boolean(enterSelector) &&
+      enterSelector.startsWith(":root[data-shell='portal'] [data-slot='aui_thread-content']") &&
+      enterSelector.includes(':not([data-hud-shell] *)')
+  )
+  check(
+    'no :has() / :nth-last-child(… of …) selector is shipped (measured 20-30ms style recalc per mutation)',
+    !css.includes(':has(') && !css.includes(':nth-last-child(')
+  )
+  const stripped = stripJsComments(source)
+  check(
+    'the newest row is stamped from a MutationObserver microtask and cleared on dispose',
+    stripped.includes('new MutationObserver(') &&
+      stripped.includes('newest.setAttribute(NEWEST_ATTR') &&
+      stripped.includes('previous.removeAttribute(NEWEST_ATTR)') &&
+      /observer\?\.disconnect\(\)[\s\S]*?removeAttribute\(NEWEST_ATTR\)/.test(stripped)
+  )
+  check(
+    'the stamp is a difference write (an unchanged, still-stamped newest row is never re-stamped)',
+    stripped.includes('if (newest !== previous && animate) {') === false &&
+      stripped.includes('if (animate && (newest !== previous || newest.getAttribute(NEWEST_ATTR) === null)) {') &&
+      stripped.includes('if (previous && previous !== newest) {')
+  )
+  check(
+    'a batch is classified as touching a group / root, and every content root is rescanned (a swapped root gets stamped too)',
+    stripped.includes('const { touched, added } = groupBatchEffect(records)') &&
+      stripped.includes('for (const root of document.querySelectorAll(CONTENT_SLOT)) {') &&
+      stripped.includes('restamp(root, added || !stamped.has(root))') &&
+      /for \(const node of record\.removedNodes\) \{\s*stripStampsIn\(node\)/.test(stripped)
+  )
+  {
+    const makeGroup = () => {
+      const attrs = new Map()
+      const calls = { set: 0 }
+      return {
+        nodeType: 1,
+        attrs,
+        calls,
+        getAttribute: key => (key === 'data-slot' ? 'aui_message-group' : attrs.has(key) ? attrs.get(key) : null),
+        setAttribute: (key, value) => {
+          calls.set += 1
+          attrs.set(key, value)
+        },
+        removeAttribute: key => attrs.delete(key),
+        querySelector: () => null,
+        querySelectorAll: () => []
+      }
+    }
+    const makeRoot = groups => ({
+      querySelectorAll: selector => (selector === "[data-slot='aui_message-group']" ? groups : [])
+    })
+    const g1 = makeGroup()
+    const g2 = makeGroup()
+    const root = makeRoot([g1, g2])
+
+    const first = api.stampNewest(root, null, true)
+    check(
+      'stampNewest stamps only the last group, and a repeated call is a no-op (no re-add)',
+      first === g2 &&
+        g2.attrs.has('data-bubble-layout-newest') &&
+        !g1.attrs.has('data-bubble-layout-newest') &&
+        api.stampNewest(root, g2, true) === g2 &&
+        g2.calls.set === 1
+    )
+
+    const g3 = makeGroup()
+    const grown = makeRoot([g1, g2, g3])
+    check(
+      'a newer group moves the stamp: the old one loses it, the new one gains it',
+      api.stampNewest(grown, g2, true) === g3 &&
+        g3.attrs.has('data-bubble-layout-newest') &&
+        !g2.attrs.has('data-bubble-layout-newest')
+    )
+
+    const shrunk = makeRoot([g1])
+    check(
+      'a removal-only batch (animate false) drops the stale stamp without animating the older row that becomes newest',
+      api.stampNewest(shrunk, g3, false) === g1 &&
+        !g3.attrs.has('data-bubble-layout-newest') &&
+        !g1.attrs.has('data-bubble-layout-newest')
+    )
+
+    const g4 = makeGroup()
+    g4.setAttribute('data-bubble-layout-newest', '')
+    check(
+      'an empty root returns null and strips the previous stamp',
+      api.stampNewest(makeRoot([]), g4, true) === null && !g4.attrs.has('data-bubble-layout-newest')
+    )
+
+    const reattached = makeGroup()
+    reattached.setAttribute('data-bubble-layout-newest', '')
+    api.stripStampsIn(reattached)
+    api.stampNewest(makeRoot([reattached]), reattached, true)
+    check(
+      'a node re-inserted without its stamp (same object, newest === previous) gets the attribute back',
+      reattached.attrs.has('data-bubble-layout-newest')
+    )
+
+    const textNode = { nodeType: 3 }
+    const textOnly = api.groupBatchEffect([{ addedNodes: [textNode], removedNodes: [] }])
+    const addedBatch = api.groupBatchEffect([{ addedNodes: [g1], removedNodes: [] }])
+    const removedBatch = api.groupBatchEffect([{ addedNodes: [], removedNodes: [g1] }])
+    const hostRoot = {
+      nodeType: 1,
+      getAttribute: () => null,
+      querySelector: selector => (selector === "[data-slot='aui_message-group']" ? g1 : null),
+      querySelectorAll: () => []
+    }
+    const rootSwappedIn = api.groupBatchEffect([{ addedNodes: [hostRoot], removedNodes: [] }])
+    check(
+      'groupBatchEffect ignores text streaming, flags a group add/remove, and treats a whole content root carrying groups as an add',
+      !textOnly.touched &&
+        !textOnly.added &&
+        addedBatch.touched &&
+        addedBatch.added &&
+        removedBatch.touched &&
+        !removedBatch.added &&
+        rootSwappedIn.touched &&
+        rootSwappedIn.added
+    )
+
+    const stampedGroup = makeGroup()
+    stampedGroup.setAttribute('data-bubble-layout-newest', '')
+    const detached = { nodeType: 1, getAttribute: () => null, querySelectorAll: () => [stampedGroup] }
+    api.stripStampsIn(detached)
+    check('stripStampsIn clears the stamp from a removed subtree', !stampedGroup.attrs.has('data-bubble-layout-newest'))
+  }
+  check(
+    'only the user bubble animates (core already slides each assistant message in)',
+    !css.includes("aui_assistant-message-content')") &&
+      !enterSelector.includes('aui_assistant-message-content')
+  )
+  check(
+    'duration, easing and offset land in the rule and the keyframes',
+    css.includes('animation: bubble-layout-enter 260ms cubic-bezier(0.16, 1, 0.3, 1);') &&
+      css.includes('@keyframes bubble-layout-enter { from { opacity: 0; translate: 0 10px; } to { opacity: 1; translate: 0 0; } }')
+  )
+  check(
+    'every easing option maps to its own CSS timing function',
+    ['snap', 'ease-out', 'ease', 'linear'].every(option =>
+      option === 'snap'
+        ? api.buildCss({ ...defaults, enterEasing: 'snap' }).includes('cubic-bezier(0.16, 1, 0.3, 1)')
+        : api.buildCss({ ...defaults, enterEasing: option }).includes(`260ms ${option};`)
+    )
+  )
+  check(
+    'a negative offset sinks from above',
+    api.buildCss({ ...defaults, enterOffsetPx: -12 }).includes('translate: 0 -12px;')
+  )
+  check(
+    'enterMs 0 injects no animation rule at all (stock snap)',
+    (() => {
+      const off = api.buildCss({ ...defaults, enterMs: 0 })
+      return !off.includes('@keyframes') && !off.includes('animation:')
+    })()
+  )
+  check(
+    'enterMs clamps to 0..1000 and the offset to ±24',
+    api.readPrefsFrom({ enterMs: 5000 }).enterMs === 1000 &&
+      api.readPrefsFrom({ enterMs: -5 }).enterMs === 0 &&
+      api.readPrefsFrom({ enterOffsetPx: 99 }).enterOffsetPx === 24 &&
+      api.readPrefsFrom({ enterOffsetPx: -99 }).enterOffsetPx === -24
+  )
+  check('an unknown easing falls back to the default', api.readPrefsFrom({ enterEasing: 'bounce' }).enterEasing === 'snap')
+  check('a cleared enterMs falls back to the default, not 0', api.readPrefsFrom({ enterMs: '', enterOffsetPx: '  ' }).enterMs === 260 && api.readPrefsFrom({ enterOffsetPx: null }).enterOffsetPx === 10)
 
   // Storage round-trip: savePrefs normalises, writes the store AND the atom.
   const saved = api.savePrefs({ bubbleColor: ' #112233 ', accentStrength: 30 })
@@ -1692,8 +1881,8 @@ return { buildCss }`
         none.includes('[data-slot="aui_turn-work-summary"] { pointer-events: none; cursor: default; }')
     )
     check(
-      'line geometry defaults (12px gap, 24px min-height) are written into the CSS',
-      all.includes('margin-top: 12px;') && all.includes('min-height: 24px;')
+      'line geometry defaults (12px gap, 16px min-height) are written into the CSS',
+      all.includes('margin-top: 12px;') && all.includes('min-height: 16px;')
     )
     check(
       'line height and gap prefs reach the CSS',
@@ -1779,7 +1968,7 @@ return { readPrefsFrom, savePrefs, PREF_DEFAULTS }`
       api.readPrefsFrom({ lineHeightPx: 999, gapPx: -3 }).lineHeightPx === 64 &&
         api.readPrefsFrom({ lineHeightPx: 999, gapPx: -3 }).gapPx === 0
     )
-    check('line height / gap default cleanly', api.readPrefsFrom({}).lineHeightPx === 24 && api.readPrefsFrom({}).gapPx === 12)
+    check('line height / gap default cleanly', api.readPrefsFrom({}).lineHeightPx === 16 && api.readPrefsFrom({}).gapPx === 12)
     check('savePrefs clamps on the way in', api.savePrefs({ settleMs: 1 }).settleMs === 500)
     check('junk input cannot throw', typeof api.savePrefs(null).settleMs === 'number')
     check(
@@ -1987,6 +2176,7 @@ function sidebarToolkitChecks() {
   console.log('\n[logic] sidebar-toolkit · outline rule + project chat fold (shipped source)')
 
   const source = fs.readFileSync(path.join(REPO, 'veneer', 'src', 'sidebar-toolkit.js'), 'utf8')
+  const strippedSidebar = stripJsComments(source)
   const atomStub = initial => {
     let value = initial
 
@@ -2067,16 +2257,18 @@ function sidebarToolkitChecks() {
   // Prefs coercion: hand-edited storage must not poison the sweep.
   const prefsBlock = extract(source, ['const PREF_KEY =', 'function readPrefs()'])
   const prefsApi = prefsBlock
-    ? new Function(`${prefsBlock}\nreturn { PREF_DEFAULTS, clampLimit, readPrefsFrom }`)()
+    ? new Function(`${prefsBlock}\nreturn { PREF_DEFAULTS, clampLimit, normalizeEasing, readPrefsFrom }`)()
     : null
 
   check('prefs block extracted', Boolean(prefsApi))
   if (prefsApi) {
     check(
-      'defaults are 5 completed chats, the agent arc on, the project animation on, and no time window',
+      'defaults are 5 completed chats, the agent arc on, the project animation on, core curves and no time window',
       prefsApi.PREF_DEFAULTS.limit === 5 &&
         prefsApi.PREF_DEFAULTS.agentArc === true &&
         prefsApi.PREF_DEFAULTS.projectAnim === true &&
+        prefsApi.PREF_DEFAULTS.agentExpandEase === 'cubic-bezier(0.45, 0, 0.55, 1)' &&
+        prefsApi.PREF_DEFAULTS.agentCollapseEase === 'ease-in' &&
         !('hours' in prefsApi.PREF_DEFAULTS)
     )
     check(
@@ -2088,8 +2280,9 @@ function sidebarToolkitChecks() {
         prefsApi.clampLimit('') === 5
     )
     check(
-      'an hours-era record keeps its limit, drops hours and defaults the arc and animation on',
-      JSON.stringify(prefsApi.readPrefsFrom({ hours: 24, limit: 7 })) === '{"limit":7,"agentArc":true,"projectAnim":true}'
+      'an hours-era record keeps its limit, drops hours and defaults the arc, animation and curves',
+      JSON.stringify(prefsApi.readPrefsFrom({ hours: 24, limit: 7 })) ===
+        '{"limit":7,"agentArc":true,"projectAnim":true,"agentExpandEase":"cubic-bezier(0.45, 0, 0.55, 1)","agentCollapseEase":"ease-in"}'
     )
     check(
       'agentArc coercion: saved false stays false, a non-boolean falls back to the default',
@@ -2102,6 +2295,58 @@ function sidebarToolkitChecks() {
       prefsApi.readPrefsFrom({ projectAnim: false }).projectAnim === false &&
         prefsApi.readPrefsFrom({ projectAnim: 'no' }).projectAnim === true &&
         prefsApi.readPrefsFrom({}).projectAnim === true
+    )
+    check(
+      'agent curve coercion: keywords survive, a bezier is canonicalised, out-of-range x / garbage / non-string fall back',
+      prefsApi.readPrefsFrom({ agentExpandEase: ' ease-out ', agentCollapseEase: 'linear' }).agentExpandEase === 'ease-out' &&
+        prefsApi.readPrefsFrom({ agentCollapseEase: 'linear' }).agentCollapseEase === 'linear' &&
+        prefsApi.readPrefsFrom({ agentExpandEase: 'cubic-bezier(.45,0,.55,1)' }).agentExpandEase === 'cubic-bezier(0.45, 0, 0.55, 1)' &&
+        prefsApi.readPrefsFrom({ agentExpandEase: 'cubic-bezier(1.2, 0, 0.5, 1)' }).agentExpandEase === 'cubic-bezier(0.45, 0, 0.55, 1)' &&
+        prefsApi.readPrefsFrom({ agentExpandEase: 'cubic-bezier(0.2, 0, -0.5, 1)' }).agentExpandEase === 'cubic-bezier(0.45, 0, 0.55, 1)' &&
+        prefsApi.readPrefsFrom({ agentExpandEase: 'spring(1, 2, 3)' }).agentExpandEase === 'cubic-bezier(0.45, 0, 0.55, 1)' &&
+        prefsApi.readPrefsFrom({ agentCollapseEase: 42 }).agentCollapseEase === 'ease-in' &&
+        prefsApi.readPrefsFrom({}).agentExpandEase === 'cubic-bezier(0.45, 0, 0.55, 1)'
+    )
+    check(
+      'a bezier y value outside 0-1 is kept (overshoot is a real curve) while an x outside 0-1 falls back to the default',
+      prefsApi.normalizeEasing('cubic-bezier(0.3, -0.2, 0.7, 1.4)', 'fallback') === 'cubic-bezier(0.3, -0.2, 0.7, 1.4)' &&
+        prefsApi.normalizeEasing('cubic-bezier(-0.1, 0, 0.5, 1)', 'fallback') === 'fallback'
+    )
+    check(
+      'canonical output re-reads to itself (fixed notation: exponent form would be rejected on the next read)',
+      (() => {
+        const tiny = prefsApi.normalizeEasing('cubic-bezier(0.0000001, 0, 0.5, 1)', 'fallback')
+        const huge = prefsApi.normalizeEasing('cubic-bezier(0.3, 1000000, 0.7, 1)', 'fallback')
+        const neg = prefsApi.normalizeEasing('cubic-bezier(0.5, -0.00000000001, 0.5, 1)', 'fallback')
+        const shorthand = prefsApi.normalizeEasing('cubic-bezier(.5,0,.5,1)', 'fallback')
+
+        return (
+          tiny === 'cubic-bezier(0.0000001, 0, 0.5, 1)' &&
+          prefsApi.normalizeEasing(tiny, 'fallback') === tiny &&
+          huge === 'cubic-bezier(0.3, 1000000, 0.7, 1)' &&
+          prefsApi.normalizeEasing(huge, 'fallback') === huge &&
+          prefsApi.normalizeEasing('cubic-bezier(0.3, 1000000000000000000000, 0.7, 1)', 'fallback') === 'fallback' &&
+          neg === 'cubic-bezier(0.5, 0, 0.5, 1)' &&
+          prefsApi.normalizeEasing(neg, 'fallback') === neg &&
+          shorthand === 'cubic-bezier(0.5, 0, 0.5, 1)' &&
+          prefsApi.normalizeEasing(shorthand, 'fallback') === shorthand
+        )
+      })()
+    )
+    check(
+      'an over-long or adversarial string is rejected fast (length cap before the regex)',
+      (() => {
+        // unterminated digit run and a comma flood: both quadratic shapes for an
+        // ambiguous atom, so only the length cap keeps these fast
+        const shapes = [`cubic-bezier(${'1'.repeat(200000)}`, `cubic-bezier(${'1,'.repeat(100000)}`]
+
+        return shapes.every(shape => {
+          const started = performance.now()
+          const out = prefsApi.normalizeEasing(shape, 'fallback')
+
+          return out === 'fallback' && performance.now() - started < 50
+        })
+      })()
     )
   }
 
@@ -2275,7 +2520,7 @@ function sidebarToolkitChecks() {
   )
   check(
     'the sweep runs the agent arc pass after the live marks',
-    /sweepLiveMarks\(sidebar\)\s*\n\s*sweepAgentArcs\(sidebar, prefs\)\s*\n\s*retargetClipAnimations\(sidebar\)/.test(source)
+    /sweepLiveMarks\(sidebar\)\s*\n\s*sweepAgentArcs\(sidebar, prefs\)\s*\n\s*retargetClipAnimations\(sidebar, prefs\)/.test(strippedSidebar)
   )
   check(
     'dispose removes every arc node',
@@ -2434,7 +2679,7 @@ function sidebarToolkitChecks() {
   const motionBlock = extract(source, ['const PROJECT_MOTION_MS =', 'function unitRow('])
   const motionApi = motionBlock
     ? new Function(
-        `${motionBlock}\nreturn { PROJECT_MOTION_MS, projectMotionFrames, startProjectMotion, projectCollapseTarget, projectExpandAnimates, projectMotions, knownProjectChats, projectOpenStates }`
+        `${motionBlock}\nreturn { PROJECT_MOTION_MS, PROJECT_MOTION_EASE, projectMotionFrames, startProjectMotion, projectCollapseTarget, projectExpandAnimates, projectMotions, knownProjectChats, projectOpenStates }`
       )()
     : null
 
@@ -2478,13 +2723,15 @@ function sidebarToolkitChecks() {
       const animation = motionApi.startProjectMotion(chats, 0, 120)
 
       check(
-        'expand tween grows height and opacity from 0 to the list height, clipping while it runs',
+        'expand tween grows height and opacity from 0 to the list height linear, clipping while it runs',
         calls.length === 1 &&
           calls[0].frames[0].height === '0px' &&
           calls[0].frames[0].opacity === 0 &&
           calls[0].frames[1].height === '120px' &&
           calls[0].frames[1].opacity === 1 &&
           calls[0].options.duration === motionApi.PROJECT_MOTION_MS &&
+          calls[0].options.easing === 'linear' &&
+          motionApi.PROJECT_MOTION_EASE === 'linear' &&
           chats.style.overflow === 'hidden'
       )
       animation.fire('finish')
@@ -2622,6 +2869,15 @@ function sidebarToolkitChecks() {
       source.includes("t('settings.projectAnimLabel')")
   )
   check(
+    'agent curves reach the consumer, the settings inputs and the sidebar-click microtask',
+    /effect\.setKeyframes\(next\)\s*\}\s*applyClipEasing\(effect, frames, prefs\)/.test(strippedSidebar) &&
+      strippedSidebar.includes('effect.updateTiming({ easing })') &&
+      strippedSidebar.includes("textField('agentExpandEase', t('settings.agentExpandEaseLabel'), t('settings.agentExpandEaseHint'))") &&
+      strippedSidebar.includes("textField('agentCollapseEase', t('settings.agentCollapseEaseLabel'), t('settings.agentCollapseEaseHint'))") &&
+      /const onClick = event => \{[\s\S]*?origin\.closest\('\.portal-sidebar'\)[\s\S]*?syncClipDisclosures\(\)/.test(strippedSidebar) &&
+      strippedSidebar.includes('queueMicrotask(sync)')
+  )
+  check(
     'dispose cancels in-flight project tweens and clears the collapse map',
     source.includes('for (const entry of [...projectMotions])') &&
       source.includes('collapsingProjects = new WeakMap()')
@@ -2686,12 +2942,17 @@ function sidebarToolkitChecks() {
   }
 
   // Clip tween retarget: the fold shrinks the Agent body after core measured it.
-  const retargetBlock = extract(source, ['const CLIP_SELECTOR =', 'function retargetClipAnimations'])
-  const retargetApi = retargetBlock ? new Function(`${retargetBlock}\nreturn retargetHeightFrames`)() : null
+  const retargetBlock = extract(source, ['const CLIP_SELECTOR =', '// ── project expand / collapse animation'])
+  const retargetApi = retargetBlock
+    ? new Function(
+        `${retargetBlock}\nreturn { retargetHeightFrames, clipAnimationDirection, applyClipEasing, retargetClipAnimations }`
+      )()
+    : null
 
   check('clip retarget block extracted', Boolean(retargetApi))
   if (retargetApi) {
-    const expand = retargetApi([{ height: '0px' }, { height: '2000px' }], 400)
+    const retargetHeightFrames = retargetApi.retargetHeightFrames
+    const expand = retargetHeightFrames([{ height: '0px' }, { height: '2000px' }], 400)
 
     check(
       'an upward tween is retargeted to the folded height',
@@ -2702,7 +2963,7 @@ function sidebarToolkitChecks() {
     )
     check(
       'a collapse tween (last frame 0px) is left alone',
-      retargetApi(
+      retargetHeightFrames(
         [
           { height: '800px', offset: 0 },
           { height: '800px', offset: 0.16 },
@@ -2713,8 +2974,104 @@ function sidebarToolkitChecks() {
     )
     check(
       'an already-matching target is left alone',
-      retargetApi([{ height: '0px' }, { height: '400px' }], 400) === null &&
-        retargetApi([{ opacity: '0' }, { opacity: '1' }], 400) === null
+      retargetHeightFrames([{ height: '0px' }, { height: '400px' }], 400) === null &&
+        retargetHeightFrames([{ opacity: '0' }, { opacity: '1' }], 400) === null
+    )
+    check(
+      'clip direction comes from the last height frame: positive = expand, 0px = collapse, anything else unknown',
+      retargetApi.clipAnimationDirection([{ height: '0px' }, { height: '120px' }]) === 'expand' &&
+        retargetApi.clipAnimationDirection([
+          { height: '800px', offset: 0 },
+          { height: '800px', offset: 0.16 },
+          { height: '0px', offset: 1 }
+        ]) === 'collapse' &&
+        retargetApi.clipAnimationDirection([{ opacity: '0' }, { opacity: '1' }]) === '' &&
+        retargetApi.clipAnimationDirection([]) === ''
+    )
+    {
+      const calls = []
+      const effect = { updateTiming: timing => calls.push(timing) }
+      const prefs = { agentExpandEase: 'linear', agentCollapseEase: 'ease-in' }
+
+      retargetApi.applyClipEasing(effect, [{ height: '0px' }, { height: '120px' }], prefs)
+      retargetApi.applyClipEasing(effect, [{ height: '120px' }, { height: '0px' }], prefs)
+
+      check(
+        'the running clip tween gets the curve for its direction through updateTiming',
+        calls.length === 2 && calls[0].easing === 'linear' && calls[1].easing === 'ease-in'
+      )
+    }
+    {
+      const timing = []
+      let frames = [{ height: '0px' }, { height: '900px' }]
+      const effect = {
+        getKeyframes: () => frames,
+        setKeyframes: next => {
+          frames = next
+        },
+        updateTiming: next => timing.push(next)
+      }
+      const animation = { playState: 'running', effect }
+      const clip = { scrollHeight: 300, getAnimations: () => [animation] }
+      const sidebar = { querySelectorAll: sel => (sel.includes('portal-agent-body-clip') ? [clip] : []) }
+      const prefs = { agentExpandEase: 'linear', agentCollapseEase: 'ease-in' }
+
+      retargetApi.retargetClipAnimations(sidebar, prefs)
+
+      check(
+        'the sweep pass retargets the folded height and sets the expand curve on the same tween',
+        frames[1].height === '300px' && timing.length === 1 && timing[0].easing === 'linear'
+      )
+      animation.playState = 'finished'
+      frames = [{ height: '0px' }, { height: '900px' }]
+      timing.length = 0
+
+      retargetApi.retargetClipAnimations(sidebar, prefs)
+
+      check(
+        'a settled animation (not running) is never touched',
+        frames[1].height === '900px' && timing.length === 0
+      )
+    }
+    {
+      const timing = []
+      const effect = {
+        getKeyframes: () => [{ height: '0px' }, { height: '120px' }],
+        setKeyframes: () => {},
+        updateTiming: next => timing.push(next)
+      }
+
+      retargetApi.applyClipEasing(effect, [{ height: '0px' }, { height: '120px' }], { agentExpandEase: 'linear', agentCollapseEase: 'ease-in' })
+      effect.getTiming = () => ({ easing: 'linear' })
+      retargetApi.applyClipEasing(effect, [{ height: '0px' }, { height: '120px' }], { agentExpandEase: 'linear', agentCollapseEase: 'ease-in' })
+      effect.getTiming = () => ({ easing: 'ease-in' })
+      retargetApi.applyClipEasing(effect, [{ height: '0px' }, { height: '120px' }], { agentExpandEase: 'linear', agentCollapseEase: 'ease-in' })
+      check(
+        'updateTiming is called once when the running curve differs, and skipped when getTiming reports the requested curve already',
+        timing.length === 2 &&
+          timing[0].easing === 'linear' &&
+          timing[1].easing === 'linear'
+      )
+    }
+    check(
+      'a row tween (no height frame), a missing pref and an effect without updateTiming are left alone',
+      (() => {
+        const calls = []
+        const effect = { updateTiming: timing => calls.push(timing) }
+        const prefs = { agentExpandEase: 'linear', agentCollapseEase: 'ease-in' }
+
+        retargetApi.applyClipEasing(effect, [{ opacity: '0' }, { opacity: '1' }], prefs)
+        retargetApi.applyClipEasing(effect, [{ height: '0px' }, { height: '10px' }], null)
+        retargetApi.applyClipEasing(effect, [{ height: '0px' }, { height: '10px' }], { agentExpandEase: '' })
+
+        try {
+          retargetApi.applyClipEasing({}, [{ height: '0px' }, { height: '10px' }], prefs)
+        } catch {
+          return false
+        }
+
+        return calls.length === 0
+      })()
     )
   }
   check(
@@ -3074,17 +3431,23 @@ function chatSwitchFadeChecks() {
   const base = css.slice(baseStart, css.indexOf('}', baseStart) + 1)
 
   check(
-    'defaults: resting rule declares only the fade transition (180ms ease)',
-    /^\s*\{\s*transition: opacity 180ms ease, translate 180ms ease;\s*\}$/.test(base) && !base.includes('opacity: 0'),
+    'defaults: resting rule declares only the fade transition (360ms linear)',
+    /^\s*\{\s*transition: opacity 360ms linear;\s*\}$/.test(base) && !base.includes('opacity: 0'),
     base.replace(/\s+/g, ' ').slice(0, 120)
   )
 
   const hold = css.slice(css.indexOf(api.SWITCHING) + api.SWITCHING.length)
 
   check(
-    'hold rule hides instantly: no transition, opacity 0, 6px rise pending by default',
-    /^\s*\{\s*transition: none;\s*opacity: 0;\s*translate: 0 6px;\s*\}/.test(hold.slice(0, hold.indexOf('}') + 1)),
+    'hold rule hides instantly: no transition, opacity 0, no rise at the default 0 offset',
+    /^\s*\{\s*transition: none;\s*opacity: 0;\s*\}/.test(hold.slice(0, hold.indexOf('}') + 1)),
     hold.split('\n').slice(0, 6).join(' ')
+  )
+  check(
+    'a non-zero offset adds the rise to the default hold rule',
+    /^\s*\{\s*transition: none;\s*opacity: 0;\s*translate: 0 6px;\s*\}/.test(
+      api.buildCss({ ...api.PREF_DEFAULTS, translatePx: 6 }).split(api.SWITCHING)[1]?.trimStart().slice(0, 80) ?? ''
+    )
   )
   check('no !important', !css.includes('!important'))
   check(
@@ -3106,7 +3469,7 @@ function chatSwitchFadeChecks() {
   check(
     'easing reaches the transition',
     api.buildCss({ ...api.PREF_DEFAULTS, easing: 'ease-out' }).includes(
-      'transition: opacity 180ms ease-out, translate 180ms ease-out;'
+      'transition: opacity 360ms ease-out;'
     )
   )
 
@@ -3116,23 +3479,23 @@ function chatSwitchFadeChecks() {
     api.clampDuration(-5) === 0 &&
       api.clampDuration(9999) === 1000 &&
       api.clampDuration('240') === 240 &&
-      api.clampDuration('abc') === 180 &&
-      api.clampDuration('') === 180
+      api.clampDuration('abc') === 360 &&
+      api.clampDuration('') === 360
   )
   check(
     'offset clamps to -24..24 and falls back on garbage',
     api.clampOffset(-99) === -24 &&
       api.clampOffset(99) === 24 &&
       api.clampOffset('-4') === -4 &&
-      api.clampOffset('abc') === 6 &&
-      api.clampOffset(null) === 6
+      api.clampOffset('abc') === 0 &&
+      api.clampOffset(null) === 0
   )
   check(
-    'easing accepts only the three curves, else falls back to ease',
+    'easing accepts only the three curves, else falls back to linear',
     api.normalizeEasing('linear') === 'linear' &&
       api.normalizeEasing('ease-out') === 'ease-out' &&
-      api.normalizeEasing('steps(4)') === 'ease' &&
-      api.normalizeEasing(undefined) === 'ease'
+      api.normalizeEasing('steps(4)') === 'linear' &&
+      api.normalizeEasing(undefined) === 'linear'
   )
   check(
     'readPrefsFrom(garbage) yields the defaults',
@@ -3183,8 +3546,8 @@ function chatSwitchFadeChecks() {
   check(
     'save lands in storage clamped and re-renders the live stylesheet',
     storageData[api.PREF_KEY]?.durationMs === 320 &&
-      storageData[api.PREF_KEY]?.translatePx === 6 &&
-      created[0].textContent.includes('transition: opacity 320ms ease, translate 320ms ease;')
+      storageData[api.PREF_KEY]?.translatePx === 0 &&
+      created[0].textContent.includes('transition: opacity 320ms linear;')
   )
 
   api.savePrefs({ durationMs: 99999, translatePx: -999, easing: 'bogus' })
@@ -3193,7 +3556,7 @@ function chatSwitchFadeChecks() {
     'out-of-range and bogus values clamp before they reach the CSS',
     storageData[api.PREF_KEY]?.durationMs === 1000 &&
       storageData[api.PREF_KEY]?.translatePx === -24 &&
-      storageData[api.PREF_KEY]?.easing === 'ease' &&
+      storageData[api.PREF_KEY]?.easing === 'linear' &&
       created[0].textContent.includes('translate: 0 -24px;')
   )
 
@@ -3344,6 +3707,107 @@ function veneerChecks() {
 
   check('veneer registers one i18n bundle with all module namespaces',
     calls.i18n === 1 && Boolean(calls.bundles.zh.layout) && Boolean(calls.bundles.zh.sidebar) && Boolean(calls.bundles.zh.fade) && Boolean(calls.bundles.zh.veneer) && !calls.bundles.zh.process)
+
+  // Shell i18n parity: leaf key sets must match across locales, and every key
+  // the settings page reads (literal t('...') plus the per-module template
+  // keys) must resolve to non-empty copy in BOTH locales.
+  const shellText = (() => {
+    const start = source.indexOf('const VENEER_MESSAGES = {')
+    const end = source.indexOf('// ── preferences (ctx.storage)', start)
+
+    return start === -1 || end === -1 ? '' : source.slice(start, end)
+  })()
+  const shellMessages = (() => {
+    if (!shellText) {
+      return null
+    }
+
+    try {
+      return new Function(`${shellText}\nreturn VENEER_MESSAGES`)()
+    } catch {
+      return null
+    }
+  })()
+  const shellRequired = [
+    'intro',
+    'enable',
+    'button.save',
+    'button.reset',
+    'toast.saved',
+    ...['layout', 'process', 'sidebar', 'fade'].flatMap(ns => [`switches.${ns}.label`, `switches.${ns}.hint`])
+  ]
+  const shellPage = (() => {
+    const start = source.indexOf('// ── settings page')
+    const end = source.indexOf('// ── module scope', start)
+
+    return start === -1 || end === -1 ? '' : source.slice(start, end)
+  })()
+  const shellUsed = [...new Set([...shellPage.matchAll(/\bt\('([A-Za-z0-9_.]+)'/g)].map(match => match[1]))]
+  const shellMissing = shellMessages
+    ? [...new Set([...shellRequired, ...shellUsed])].filter(key => !hasCopy(shellMessages.zh, key) || !hasCopy(shellMessages.en, key))
+    : shellRequired
+  check(
+    'the Veneer shell carries the same leaf key set in zh and en, and every key its settings page reads resolves in both',
+    Boolean(shellMessages) &&
+      JSON.stringify(leafPaths(shellMessages.zh).sort()) === JSON.stringify(leafPaths(shellMessages.en).sort()) &&
+      shellUsed.length >= 5 &&
+      shellMissing.length === 0,
+    shellMissing.join(', ') || `${shellUsed.length} literal keys`
+  )
+  // Manifest sanity: folded description shape and the stated defaults match the
+  // module PREF_DEFAULTS (tokens a prose edit must keep true).
+  const manifest = fs.readFileSync(path.join(REPO, 'veneer', 'plugin.yaml'), 'utf8')
+  const manifestCheck = (() => {
+    const lines = manifest.split(/\r?\n/)
+    const nameOk = /^name: veneer$/m.test(manifest)
+    const versionOk = /^version: "\d+\.\d+\.\d+"$/m.test(manifest)
+    const descStart = lines.findIndex(line => line === 'description: >-')
+    let shapeOk = descStart !== -1
+    const desc = []
+
+    if (descStart !== -1) {
+      for (let i = descStart + 1; i < lines.length; i += 1) {
+        const line = lines[i]
+
+        // next top-level mapping key ends the folded block; anything else
+        // (tab, missing indent, a column-0 line without a key colon) must be a
+        // 2-space continuation (a tab or missing indent is malformed, not a stop)
+        if (/^[A-Za-z_][A-Za-z0-9_-]*\s*:/.test(line)) {
+          break
+        }
+
+        if (line.includes('\t') || (line.trim() !== '' && !/^  \S/.test(line))) {
+          shapeOk = false
+        }
+
+        desc.push(line.trim())
+      }
+    }
+
+    // one phrase per module: a substring token can survive deleting one of two
+    // occurrences (the description carries 'linear' twice)
+    const expectedPhrases = [
+      'bubble-layout tints the user bubble with 2%',
+      'newest-turn entry animation (260 ms, 10 px rise, snap',
+      'bubble-process line height 16 px',
+      'project expand-collapse tween 180 ms linear',
+      'cubic-bezier(0.45, 0, 0.55, 1) and ease-in',
+      'chat-switch fade 360 ms, offset 0, linear'
+    ]
+    const text = desc.join(' ').replace(/\s+/g, ' ')
+    const missingDefaults = expectedPhrases.filter(phrase => !text.includes(phrase))
+
+    return {
+      ok: nameOk && versionOk && shapeOk && desc.length > 0 && missingDefaults.length === 0,
+      missingDefaults
+    }
+  })()
+  check(
+    'plugin.yaml carries name/version and a folded description stating the current module defaults',
+    manifestCheck.ok,
+    manifestCheck.missingDefaults.join(', ')
+  )
+
   check(
     'veneer contributes its settings page',
     calls.pages[0].id === 'prefs' && calls.pages[0].title === 'Veneer' && calls.pages.filter(page => page.title === 'Veneer').length === 1

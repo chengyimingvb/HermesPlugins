@@ -71,6 +71,13 @@
  *    to unmount. Knob `projectAnim` on the Settings page; reduced motion
  *    skips both directions.
  *
+ * 6. Agent disclosure curve: core builds the Agent card's expand / collapse
+ *    height tween as WAAPI on the disclosure clip. The sweep rewrites that
+ *    animation's easing in place (`updateTiming`), using the per-direction
+ *    curves on the settings page; a collapse click has no DOM mutation to
+ *    sweep on, so a microtask after the click re-runs the pass. Core frame
+ *    timings (400/190ms) and every other tween stay as shipped.
+ *
  * Plain ESM, loaded uncompiled. No bare imports beyond `@hermes/plugin-sdk`,
  * `react` and `react/jsx-runtime`.
  */
@@ -194,7 +201,11 @@ const MESSAGES = {
       agentArcLabel: 'Agent 运行中流光',
       agentArcHint: 'Agent 下有对话正在运行时，在其卡片边缘叠加品牌色流光（保留展开时的描边）。',
       projectAnimLabel: '项目展开 / 收起动画',
-      projectAnimHint: '展开或收起侧栏中的项目时，对话列表以高度和淡入淡出过渡；关闭则恢复即时显隐。'
+      projectAnimHint: '展开或收起侧栏中的项目时，对话列表以高度和淡入淡出过渡；关闭则恢复即时显隐。',
+      agentExpandEaseLabel: 'Agent 展开曲线',
+      agentExpandEaseHint: '默认 cubic-bezier(0.45, 0, 0.55, 1)（原生）。可填 linear / ease / ease-in / ease-out / ease-in-out 或 cubic-bezier(x1, y1, x2, y2)，x 需在 0–1；无效值回落默认。',
+      agentCollapseEaseLabel: 'Agent 收起曲线',
+      agentCollapseEaseHint: '默认 ease-in（原生）。填法同展开曲线；无效值回落默认。'
     },
     button: { save: '保存', reset: '恢复默认' },
     toast: { saved: '已保存' },
@@ -211,7 +222,11 @@ const MESSAGES = {
       agentArcLabel: 'Running-agent arc',
       agentArcHint: 'While a chat under an Agent is running, overlays a brand-coloured travelling arc on the Agent card (the expanded outline stays).',
       projectAnimLabel: 'Project expand / collapse animation',
-      projectAnimHint: 'Height and fade tween when a sidebar project expands or collapses; off restores the instant swap.'
+      projectAnimHint: 'Height and fade tween when a sidebar project expands or collapses; off restores the instant swap.',
+      agentExpandEaseLabel: 'Agent expand curve',
+      agentExpandEaseHint: 'Default cubic-bezier(0.45, 0, 0.55, 1) (stock). Accepts linear / ease / ease-in / ease-out / ease-in-out or cubic-bezier(x1, y1, x2, y2) with x in 0-1; an invalid value falls back to the default.',
+      agentCollapseEaseLabel: 'Agent collapse curve',
+      agentCollapseEaseHint: 'Default ease-in (stock). Same syntax as the expand curve; an invalid value falls back to the default.'
     },
     button: { save: 'Save', reset: 'Reset' },
     toast: { saved: 'Saved' },
@@ -255,7 +270,14 @@ function translate(key, ...args) {
 // sweep. The field clamps to its range on read and on write.
 
 const PREF_KEY = 'prefs'
-const PREF_DEFAULTS = { limit: 5, agentArc: true, projectAnim: true }
+const PREF_DEFAULTS = {
+  limit: 5,
+  agentArc: true,
+  projectAnim: true,
+  // Core's own curves (portal-sidebar-motion.ts): expand cubic-bezier(.45,0,.55,1), collapse ease-in.
+  agentExpandEase: 'cubic-bezier(0.45, 0, 0.55, 1)',
+  agentCollapseEase: 'ease-in'
+}
 const LIMIT_MIN = 1
 const LIMIT_MAX = 50
 
@@ -264,6 +286,63 @@ function clampLimit(value) {
   const n = numeric ? Math.round(Number(value)) : NaN
 
   return Number.isFinite(n) ? Math.min(LIMIT_MAX, Math.max(LIMIT_MIN, n)) : PREF_DEFAULTS.limit
+}
+
+const EASING_KEYWORDS = new Set(['linear', 'ease', 'ease-in', 'ease-out', 'ease-in-out'])
+/** Inputs longer than this are not a curve; rejects before the regex runs (ReDoS guard). */
+const EASING_MAX_LEN = 64
+/** magnitude cap keeps every number in fixed notation (toFixed throws above 1e21) */
+const EASING_NUMBER_MAX = 1e6
+const BEZIER_RE =
+  /^cubic-bezier\(\s*(-?(?:\d+(?:\.\d+)?|\.\d+))\s*,\s*(-?(?:\d+(?:\.\d+)?|\.\d+))\s*,\s*(-?(?:\d+(?:\.\d+)?|\.\d+))\s*,\s*(-?(?:\d+(?:\.\d+)?|\.\d+))\s*\)$/
+
+/** Fixed-notation text for a parsed number: String() switches to exponent form
+ *  below 1e-6 (or from 1e21), which the regex would reject on the next read. */
+function formatEasingNumber(value) {
+  const raw = String(value)
+
+  if (!raw.includes('e')) {
+    return raw
+  }
+
+  const fixed = value.toFixed(10).replace(/\.?0+$/, '')
+
+  // a tiny negative y rounds to '-0'; canonical output must re-read identically
+  return fixed === '-0' ? '0' : fixed
+}
+
+/** A CSS easing `updateTiming` accepts: the keywords or a cubic-bezier with x in 0..1. */
+function normalizeEasing(value, fallback) {
+  const text = typeof value === 'string' ? value.trim() : ''
+
+  if (text.length > EASING_MAX_LEN) {
+    return fallback
+  }
+
+  if (EASING_KEYWORDS.has(text)) {
+    return text
+  }
+
+  const match = BEZIER_RE.exec(text)
+
+  if (!match) {
+    return fallback
+  }
+
+  const nums = match.slice(1, 5).map(Number)
+
+  if (
+    !nums.every(Number.isFinite) ||
+    nums.some(n => Math.abs(n) > EASING_NUMBER_MAX) ||
+    nums[0] < 0 ||
+    nums[0] > 1 ||
+    nums[2] < 0 ||
+    nums[2] > 1
+  ) {
+    return fallback
+  }
+
+  return `cubic-bezier(${nums.map(formatEasingNumber).join(', ')})`
 }
 
 let store = null
@@ -276,7 +355,9 @@ function readPrefsFrom(raw) {
   return {
     limit: clampLimit(source.limit),
     agentArc: typeof source.agentArc === 'boolean' ? source.agentArc : PREF_DEFAULTS.agentArc,
-    projectAnim: typeof source.projectAnim === 'boolean' ? source.projectAnim : PREF_DEFAULTS.projectAnim
+    projectAnim: typeof source.projectAnim === 'boolean' ? source.projectAnim : PREF_DEFAULTS.projectAnim,
+    agentExpandEase: normalizeEasing(source.agentExpandEase, PREF_DEFAULTS.agentExpandEase),
+    agentCollapseEase: normalizeEasing(source.agentCollapseEase, PREF_DEFAULTS.agentCollapseEase)
   }
 }
 
@@ -454,7 +535,54 @@ function retargetHeightFrames(frames, targetPx) {
   return next
 }
 
-function retargetClipAnimations(sidebar) {
+/**
+ * Direction of a disclosure clip's height tween, read from its last frame:
+ * `0px` is a collapse (core's collapse keyframes end at zero), a positive px
+ * is an expand. Anything else (a row tween, an unexpected shape) is `''`.
+ */
+function clipAnimationDirection(frames) {
+  if (!Array.isArray(frames) || frames.length === 0) {
+    return ''
+  }
+
+  const last = frames[frames.length - 1]
+  const height = last && typeof last.height === 'string' ? Number.parseFloat(last.height) : NaN
+
+  if (!Number.isFinite(height)) {
+    return ''
+  }
+
+  return height === 0 ? 'collapse' : 'expand'
+}
+
+/** Rewrite the running clip tween's easing in place to the user's curve for its
+ *  direction (read from the pre-retarget frames: a transient scrollHeight of 0
+ *  must not turn an expand into a collapse). */
+function applyClipEasing(effect, frames, prefs) {
+  const direction = clipAnimationDirection(frames)
+
+  if (!direction || !prefs || typeof effect.updateTiming !== 'function') {
+    return
+  }
+
+  const easing = direction === 'collapse' ? prefs.agentCollapseEase : prefs.agentExpandEase
+
+  if (typeof easing !== 'string' || !easing) {
+    return
+  }
+
+  if (typeof effect.getTiming === 'function' && effect.getTiming()?.easing === easing) {
+    return
+  }
+
+  try {
+    effect.updateTiming({ easing })
+  } catch {
+    // An engine refusal leaves core's own curve in place.
+  }
+}
+
+function retargetClipAnimations(sidebar, prefs) {
   if (typeof sidebar.querySelectorAll !== 'function') {
     return
   }
@@ -475,11 +603,14 @@ function retargetClipAnimations(sidebar) {
         continue
       }
 
-      const next = retargetHeightFrames(effect.getKeyframes(), clip.scrollHeight)
+      const frames = effect.getKeyframes()
+      const next = retargetHeightFrames(frames, clip.scrollHeight)
 
       if (next) {
         effect.setKeyframes(next)
       }
+
+      applyClipEasing(effect, frames, prefs)
     }
   }
 }
@@ -495,7 +626,9 @@ function retargetClipAnimations(sidebar) {
 // reduce case is checked here and leaves both directions to core.
 
 const PROJECT_MOTION_MS = 180
-const PROJECT_MOTION_EASE = 'cubic-bezier(0.2, 0.8, 0.2, 1)'
+// linear: the project list's own expand / collapse curve (user-tuned: ease-out
+// over the list read as a lagging start next to core's Agent disclosure).
+const PROJECT_MOTION_EASE = 'linear'
 const PROJECT_ROW_SELECTOR = '.portal-project-row'
 const PROJECT_GROUP_SELECTOR = '[data-slot="portal-project-group"]'
 
@@ -1105,7 +1238,24 @@ function sweep() {
 
     sweepLiveMarks(sidebar)
     sweepAgentArcs(sidebar, prefs)
-    retargetClipAnimations(sidebar)
+    retargetClipAnimations(sidebar, prefs)
+  }
+}
+
+/**
+ * Re-run the disclosure pass outside a sweep: a collapse click produces no
+ * DOM mutation, so its height tween is only reachable in a microtask after
+ * React's click commit.
+ */
+function syncClipDisclosures() {
+  if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') {
+    return
+  }
+
+  const prefs = $prefs.get()
+
+  for (const sidebar of document.querySelectorAll('.portal-sidebar')) {
+    retargetClipAnimations(sidebar, prefs)
   }
 }
 
@@ -1125,6 +1275,15 @@ function SettingsPage() {
       children: [
         jsx('span', { className: 'text-xs font-medium', children: label }),
         jsx(Input, { type: 'number', min, max, step, value: draft[key], onChange: set(key) }),
+        jsx('span', { className: 'text-xs', style: MUTED, children: hint })
+      ]
+    })
+  const textField = (key, label, hint) =>
+    jsxs('label', {
+      className: 'flex flex-col gap-1',
+      children: [
+        jsx('span', { className: 'text-xs font-medium', children: label }),
+        jsx(Input, { type: 'text', value: draft[key], onChange: set(key) }),
         jsx('span', { className: 'text-xs', style: MUTED, children: hint })
       ]
     })
@@ -1157,6 +1316,8 @@ function SettingsPage() {
         ]
       }),
       jsx('div', { className: 'text-xs', style: MUTED, children: t('settings.projectAnimHint') }),
+      textField('agentExpandEase', t('settings.agentExpandEaseLabel'), t('settings.agentExpandEaseHint')),
+      textField('agentCollapseEase', t('settings.agentCollapseEaseLabel'), t('settings.agentCollapseEaseHint')),
       jsxs('div', {
         className: 'flex gap-2 pt-1',
         children: [
@@ -1275,7 +1436,27 @@ export default {
     })
 
     const onClick = event => {
-      const target = event.target instanceof Element ? event.target.closest(`${MORE_SELECTOR} button`) : null
+      const origin = event.target instanceof Element ? event.target : null
+
+      // Any click inside the sidebar may have toggled a disclosure (the Agent
+      // card's collapse tween has no DOM mutation to sweep on). React commits
+      // the state synchronously in this click, so a microtask sees the tween
+      // and re-applies the user's easing curve before the first frame paints.
+      if (origin && origin.closest('.portal-sidebar')) {
+        const sync = () => {
+          if (!disposed) {
+            syncClipDisclosures()
+          }
+        }
+
+        if (typeof queueMicrotask === 'function') {
+          queueMicrotask(sync)
+        } else {
+          Promise.resolve().then(sync)
+        }
+      }
+
+      const target = origin ? origin.closest(`${MORE_SELECTOR} button`) : null
 
       if (!target) {
         return

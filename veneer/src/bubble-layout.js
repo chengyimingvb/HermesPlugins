@@ -20,6 +20,18 @@
  * running window without a reload; var(--ui-accent) keeps it following live
  * accent changes.
  *
+ * Entry animation: the newest turn only — the message group that carries the
+ * `data-bubble-layout-newest` stamp, written from a MutationObserver microtask
+ * in register() (a CSS `:has(~ …)` / `:nth-last-child(… of …)` selector names
+ * the same row but costs 20–30ms of style recalc per mutation on a long
+ * transcript, which stalls the send frame and breaks follow-to-bottom). A CSS
+ * animation plays once per mount, so the row the user just sent rises and fades
+ * in while already-mounted history stays still. Only the user bubble animates:
+ * core already slides every assistant message in (`useEnterAnimation`, 180ms),
+ * and a second transform on the content read as a double motion. Knobs
+ * (duration / offset / easing) sit on the Veneer settings page; duration 0
+ * injects no animation rules at all.
+ *
  * No core edit. Disable the plugin to restore the stock layout.
  *
  * Plain ESM, loaded uncompiled. Only react / react/jsx-runtime /
@@ -28,7 +40,19 @@
 
 import { useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
-import { atom, Button, host, Input, usePluginI18n, useValue } from '@hermes/plugin-sdk'
+import {
+  atom,
+  Button,
+  host,
+  Input,
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+  usePluginI18n,
+  useValue
+} from '@hermes/plugin-sdk'
 
 const ID = 'bubble-layout'
 /** Merged veneer bundle: messages live under the veneer plugin, namespaced per module. */
@@ -41,6 +65,11 @@ const STYLE_ID = 'bubble-layout-css'
 /** The portal shell's transcript column, excluding the HUD band. */
 const SCOPE = ":root[data-shell='portal'] [data-slot='aui_thread-content']"
 const NOT_HUD = ':not([data-hud-shell] *)'
+
+/** Newest-turn stamp: written by the observer in register(), read by the CSS. */
+const NEWEST_ATTR = 'data-bubble-layout-newest'
+const GROUP_SLOT = "[data-slot='aui_message-group']"
+const CONTENT_SLOT = "[data-slot='aui_thread-content']"
 
 // ── i18n ─────────────────────────────────────────────────────────────────
 // Strings live in this plugin's own bundles; the app's active locale picks one.
@@ -61,7 +90,20 @@ const MESSAGES = {
       overlayHint: '在底色（含强调色混合）之上再叠一层颜色，如 #ffffff（配合下方强度，通常设 5–15）；留空不生效。',
       overlayStrengthLabel: '叠加色强度（%）',
       overlayStrengthHint: '叠加色在最终气泡底色里占的比例；叠加色留空时不生效。',
-      transparencyHint: '透明度仍由「设置 ▸ 外观 ▸ 消息气泡透明度」控制。'
+      transparencyHint: '透明度仍由「设置 ▸ 外观 ▸ 消息气泡透明度」控制。',
+      enterLabel: '新消息出现动画（ms）',
+      enterHint:
+        '0–1000；0 = 关闭动画，气泡直接出现。从下方上浮并淡入，只作用于最新一回合（后面没有更新的消息行），加载历史或切换对话时该对话最新那条也会播一次。',
+      enterOffsetLabel: '出现位移（px）',
+      enterOffsetHint: '−24–24；正数从下方上浮，负数从上方落下，0 = 只淡入不动。',
+      enterEasingLabel: '缓动曲线',
+      enterEasingHint: '出现动画从 0 到 1 的速度曲线；snap 起手快、末尾平滑吸附到位（无回弹）。',
+      enterEasing: {
+        snap: 'snap（上滑吸附）',
+        'ease-out': 'ease-out（起手最快）',
+        ease: 'ease（先快后慢）',
+        linear: 'linear（匀速）'
+      }
     },
     button: { save: '保存', reset: '恢复默认' },
     toast: { saved: '已保存' }
@@ -81,7 +123,20 @@ const MESSAGES = {
       overlayHint: 'An extra colour layered over the base (after the accent mix), e.g. #ffffff with a small strength (5–15); blank disables it.',
       overlayStrengthLabel: 'Overlay strength (%)',
       overlayStrengthHint: 'Share of the overlay colour in the final bubble fill; ignored while the overlay colour is blank.',
-      transparencyHint: 'The native transparency setting (Settings ▸ Appearance ▸ Message Bubble) still applies.'
+      transparencyHint: 'The native transparency setting (Settings ▸ Appearance ▸ Message Bubble) still applies.',
+      enterLabel: 'New-message entry animation (ms)',
+      enterHint:
+        '0–1000; 0 turns it off and bubbles appear instantly. Rises from below while fading in, newest turn only (no later message row); loading history or switching chats replays it once for that transcript’s newest row.',
+      enterOffsetLabel: 'Entry offset (px)',
+      enterOffsetHint: '−24–24; positive rises from below, negative drops from above, 0 = fade only.',
+      enterEasingLabel: 'Easing curve',
+      enterEasingHint: 'How the entry goes 0 → 1; snap starts fast and settles into place without overshoot.',
+      enterEasing: {
+        snap: 'snap (slide up and settle)',
+        'ease-out': 'ease-out (fast start)',
+        ease: 'ease (slow finish)',
+        linear: 'linear (constant)'
+      }
     },
     button: { save: 'Save', reset: 'Reset' },
     toast: { saved: 'Saved' }
@@ -99,13 +154,27 @@ const MESSAGES = {
 const PREF_KEY = 'prefs'
 const PREF_DEFAULTS = {
   bubbleColor: '',
-  accentStrength: 15,
+  accentStrength: 2,
   overlayColor: '',
-  overlayStrength: 15
+  overlayStrength: 15,
+  enterMs: 260,
+  enterOffsetPx: 10,
+  enterEasing: 'snap'
 }
 const COLOR_MAX = 100
 const STRENGTH_MIN = 0
 const STRENGTH_MAX = 100
+const ENTER_MS_MAX = 1000
+const ENTER_OFFSET_MAX = 24
+const ENTER_EASINGS = ['snap', 'ease-out', 'ease', 'linear']
+/** CSS easing for each option: `snap` decelerates into place with no overshoot
+ *  (an overshoot read as a wobble on the sticky prompt). */
+const ENTER_EASING_CSS = {
+  snap: 'cubic-bezier(0.16, 1, 0.3, 1)',
+  'ease-out': 'ease-out',
+  ease: 'ease',
+  linear: 'linear'
+}
 
 const COLOR_PATTERN =
   /^(?:#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})|(?:rgb|rgba|hsl|hsla|hwb|lab|lch|oklab|oklch|color|color-mix)\([^()]*\)|[a-z]+)$/i
@@ -141,6 +210,17 @@ const clampPercent = (value, fallback) => {
   return Number.isFinite(n) ? Math.min(STRENGTH_MAX, Math.max(STRENGTH_MIN, n)) : fallback
 }
 
+const clampInt = (value, min, max, fallback) => {
+  const numeric = typeof value === 'number' || (typeof value === 'string' && value.trim() !== '')
+  const n = numeric ? Math.round(Number(value)) : NaN
+
+  return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback
+}
+
+const clampEnterMs = value => clampInt(value, 0, ENTER_MS_MAX, PREF_DEFAULTS.enterMs)
+const clampEnterOffset = value => clampInt(value, -ENTER_OFFSET_MAX, ENTER_OFFSET_MAX, PREF_DEFAULTS.enterOffsetPx)
+const normalizeEnterEasing = value => (ENTER_EASINGS.includes(value) ? value : PREF_DEFAULTS.enterEasing)
+
 let store = null
 
 /** `readPrefs`' coercion over an in-memory draft (the settings page's shape). */
@@ -151,7 +231,10 @@ function readPrefsFrom(raw) {
     bubbleColor: normalizeColor(source.bubbleColor),
     accentStrength: clampPercent(source.accentStrength, PREF_DEFAULTS.accentStrength),
     overlayColor: normalizeColor(source.overlayColor),
-    overlayStrength: clampPercent(source.overlayStrength, PREF_DEFAULTS.overlayStrength)
+    overlayStrength: clampPercent(source.overlayStrength, PREF_DEFAULTS.overlayStrength),
+    enterMs: clampEnterMs(source.enterMs),
+    enterOffsetPx: clampEnterOffset(source.enterOffsetPx),
+    enterEasing: normalizeEnterEasing(source.enterEasing)
   }
 }
 
@@ -241,6 +324,40 @@ const bubbleFill = p => {
  * --dt-line-height (1.5 on the classic root — the portal transcript shadows
  * that var to 1.6, so the number is pinned).
  */
+
+/** Keyframes name for the newest-turn entry animation. */
+const ENTER_KEYFRAMES = 'bubble-layout-enter'
+
+/**
+ * Entry animation for the NEWEST turn only: the message group with no later
+ * group. A CSS animation plays once per mount, so scoping to that group makes
+ * the bubble the user just sent animate while already-mounted history stays
+ * still. Only the user bubble animates — core already slides every assistant
+ * message in (useEnterAnimation, 180ms), so a second transform there reads as
+ * a double motion. duration 0 returns no lines at all (stock snap). No
+ * fill-mode: the translate must not outlive the animation on a sticky bubble.
+ */
+const enterCss = p => {
+  const source = p && typeof p === 'object' ? p : {}
+  const duration = clampEnterMs(source.enterMs)
+  const offset = clampEnterOffset(source.enterOffsetPx)
+  const easing = ENTER_EASING_CSS[normalizeEnterEasing(source.enterEasing)]
+
+  if (duration === 0) {
+    return []
+  }
+
+  return [
+    '/* entry animation: newest turn only (stamped by the observer), user bubble only —',
+    '   core already slides each assistant message in (useEnterAnimation, 180ms), so a',
+    '   second transform there reads as a double motion */',
+    `${SCOPE} ${GROUP_SLOT}[${NEWEST_ATTR}] [data-slot='aui_turn-pair']${NOT_HUD} .composer-human-message:not([data-slot='aui_edit-composer-root'] *) {`,
+    `  animation: ${ENTER_KEYFRAMES} ${duration}ms ${easing};`,
+    '}',
+    `@keyframes ${ENTER_KEYFRAMES} { from { opacity: 0; translate: 0 ${offset}px; } to { opacity: 1; translate: 0 0; } }`
+  ]
+}
+
 const buildCss = p => {
   const fill = bubbleFill(p)
 
@@ -287,7 +404,92 @@ const buildCss = p => {
     '  padding: 0 0 0 0.25rem;',
     `  background-color: ${fill};`,
     '}',
+    ...enterCss(p)
   ].join('\n')
+}
+
+// ── newest-turn stamp ───────────────────────────────────────────────────────
+
+/** Last message group inside one transcript content root, or null. */
+const newestGroupOf = root => {
+  const groups = root.querySelectorAll(GROUP_SLOT)
+
+  return groups.length ? groups[groups.length - 1] : null
+}
+
+/**
+ * Write the newest-turn stamp for one content root as a DIFFERENCE write and
+ * return the group it now belongs to (null when the root has no group).
+ * `animate` false (a removal-only batch) drops a stale stamp without replaying
+ * the entry animation on the older row that becomes newest.
+ */
+function stampNewest(root, previous, animate) {
+  const newest = newestGroupOf(root)
+
+  if (previous && previous !== newest) {
+    previous.removeAttribute(NEWEST_ATTR)
+  }
+
+  if (!newest) {
+    return null
+  }
+
+  // Re-add when the attribute is missing too: a node that was detached and
+  // re-inserted is the same object (newest === previous) but lost its stamp.
+  if (animate && (newest !== previous || newest.getAttribute(NEWEST_ATTR) === null)) {
+    newest.setAttribute(NEWEST_ATTR, '')
+  }
+
+  return newest
+}
+
+/**
+ * A mutation only matters when it brings or removes a whole message group (or
+ * a content root carrying them): streaming text inside the newest group leaves
+ * the stamp alone.
+ */
+const carriesGroup = node =>
+  node.nodeType === 1 &&
+  (node.getAttribute('data-slot') === 'aui_message-group' || Boolean(node.querySelector(GROUP_SLOT)))
+
+/** Drop the stamp from a node or any descendant leaving the document. */
+function stripStampsIn(node) {
+  if (node.nodeType !== 1) {
+    return
+  }
+
+  if (node.getAttribute(NEWEST_ATTR) !== null) {
+    node.removeAttribute(NEWEST_ATTR)
+  }
+
+  for (const el of node.querySelectorAll(`[${NEWEST_ATTR}]`)) {
+    el.removeAttribute(NEWEST_ATTR)
+  }
+}
+
+/** Whether one mutation batch added or removed a message group / content root. */
+function groupBatchEffect(records) {
+  let added = false
+  let touched = false
+
+  for (const record of records) {
+    for (const node of record.addedNodes) {
+      if (carriesGroup(node)) {
+        touched = true
+        added = true
+      }
+    }
+
+    if (!added) {
+      for (const node of record.removedNodes) {
+        if (carriesGroup(node)) {
+          touched = true
+        }
+      }
+    }
+  }
+
+  return { touched, added }
 }
 
 // ── settings page ─────────────────────────────────────────────────────────
@@ -345,6 +547,35 @@ function SettingsPage() {
         jsx('span', { className: 'text-xs', style: MUTED, children: hint })
       ]
     })
+  const numberField = (key, label, hint, min, max) =>
+    jsxs('label', {
+      className: 'flex flex-col gap-1',
+      children: [
+        jsx('span', { className: 'text-xs font-medium', children: label }),
+        jsx(Input, { type: 'number', min, max, step: 1, value: draft[key], onChange: set(key) }),
+        jsx('span', { className: 'text-xs', style: MUTED, children: hint })
+      ]
+    })
+  const easingField = (key, label, hint) =>
+    jsxs('label', {
+      className: 'flex flex-col gap-1',
+      children: [
+        jsx('span', { className: 'text-xs font-medium', children: label }),
+        jsxs(Select, {
+          value: normalizeEnterEasing(draft[key]),
+          onValueChange: value => setDraft(previous => ({ ...previous, [key]: value })),
+          children: [
+            jsx(SelectTrigger, { style: { width: '14rem' }, children: jsx(SelectValue, {}) }),
+            jsx(SelectContent, {
+              children: ENTER_EASINGS.map(option =>
+                jsx(SelectItem, { value: option, children: t(`settings.enterEasing.${option}`) }, option)
+              )
+            })
+          ]
+        }),
+        jsx('span', { className: 'text-xs', style: MUTED, children: hint })
+      ]
+    })
 
   return jsxs('div', {
     className: 'flex flex-col gap-3 text-sm',
@@ -359,6 +590,15 @@ function SettingsPage() {
         t('settings.overlayStrengthHint')
       ),
       jsx('div', { className: 'text-xs', style: MUTED, children: t('settings.transparencyHint') }),
+      numberField('enterMs', t('settings.enterLabel'), t('settings.enterHint'), 0, ENTER_MS_MAX),
+      numberField(
+        'enterOffsetPx',
+        t('settings.enterOffsetLabel'),
+        t('settings.enterOffsetHint'),
+        -ENTER_OFFSET_MAX,
+        ENTER_OFFSET_MAX
+      ),
+      easingField('enterEasing', t('settings.enterEasingLabel'), t('settings.enterEasingHint')),
       jsxs('div', {
         className: 'flex gap-2 pt-1',
         children: [
@@ -385,7 +625,7 @@ function SettingsPage() {
 export default {
   id: ID,
   name: 'Bubble layout',
-  description: 'Makes the user chat bubble span the conversation column in the Portal shell, with classic bubble styling, left-aligned text and accent-mixed fill — knobs on the Veneer settings page.',
+  description: 'Makes the user chat bubble span the conversation column in the Portal shell: classic styling, left-aligned text, accent-mixed fill, newest-turn entry animation — knobs on the Veneer page.',
   messages: MESSAGES,
   settings: SettingsPage,
   register(ctx) {
@@ -413,6 +653,57 @@ export default {
       style.textContent = buildCss(prefs())
     })
 
+    // ── newest-turn stamp ──────────────────────────────────────────────────
+    // CSS has no cheap way to name "the last message group": `:has(~ …)` and
+    // `:nth-last-child(1 of …)` both re-run a sibling match over the whole
+    // transcript on every mutation — measured 27–29ms (has) / 21ms (nth) per
+    // appended row at 1,200 turns / 15.6k nodes, vs ~1ms without, and 1.7ms
+    // with this attribute. That stall is what made sending a message hitch and
+    // broke the follow-to-bottom settle, so the row is stamped from a
+    // MutationObserver microtask instead: before paint, so the animation still
+    // starts on the mount frame, and as a DIFFERENCE write, so an unchanged
+    // newest row is never re-stamped (re-adding the attribute restarts it).
+    const stamped = new WeakMap()
+    let observer = null
+
+    const restamp = (root, animate) => {
+      const stamp = stampNewest(root, stamped.get(root) || null, animate)
+
+      if (stamp) {
+        stamped.set(root, stamp)
+      } else {
+        stamped.delete(root)
+      }
+    }
+
+    if (typeof MutationObserver === 'function') {
+      observer = new MutationObserver(records => {
+        for (const record of records) {
+          for (const node of record.removedNodes) {
+            stripStampsIn(node)
+          }
+        }
+
+        const { touched, added } = groupBatchEffect(records)
+
+        if (!touched) {
+          return
+        }
+
+        // Rescan every content root: a chat switch can swap or drop the whole
+        // root, whose mutation target sits outside any content slot.
+        for (const root of document.querySelectorAll(CONTENT_SLOT)) {
+          restamp(root, added || !stamped.has(root))
+        }
+      })
+
+      observer.observe(document.documentElement || document.body, { childList: true, subtree: true })
+
+      for (const root of document.querySelectorAll(CONTENT_SLOT)) {
+        restamp(root, true)
+      }
+    }
+
     // A <style> is not a registered contribution: disabling or unloading the
     // plugin would leave it applied until the window reloads. The runtime
     // loader disposes the previous incarnation BEFORE register() on a reload,
@@ -421,6 +712,11 @@ export default {
       ctx.onDispose(() => {
         unsubscribe()
         style.remove()
+        observer?.disconnect()
+
+        for (const el of document.querySelectorAll(`[${NEWEST_ATTR}]`)) {
+          el.removeAttribute(NEWEST_ATTR)
+        }
       })
     }
   }

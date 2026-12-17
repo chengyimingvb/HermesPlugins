@@ -2,13 +2,13 @@
 
 Hermes 桌面端的**外观综合插件**：把原本四个独立插件（`bubble-layout`、`bubble-process`、`sidebar-toolkit`、`chat-switch-fade`）合成一个插件，每个功能保留独立作用域、独立偏好和独立拆卸。
 
-**Settings ▸ Plugins ▸ Veneer** 一页装下全部设置：四个子开关，每个开关下方就是该功能的参数区块（控件与默认值沿用原插件）。插件不再注册旧名独立设置页。
+**Settings ▸ Plugins ▸ Veneer** 一页装下全部设置：四个子开关，每个开关下方就是该功能的参数区块（控件沿用原插件，部分默认值有调整：bubble-layout 强调色混色 2%、最新消息出现动画 260ms / 10px / snap；bubble-process 行高 16px；sidebar-toolkit 项目展开收起 180ms linear、Agent 卡片展开曲线默认 cubic-bezier(0.45, 0, 0.55, 1)、收起曲线默认 ease-in；chat-switch-fade 360ms / 位移 0 / linear）。插件不再注册旧名独立设置页。
 
 | 子开关（命名空间） | 原插件 | 参数区块 |
 |---|---|---|
-| `layout` | `bubble-layout` | 气泡铺满对话列 / 底色混色 |
+| `layout` | `bubble-layout` | 气泡铺满对话列 / 底色混色 / 最新消息出现动画 |
 | `process` | `bubble-process` | 运行中一轮折叠成一行状态 |
-| `sidebar` | `sidebar-toolkit` | 描边 / 旧对话折叠 / 运行流光 / 项目展开收起动画 |
+| `sidebar` | `sidebar-toolkit` | 描边 / 旧对话折叠 / 运行流光 / 项目展开收起动画 / Agent 展开收起曲线 |
 | `fade` | `chat-switch-fade` | 切换对话淡入 |
 
 - 关闭某个子开关只拆卸该模块自己的 observer / timer / 事件监听 / `<style>` 等注册，其余三个继续运行；它的参数区块随开关隐藏。子开关保存于 `hermes.plugin.veneer.switches`。

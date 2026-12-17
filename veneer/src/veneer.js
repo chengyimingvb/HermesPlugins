@@ -52,7 +52,7 @@ const VENEER_MESSAGES = {
     switches: {
       layout: {
         label: '气泡布局（铺满对话列）',
-        hint: '用户气泡占满对话列、文字左对齐，气泡底色随强调色混色；参数见下方。'
+        hint: '用户气泡占满对话列、文字左对齐，气泡底色随强调色混色，最新一条消息出现动画；参数见下方。'
       },
       process: {
         label: '运行过程折叠成一行',
@@ -67,6 +67,7 @@ const VENEER_MESSAGES = {
         hint: '切换对话时对话区淡入（可加上浮）；参数见下方。'
       }
     },
+    enable: '启用此功能',
     button: { save: '保存', reset: '恢复默认' },
     toast: { saved: '已保存' }
   },
@@ -76,7 +77,7 @@ const VENEER_MESSAGES = {
     switches: {
       layout: {
         label: 'Bubble layout (full column)',
-        hint: 'User bubble spans the conversation column, left-aligned, fill mixed with the accent; knobs below.'
+        hint: 'User bubble spans the conversation column, left-aligned, fill mixed with the accent, newest-message entry animation; knobs below.'
       },
       process: {
         label: 'Running turn as one line',
@@ -91,6 +92,7 @@ const VENEER_MESSAGES = {
         hint: 'Fades (optionally lifts) the transcript when switching chats; knobs below.'
       }
     },
+    enable: 'Enable this feature',
     button: { save: 'Save', reset: 'Reset' },
     toast: { saved: 'Saved' }
   }
@@ -146,6 +148,13 @@ function saveSwitches(next) {
 
 const MUTED = { color: 'var(--ui-text-tertiary)' }
 const SECTION_STYLE = { borderTop: '1px solid var(--ui-stroke-tertiary)', paddingTop: 12 }
+const TITLE_STYLE = {
+  borderLeft: '4px solid var(--ui-accent)',
+  backgroundColor: 'color-mix(in srgb, var(--ui-accent) 16%, transparent)',
+  padding: '6px 10px',
+  borderRadius: 6,
+  lineHeight: 1.3
+}
 
 function VeneerSettingsPage({ modules }) {
   const rawT = usePluginI18n(VENEER_ID)
@@ -164,6 +173,11 @@ function VeneerSettingsPage({ modules }) {
             className: 'flex flex-col gap-2',
             style: SECTION_STYLE,
             children: [
+              jsx('div', {
+                className: 'flex items-center text-lg font-semibold',
+                style: { ...TITLE_STYLE, color: 'var(--ui-text-primary)' },
+                children: t(`switches.${ns}.label`)
+              }),
               jsxs('label', {
                 className: 'flex items-center gap-2',
                 children: [
@@ -171,7 +185,7 @@ function VeneerSettingsPage({ modules }) {
                     checked: Boolean(draft[ns]),
                     onCheckedChange: value => setDraft(previous => ({ ...previous, [ns]: value === true }))
                   }),
-                  jsx('span', { className: 'text-xs font-medium', children: t(`switches.${ns}.label`) })
+                  jsx('span', { className: 'text-xs font-medium', children: t('enable') })
                 ]
               }),
               jsx('span', { className: 'text-xs', style: MUTED, children: t(`switches.${ns}.hint`) }),
@@ -306,7 +320,7 @@ function createModuleScope(ctx, ns, legacyId, offs) {
 export default {
   id: VENEER_ID,
   name: 'Veneer',
-  description: 'One appearance bundle for the desktop UI — bubble layout, running-turn process line, sidebar fixes and chat-switch fade, each behind its own switch and teardown on the Veneer settings page.',
+  description: 'One appearance bundle for the desktop UI — bubble layout + entry animation, running-turn line, sidebar fixes and chat-switch fade, each with its own switch and teardown on the Veneer page.',
   register(ctx) {
     veneerStore = ctx.storage
     $switches.set(readSwitches())

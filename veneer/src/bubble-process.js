@@ -82,7 +82,7 @@ const PREF_DEFAULTS = {
   toolRows: true,
   coreRow: true,
   settleMs: 3000,
-  lineHeightPx: 24,
+  lineHeightPx: 16,
   gapPx: 12
 }
 const SETTLE_MIN_MS = 500
@@ -170,7 +170,7 @@ const STYLE_ID = 'bubble-process-css'
  * paragraph rhythm under prose. Classic keeps the dither square.
  */
 const lineCss = p => {
-  const lineHeightPx = Number.isFinite(p?.lineHeightPx) ? p.lineHeightPx : 24
+  const lineHeightPx = Number.isFinite(p?.lineHeightPx) ? p.lineHeightPx : 16
   const gapPx = Number.isFinite(p?.gapPx) ? p.gapPx : 12
 
   return (
