@@ -74,7 +74,7 @@ const $stepSince = atom(0)
 const $progress = atom('')
 
 // ── preferences (ctx.storage) ────────────────────────────────────────────
-// Edited in Settings ▸ Plugins ▸ Bubble process, persisted per profile. Read
+// Edited on the Veneer settings page, persisted per profile. Read
 // through a coercing reader: a hand-edited record must not poison the CSS.
 
 const PREF_KEY = 'prefs'
@@ -462,7 +462,7 @@ function turnSeconds(since) {
   return Math.max(0, Math.floor((Date.now() - since) / 1000))
 }
 
-// ── Settings ▸ Plugins ▸ Bubble process ──────────────────────────────────
+// ── settings block (rendered on the Veneer settings page) ────────────────
 // A LOCAL draft, written on Save: per-keystroke writes would push half-typed
 // numbers into live rules.
 const HINT_STYLE = { fontSize: 11, color: 'var(--ui-text-tertiary)', lineHeight: 1.5 }
@@ -558,7 +558,8 @@ function SettingsPage() {
 export default {
   id: ID,
   name: 'Bubble process',
-  description: 'Collapses the running turn into one live status line under the assistant bubble (action, step, timers, progress) and hides its tool and thinking rows — Settings ▸ Plugins ▸ Bubble process.',
+  description: 'Collapses the running turn into one live status line under the assistant bubble (action, step, timers, progress) and hides its tool and thinking rows — knobs on the Veneer settings page.',
+  settings: SettingsPage,
   register(ctx) {
     store = ctx.storage
     $prefs.set(readPrefs())
@@ -1664,16 +1665,6 @@ export default {
       host.state.focusedSessionId,
       host.state.awaitingResponse
     ].map(state => state.subscribe(syncBusy))
-
-    if (typeof ctx.registerSettingsPage === 'function') {
-      ctx.registerSettingsPage({
-        id: 'prefs-process',
-        title: 'Bubble process',
-        icon: 'comment-discussion',
-        order: 72,
-        render: () => jsx(SettingsPage, {})
-      })
-    }
 
     if (typeof ctx.onDispose === 'function') {
       ctx.onDispose(() => {

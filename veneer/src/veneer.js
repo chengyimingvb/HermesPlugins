@@ -10,9 +10,10 @@
  *   fade    — transcript fades in when switching chats (chat-switch-fade)
  *
  * Each module keeps its own lexical scope (a factory function), its own
- * Settings page, its own preferences and its own teardown. The veneer Settings
- * page (Settings ▸ Plugins ▸ Veneer) carries the four switches: turning one off
- * disposes only that module's registrations, observers, timers and <style>.
+ * preferences and its own teardown. One Settings page (Settings ▸ Plugins ▸
+ * Veneer) carries the four switches with each module's knobs under its own
+ * switch: turning one off disposes only that module's registrations, observers,
+ * timers and <style>.
  *
  * Preferences: each module's record is stored under `<ns>.prefs` in the veneer
  * plugin's storage (`hermes.plugin.veneer.<ns>.prefs`). On first read a missing
@@ -47,23 +48,23 @@ const SWITCH_DEFAULTS = { layout: true, process: true, sidebar: true, fade: true
 
 const VENEER_MESSAGES = {
   zh: {
-    intro: '四个外观功能合在一个插件里。关闭某一个只会停用它自己的样式、监听和设置页，其余保持运行；各功能的细项设置在自己的页面里。',
+    intro: '四个外观功能合在一个插件里。关闭某一个只会停用它自己的样式、监听和参数区块，其余保持运行；各功能的参数在对应开关下方。',
     switches: {
       layout: {
         label: '气泡布局（铺满对话列）',
-        hint: '用户气泡占满对话列、文字左对齐，气泡底色随强调色混色；细项在「Bubble layout」页。'
+        hint: '用户气泡占满对话列、文字左对齐，气泡底色随强调色混色；参数见下方。'
       },
       process: {
         label: '运行过程折叠成一行',
-        hint: '运行中一轮隐藏工具行/思考行，在气泡下方显示一行实时动作、步数与计时；细项在「Bubble process」页。'
+        hint: '运行中一轮隐藏工具行/思考行，在气泡下方显示一行实时动作、步数与计时；参数见下方。'
       },
       sidebar: {
         label: '侧边栏修复与增强',
-        hint: 'Agent 卡片描边、项目内旧对话折叠、鼠标点击后的状态显示、Agent 运行中流光；细项在「Sidebar toolkit」页。'
+        hint: 'Agent 卡片描边、项目内旧对话折叠、鼠标点击后的状态显示、Agent 运行中流光；参数见下方。'
       },
       fade: {
         label: '切换对话淡入',
-        hint: '切换对话时对话区淡入（可加上浮）；细项在「Chat switch fade」页。'
+        hint: '切换对话时对话区淡入（可加上浮）；参数见下方。'
       }
     },
     button: { save: '保存', reset: '恢复默认' },
@@ -71,23 +72,23 @@ const VENEER_MESSAGES = {
   },
   en: {
     intro:
-      'Four appearance features in one plugin. Turning one off disposes only its own styles, listeners and settings page; the rest keep running. Per-feature knobs live on their own pages.',
+      'Four appearance features in one plugin. Turning one off disposes only its own styles, listeners and knob block; the rest keep running. Per-feature knobs sit under each switch.',
     switches: {
       layout: {
         label: 'Bubble layout (full column)',
-        hint: 'User bubble spans the conversation column, left-aligned, fill mixed with the accent; knobs on the Bubble layout page.'
+        hint: 'User bubble spans the conversation column, left-aligned, fill mixed with the accent; knobs below.'
       },
       process: {
         label: 'Running turn as one line',
-        hint: 'Hides the live turn tool/thinking rows and shows one live activity line (action, step, timers); knobs on the Bubble process page.'
+        hint: 'Hides the live turn tool/thinking rows and shows one live activity line (action, step, timers); knobs below.'
       },
       sidebar: {
         label: 'Sidebar fixes and enhancements',
-        hint: 'Agent card outline, project chat fold, mouse-click-safe status, running-agent arc; knobs on the Sidebar toolkit page.'
+        hint: 'Agent card outline, project chat fold, mouse-click-safe status, running-agent arc; knobs below.'
       },
       fade: {
         label: 'Chat switch fade',
-        hint: 'Fades (optionally lifts) the transcript when switching chats; knobs on the Chat switch fade page.'
+        hint: 'Fades (optionally lifts) the transcript when switching chats; knobs below.'
       }
     },
     button: { save: 'Save', reset: 'Reset' },
@@ -144,8 +145,9 @@ function saveSwitches(next) {
 // ── settings page ──────────────────────────────────────────────────────────
 
 const MUTED = { color: 'var(--ui-text-tertiary)' }
+const SECTION_STYLE = { borderTop: '1px solid var(--ui-stroke-tertiary)', paddingTop: 12 }
 
-function VeneerSettingsPage() {
+function VeneerSettingsPage({ modules }) {
   const rawT = usePluginI18n(VENEER_ID)
   const t = (key, ...args) => rawT(`veneer.${key}`, ...args)
   const saved = useValue($switches)
@@ -159,7 +161,8 @@ function VeneerSettingsPage() {
         jsxs(
           'div',
           {
-            className: 'flex flex-col gap-1',
+            className: 'flex flex-col gap-2',
+            style: SECTION_STYLE,
             children: [
               jsxs('label', {
                 className: 'flex items-center gap-2',
@@ -171,14 +174,18 @@ function VeneerSettingsPage() {
                   jsx('span', { className: 'text-xs font-medium', children: t(`switches.${ns}.label`) })
                 ]
               }),
-              jsx('span', { className: 'text-xs', style: MUTED, children: t(`switches.${ns}.hint`) })
+              jsx('span', { className: 'text-xs', style: MUTED, children: t(`switches.${ns}.hint`) }),
+              // Knobs live with the module that owns them; a stopped module has
+              // no bound store, so its block only shows while the switch is on.
+              saved[ns] && modules[ns].settings ? jsx(modules[ns].settings, {}) : null
             ]
           },
           ns
         )
       ),
       jsxs('div', {
-        className: 'flex gap-2 pt-1',
+        className: 'flex gap-2',
+        style: SECTION_STYLE,
         children: [
           jsx(Button, {
             size: 'sm',
@@ -267,10 +274,6 @@ function createModuleScope(ctx, ns, legacyId, offs) {
         }
       }
 
-      if (prop === 'registerSettingsPage') {
-        return page => remember(target.registerSettingsPage(page))
-      }
-
       if (prop === 'onEvent') {
         return (type, listener) => remember(target.onEvent(type, listener))
       }
@@ -303,7 +306,7 @@ function createModuleScope(ctx, ns, legacyId, offs) {
 export default {
   id: VENEER_ID,
   name: 'Veneer',
-  description: 'One appearance bundle for the desktop UI — bubble layout, running-turn process line, sidebar fixes and chat-switch fade, each behind its own switch, settings page and teardown.',
+  description: 'One appearance bundle for the desktop UI — bubble layout, running-turn process line, sidebar fixes and chat-switch fade, each behind its own switch and teardown on the Veneer settings page.',
   register(ctx) {
     veneerStore = ctx.storage
     $switches.set(readSwitches())
@@ -337,7 +340,7 @@ export default {
         title: 'Veneer',
         icon: 'paintcan',
         order: 70,
-        render: () => jsx(VeneerSettingsPage, {})
+        render: () => jsx(VeneerSettingsPage, { modules })
       })
     }
 

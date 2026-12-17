@@ -1,17 +1,17 @@
 # veneer
 
-Hermes 桌面端的**外观综合插件**：把原本四个独立插件（`bubble-layout`、`bubble-process`、`sidebar-toolkit`、`chat-switch-fade`）合成一个插件，每个功能保留独立作用域、独立设置页、独立偏好和独立拆卸。
+Hermes 桌面端的**外观综合插件**：把原本四个独立插件（`bubble-layout`、`bubble-process`、`sidebar-toolkit`、`chat-switch-fade`）合成一个插件，每个功能保留独立作用域、独立偏好和独立拆卸。
 
-**Settings ▸ Plugins ▸ Veneer** 顶部有四个子开关，细项仍在各自的页面：
+**Settings ▸ Plugins ▸ Veneer** 一页装下全部设置：四个子开关，每个开关下方就是该功能的参数区块（控件与默认值沿用原插件）。插件不再注册旧名独立设置页。
 
-| 子开关（命名空间） | 原插件 | 设置页 |
+| 子开关（命名空间） | 原插件 | 参数区块 |
 |---|---|---|
-| `layout` | `bubble-layout` | Bubble layout（气泡铺满对话列 / 底色混色） |
-| `process` | `bubble-process` | Bubble process（运行中一轮折叠成一行状态） |
-| `sidebar` | `sidebar-toolkit` | Sidebar toolkit（描边 / 旧对话折叠 / 运行流光） |
-| `fade` | `chat-switch-fade` | Chat switch fade（切换对话淡入） |
+| `layout` | `bubble-layout` | 气泡铺满对话列 / 底色混色 |
+| `process` | `bubble-process` | 运行中一轮折叠成一行状态 |
+| `sidebar` | `sidebar-toolkit` | 描边 / 旧对话折叠 / 运行流光 |
+| `fade` | `chat-switch-fade` | 切换对话淡入 |
 
-- 关闭某个子开关只拆卸该模块自己的 observer / timer / 事件监听 / `<style>` / 设置页 / i18n 之外的注册；其它三个继续运行。子开关保存于 `hermes.plugin.veneer.switches`。
+- 关闭某个子开关只拆卸该模块自己的 observer / timer / 事件监听 / `<style>` 等注册，其余三个继续运行；它的参数区块随开关隐藏。子开关保存于 `hermes.plugin.veneer.switches`。
 - 各模块偏好存于 `hermes.plugin.veneer.<ns>.prefs`；首次读取缺失时回退读旧插件的 `hermes.plugin.<legacy-id>.prefs`，旧用户已调好的值不会丢，保存一次后写入新键。
 - 禁用整个插件（Settings ▸ Plugins）即恢复原生行为。
 

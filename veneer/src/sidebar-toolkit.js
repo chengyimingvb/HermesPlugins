@@ -29,7 +29,7 @@
  *    inside the first `limit` never shifts the fold boundary; an active row
  *    past the limit is shown on top of the `limit`. A `Show more (N)` row
  *    after the project's chats reveals the folded ones, `Show less` folds
- *    them again. The number lives in Settings ▸ Plugins ▸ Sidebar toolkit
+ *    them again. The number lives on the Veneer settings page
  *    (ctx.storage, saved per profile).
  *
  * The SDK has no list-level slot either (only per-row decorations), so this
@@ -1018,8 +1018,9 @@ function SettingsPage() {
 export default {
   id: ID,
   name: 'Sidebar toolkit',
-  description: 'Sidebar fixes: stable Agent card outline, running-agent arc, folded project chats, mouse-click-safe roll-up — Settings ▸ Plugins ▸ Sidebar toolkit.',
+  description: 'Sidebar fixes: stable Agent card outline, running-agent arc, folded project chats, mouse-click-safe roll-up — knobs on the Veneer settings page.',
   messages: MESSAGES,
+  settings: SettingsPage,
   register(ctx) {
     ctxRef = ctx
     store = ctx.storage
@@ -1029,16 +1030,6 @@ export default {
     }
 
     $prefs.set(readPrefs())
-
-    if (typeof ctx.registerSettingsPage === 'function') {
-      ctx.registerSettingsPage({
-        id: 'prefs-sidebar',
-        title: 'Sidebar toolkit',
-        icon: 'list-tree',
-        order: 71,
-        render: () => jsx(SettingsPage, {})
-      })
-    }
 
     if (typeof document === 'undefined') {
       return

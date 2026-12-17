@@ -1446,7 +1446,10 @@ function bubbleLayoutChecks() {
   check('rules are removed on dispose', /onDispose\(\(\) => \{[\s\S]*?style\.remove\(\)/.test(source))
   check('dispose unsubscribes first', /onDispose\(\(\) => \{[\s\S]*?unsubscribe\(\)[\s\S]*?style\.remove\(\)/.test(source))
   check('register reads stored prefs into the atom', source.includes('$prefs.set(readPrefs())'))
-  check('register declares the settings page', /ctx\.registerSettingsPage\(\{[\s\S]*?title: 'Bubble layout'/.test(source))
+  check(
+    'the module exports its knobs block instead of registering a page',
+    source.includes('settings: SettingsPage,') && !source.includes('ctx.registerSettingsPage(')
+  )
   check(
     'settings page is i18n-driven through the veneer namespace',
     source.includes('usePluginI18n(VENEER_ID)') && source.includes("const VENEER_ID = 'veneer'") && source.includes('messages: MESSAGES') && !source.includes('ctx.i18n.register(')
@@ -2554,8 +2557,8 @@ function sidebarToolkitChecks() {
   check('register keeps the plugin id', plugin.id === 'sidebar-toolkit')
   check('module register leaves i18n bundle registration to the veneer shell', calls.i18n === 0 && !source.includes('ctx.i18n.register('))
   check(
-    'register contributes Settings ▸ Plugins ▸ Sidebar toolkit',
-    Boolean(calls.settings) && calls.settings.title === 'Sidebar toolkit' && typeof calls.settings.render === 'function'
+    'register no longer registers a page; the module exports its knobs block for the Veneer page',
+    calls.settings === null && typeof plugin.settings === 'function'
   )
   check('document-less host returns before touching the DOM', calls.disposed === 0)
   check(
@@ -2961,8 +2964,8 @@ function chatSwitchFadeChecks() {
   check('register keeps the plugin id', plugin.id === 'chat-switch-fade')
   check('module register leaves i18n bundle registration to the veneer shell', calls.i18n === 0 && !source.includes('ctx.i18n.register('))
   check(
-    'register contributes Settings ▸ Plugins ▸ Chat switch fade',
-    Boolean(calls.settings) && calls.settings.title === 'Chat switch fade' && typeof calls.settings.render === 'function'
+    'register no longer registers a page; the module exports its knobs block for the Veneer page',
+    calls.settings === null && typeof plugin.settings === 'function'
   )
   check(
     'register injects the default stylesheet into a stable <style id>',
@@ -3024,8 +3027,8 @@ function chatSwitchFadeChecks() {
   }
 
   check(
-    'document-less host returns before touching the DOM (settings registered; i18n stays with the shell)',
-    !threw && noDomDisposers.length === 0 && Boolean(noDomCalls.settings) && noDomCalls.i18n === 0
+    'document-less host returns before touching the DOM (no page registered; i18n stays with the shell)',
+    !threw && noDomDisposers.length === 0 && noDomCalls.settings === null && typeof noDom.plugin.settings === 'function' && noDomCalls.i18n === 0
   )
 }
 
@@ -3046,9 +3049,14 @@ function veneerChecks() {
   ]) {
     check(`bundle wraps ${factory} in its own factory scope`, source.includes(`function ${factory}() {`))
   }
-  for (const id of ['prefs-layout', 'prefs-process', 'prefs-sidebar', 'prefs-fade', 'prefs']) {
-    check(`settings page id ${id} is declared`, source.includes(`id: '${id}'`))
+  check('veneer declares its single settings page id', source.includes("id: 'prefs'"))
+  for (const id of ['prefs-layout', 'prefs-process', 'prefs-sidebar', 'prefs-fade']) {
+    check(`legacy settings page id ${id} is gone`, !source.includes(`id: '${id}'`))
   }
+  check(
+    'only the shell registers a settings page',
+    (source.match(/ctx\.registerSettingsPage\(/g) || []).length === 1
+  )
 
   // Drive the shell with stub module factories so switch → start/stop can be
   // asserted without a DOM. Everything the shell does at register time is real.
@@ -3084,23 +3092,33 @@ function veneerChecks() {
   )
   const modState = {}
   const modFactory = ns => () => {
-    const state = (modState[ns] = { starts: 0, stops: 0, pageOffs: 0 })
+    const state = (modState[ns] = { starts: 0, stops: 0 })
+    const settingsBlock = () => null
+
+    settingsBlock.ns = ns
 
     return {
       messages: ns === 'process' ? undefined : { zh: { settings: {} }, en: { settings: {} } },
+      settings: settingsBlock,
       register(scope) {
         state.starts += 1
         scope.onDispose(() => {
           state.stops += 1
         })
-        scope.registerSettingsPage({ id: `stub-${ns}` })
         state.eventOff = scope.onEvent('message.start', () => {})
       }
     }
   }
   const api = run(
-    atomStub, v => [v, () => {}], () => null, () => null, () => null, () => null, { notify() {} },
-    () => key => key, v => v,
+    atomStub,
+    v => [v, () => {}],
+    (type, props) => ({ type, props }),
+    (type, props) => ({ type, props }),
+    () => null,
+    () => null,
+    { notify() {} },
+    () => key => key,
+    source => (source && typeof source.get === 'function' ? source.get() : source),
     modFactory('layout'), modFactory('process'), modFactory('sidebar'), modFactory('fade')
   )
   const storageData = {}
@@ -3127,9 +3145,55 @@ function veneerChecks() {
   )
   check('all four modules start by default', ['layout', 'process', 'sidebar', 'fade'].every(ns => modState[ns].starts === 1 && modState[ns].stops === 0))
 
+  // The Veneer page carries each module's knobs block under its own switch: a
+  // block shows while the switch is on and disappears once it is switched off.
+  const renderedBlocks = () => {
+    const element = calls.pages[0].render()
+    const blocks = []
+    const walk = node => {
+      if (!node) {
+        return
+      }
+
+      if (Array.isArray(node)) {
+        node.forEach(walk)
+
+        return
+      }
+
+      if (typeof node !== 'object') {
+        return
+      }
+
+      if (typeof node.type === 'function' && node.type.ns) {
+        blocks.push(node.type.ns)
+      }
+
+      walk(node.props?.children)
+    }
+
+    walk(element.type(element.props))
+
+    return blocks
+  }
+  const initialBlocks = renderedBlocks()
+  check(
+    'the Veneer page renders every enabled module knobs block',
+    ['layout', 'process', 'sidebar', 'fade'].every(ns => initialBlocks.includes(ns)) && initialBlocks.length === 4,
+    JSON.stringify(initialBlocks)
+  )
+
   api.saveSwitches({ layout: false })
   check('disabling layout stops only layout', modState.layout.stops === 1 && modState.process.stops === 0 && modState.sidebar.stops === 0 && modState.fade.stops === 0)
   check('switches persist under the veneer storage key', storageData['switches']?.layout === false && storageData['switches']?.process === true)
+  const blocksAfterLayoutOff = renderedBlocks()
+  check(
+    'a switched-off module knobs block is hidden on the Veneer page',
+    !blocksAfterLayoutOff.includes('layout') &&
+      ['process', 'sidebar', 'fade'].every(ns => blocksAfterLayoutOff.includes(ns)) &&
+      blocksAfterLayoutOff.length === 3,
+    JSON.stringify(blocksAfterLayoutOff)
+  )
   api.saveSwitches({ layout: true })
   check('re-enabling layout starts it again without touching the others', modState.layout.starts === 2 && modState.layout.stops === 1 && modState.process.starts === 1 && modState.sidebar.starts === 1)
   api.saveSwitches({ process: false, sidebar: false, fade: false })

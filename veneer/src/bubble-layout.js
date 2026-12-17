@@ -11,7 +11,7 @@
  * line height), keeps the text left-aligned, widens the attachment row, and
  * moves the hover time/restore tail back inside the bubble's end corner.
  *
- * Bubble fill is built from preferences (Settings ▸ Plugins ▸ Bubble layout):
+ * Bubble fill is built from preferences (knobs on the Veneer settings page):
  *   base    = custom bubbleColor, else the new UI's bubble fill (--portal-conversation-fill)
  *   accent  = base mixed with var(--ui-accent) at accentStrength % (0–100)
  *   overlay = that mixed with overlayColor at overlayStrength % (0–100)
@@ -385,22 +385,12 @@ function SettingsPage() {
 export default {
   id: ID,
   name: 'Bubble layout',
-  description: 'Makes the user chat bubble span the conversation column in the Portal shell, with classic bubble styling, left-aligned text and accent-mixed fill — Settings ▸ Plugins ▸ Bubble layout.',
+  description: 'Makes the user chat bubble span the conversation column in the Portal shell, with classic bubble styling, left-aligned text and accent-mixed fill — knobs on the Veneer settings page.',
   messages: MESSAGES,
+  settings: SettingsPage,
   register(ctx) {
     store = ctx.storage
     $prefs.set(readPrefs())
-
-    if (typeof ctx.registerSettingsPage === 'function') {
-      ctx.registerSettingsPage({
-        id: 'prefs-layout',
-        // A product name in both bundles, so the rail label stays literal.
-        title: 'Bubble layout',
-        icon: 'paintcan',
-        order: 72,
-        render: () => jsx(SettingsPage, {})
-      })
-    }
 
     if (typeof document === 'undefined') {
       return

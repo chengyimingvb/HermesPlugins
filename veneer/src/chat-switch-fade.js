@@ -10,7 +10,7 @@
  *
  * This plugin lets the same window hold the transcript blank and animates the
  * release: opacity 0 -> 1 with a translate rise, both driven by preferences
- * (Settings ▸ Plugins ▸ Chat switch fade, per profile via ctx.storage):
+ * (knobs on the Veneer settings page, per profile via ctx.storage):
  *   durationMs   180   0–1000  0 = off (returns the stock snap, no rules injected)
  *   translatePx     6   -24–24  positive rises from below, negative sinks from above, 0 = pure fade
  *   easing       ease   ease | ease-out | linear
@@ -357,22 +357,12 @@ function syncSkipStamp(surface) {
 export default {
   id: ID,
   name: 'Chat switch fade',
-  description: 'Fades (and optionally lifts) the transcript in when switching conversations instead of snapping it — duration, start offset and easing live in Settings ▸ Plugins ▸ Chat switch fade.',
+  description: 'Fades (and optionally lifts) the transcript in when switching conversations instead of snapping it — knobs on the Veneer settings page.',
   messages: MESSAGES,
+  settings: SettingsPage,
   register(ctx) {
     store = ctx.storage
     $prefs.set(readPrefs())
-
-    if (typeof ctx.registerSettingsPage === 'function') {
-      ctx.registerSettingsPage({
-        id: 'prefs-fade',
-        // A product name in both bundles, so the rail label stays literal.
-        title: 'Chat switch fade',
-        icon: 'pulse',
-        order: 74,
-        render: () => jsx(SettingsPage, {})
-      })
-    }
 
     if (typeof document === 'undefined') {
       return
