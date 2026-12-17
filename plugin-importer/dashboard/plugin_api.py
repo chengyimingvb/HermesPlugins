@@ -1,13 +1,18 @@
 """plugin-importer dashboard backend: mounted at /api/plugins/plugin-importer/.
 
-POST /import  {"directory": "<本地插件目录>"}
+GET /profiles
+    列出可勾选的 profile（``default`` + 存活的命名 profile），标出当前请求所属的那个。
+
+POST /import  {"directory": "<本地插件目录>", "profiles": ["<profile 名>", ...]}
     扫描该目录下每个含 ``plugin.yaml`` 的子目录，两半都导入、同名覆盖、自动启用：
       * 桌面半边 ``desktop/`` → ``<根 HERMES_HOME>/desktop-plugins/<name>/``
-        （应用监听该根目录，新目录/新文件自动加载；带 ``.hermes-package.json``
-        标记的目录把桌面文件同步写进标记指向的包内 ``desktop/``，避免被覆盖回去）。
-      * Python 半边（含 ``__init__.py``）→ 当前 profile 的 ``plugins/<name>/``
-        （默认根下已存在同名包时同步更新一份），并把 ``<name>`` 写进当前
-        profile ``config.yaml`` 的 ``plugins.enabled``，再通知运行中的网关重新发现插件。
+        （所有 profile 共用的全局目录，应用监听它，新目录/新文件自动加载；带
+        ``.hermes-package.json`` 标记的目录把桌面文件同步写进标记指向的包内
+        ``desktop/``，避免被覆盖回去）。
+      * Python 半边（含 ``__init__.py``）→ **只在 ``profiles`` 勾选的那些** profile 的
+        ``plugins/<name>/``，并逐个把 ``<name>`` 写进该 profile ``config.yaml`` 的
+        ``plugins.enabled``、通知其运行中的网关重新发现插件。``profiles`` 缺省时沿用
+        旧行为：当前请求作用域的 profile，默认根下已有同名包时再同步更新一份。
     返回 ``{"ok": true, "data": {...}}`` 或 ``{"ok": false, "error": "..."}``。
 
 Python 半边的启用走核心的 ``plugins_cmd`` / ``plugins_activation``（内部模块，仅
@@ -40,6 +45,71 @@ def _hermes_homes() -> tuple[Path, Path]:
     from hermes_constants import get_default_hermes_root, get_hermes_home
 
     return Path(get_hermes_home()), Path(get_default_hermes_root())
+
+
+def _profile_names() -> list[str]:
+    """可勾选的 profile 名（``default`` + 存活的命名 profile）。"""
+    from hermes_cli.profiles import list_profile_names
+
+    return list(list_profile_names())
+
+
+def _profile_home(name: str) -> Path:
+    """profile 名 → 它的 HERMES_HOME 目录。"""
+    from hermes_cli.profiles import get_profile_dir
+
+    return Path(get_profile_dir(name))
+
+
+def _home_label(home: Path) -> str:
+    """展示用的 profile 名（判定不出时用 ``current``）。"""
+    try:
+        from hermes_constants import profile_name_for_home
+
+        return profile_name_for_home(home) or "current"
+    except Exception:  # noqa: BLE001 - 纯展示标签
+        return "current"
+
+
+def _selected_profiles(names: object) -> list[tuple[str, Path]]:
+    """校验勾选的 profile 名并解析为 ``[(name, home)]``；未知/空选集抛 ``ValueError``。"""
+    if not isinstance(names, list):
+        raise ValueError("profiles 必须是 Profile 名数组")
+    known = _profile_names()
+    picked: list[tuple[str, Path]] = []
+    seen: set[str] = set()
+    for raw in names:
+        if not isinstance(raw, str):
+            raise ValueError(f"Profile 名必须是字符串: {raw!r}")
+        name = raw.strip()
+        if not name:
+            raise ValueError("Profile 名不能为空")
+        if name not in known:
+            raise ValueError(f"未知的 Profile: {name}")
+        if name in seen:
+            continue
+        seen.add(name)
+        picked.append((name, _profile_home(name)))
+    if not picked:
+        raise ValueError("请至少勾选一个 Profile")
+    return picked
+
+
+def _push_home(home: Path | None):
+    """把当前请求的 HERMES_HOME 临时指向 ``home``（context-local 覆盖，不改进程环境；None = 保持当前 profile）。"""
+    if home is None:
+        return None
+    from hermes_constants import set_hermes_home_override
+
+    return set_hermes_home_override(home)
+
+
+def _pop_home(token) -> None:
+    if token is None:
+        return
+    from hermes_constants import reset_hermes_home_override
+
+    reset_hermes_home_override(token)
 
 
 def _valid_name(raw: object) -> str:
@@ -114,7 +184,24 @@ def _package_desktop_target(marker: Path, name: str, root: Path) -> Path | None:
     return candidate if candidate.is_dir() else None
 
 
-def _import_one(src: Path, name: str, active: Path, root: Path, desktop_root: Path) -> dict[str, Any]:
+def _python_targets(name: str, active: Path, root: Path,
+                    selected: list[tuple[str, Path]] | None) -> list[tuple[str, Path]]:
+    """Python 半边的目标 ``[(profile 名, profile home)]``。
+
+    ``selected`` 给出时就是勾选的那些 profile（只装这些）；否则沿用旧行为：当前 profile，
+    外加默认根下已有同名包时同步更新一份。
+    """
+    if selected:
+        return list(selected)
+    targets = [(_home_label(active), active)]
+    root_pkg = root / "plugins" / name
+    if root_pkg.resolve(strict=False) != (active / "plugins" / name).resolve(strict=False) and root_pkg.exists():
+        targets.append(("default", root))
+    return targets
+
+
+def _import_one(src: Path, name: str, active: Path, root: Path, desktop_root: Path,
+                selected: list[tuple[str, Path]] | None = None) -> dict[str, Any]:
     item: dict[str, Any] = {"name": name, "dir": src.name, "desktop": None, "python": None, "notes": []}
     has_desktop = (src / "desktop" / "plugin.js").is_file()
     has_python = (src / "__init__.py").is_file()
@@ -142,30 +229,36 @@ def _import_one(src: Path, name: str, active: Path, root: Path, desktop_root: Pa
         item["desktop"] = desktop_info
 
     if has_python:
-        targets = [active / "plugins" / name]
-        root_pkg = root / "plugins" / name
-        if root_pkg.resolve(strict=False) != targets[0].resolve(strict=False) and root_pkg.exists():
-            targets.append(root_pkg)
         copied_total = 0
         skipped_targets: list[str] = []
-        for t in targets:
+        report: list[dict[str, Any]] = []
+        for label, home in _python_targets(name, active, root, selected):
+            t = home / "plugins" / name
+            existed = t.is_dir()
             # 源目录与目标重叠（例如目录选的就是已安装的 plugins 目录）时不复制，避免自我覆盖。
             if src.resolve(strict=False) == t.resolve(strict=False) or _within(t, src) or _within(src, t):
                 skipped_targets.append(str(t))
+                report.append({"name": label, "target": str(t), "copied": False, "files": 0,
+                               "existed": existed, "inPlace": True})
                 continue
-            copied_total += len(_copy_files(src, t, skip=_SKIP_DIRS))
+            copied = len(_copy_files(src, t, skip=_SKIP_DIRS))
+            copied_total += copied
+            report.append({"name": label, "target": str(t), "copied": copied > 0, "files": copied,
+                           "existed": existed, "inPlace": False})
         item["python"] = {
             "copied": copied_total > 0,
             "files": copied_total,
-            "target": str(targets[0]),
-            "targets": [str(t) for t in targets],
+            "target": report[0]["target"],
+            "targets": [r["target"] for r in report],
+            "profiles": report,
         }
         if skipped_targets:
             item["python"]["alreadyInPlace"] = skipped_targets
     return item
 
 
-def _import_directory(directory: Path, active: Path, root: Path) -> dict[str, Any]:
+def _import_directory(directory: Path, active: Path, root: Path,
+                      selected: list[tuple[str, Path]] | None = None) -> dict[str, Any]:
     """扫描 ``directory`` 并把每个插件子目录的两半复制到位（不写配置、不通知网关）。"""
     desktop_root = root / "desktop-plugins"
     desktop_root.mkdir(parents=True, exist_ok=True)
@@ -191,7 +284,7 @@ def _import_directory(directory: Path, active: Path, root: Path) -> dict[str, An
             errors.append({"dir": entry.name, "error": str(exc)})
             continue
         try:
-            items.append(_import_one(entry, name, active, root, desktop_root))
+            items.append(_import_one(entry, name, active, root, desktop_root, selected))
         except Exception as exc:  # noqa: BLE001
             errors.append({"dir": entry.name, "error": f"{type(exc).__name__}: {exc}"})
 
@@ -204,39 +297,94 @@ def _import_directory(directory: Path, active: Path, root: Path) -> dict[str, An
     }
 
 
-def _enable_python(names: list[str]) -> dict[str, Any]:
-    """把 ``names`` 写进当前 profile 的 ``plugins.enabled``，并尽量让运行中的网关重新发现插件。"""
+def _enable_python(names: list[str], home: Path | None = None) -> dict[str, Any]:
+    """把 ``names`` 写进 ``home``（None = 当前 profile）的 ``plugins.enabled``，并尽量让运行中的网关重新发现插件。
+
+    核心的启用事务读的是 ``get_hermes_home()``，所以 ``home`` 给出时用
+    ``set_hermes_home_override`` 把它临时指向该 profile（结束后复位）。
+    """
     result: dict[str, Any] = {"enabled": [], "failed": [], "gateway_reloaded": False}
     if not names:
         return result
     try:
-        from hermes_cli import plugins_cmd
-    except Exception as exc:  # noqa: BLE001
+        token = _push_home(home)
+    except Exception as exc:  # noqa: BLE001 - 例如托管 scope 拒绝切换 profile
         result["failed"] = [{"name": n, "error": f"{type(exc).__name__}: {exc}"} for n in names]
         return result
-    changed = False
-    for name in names:
+    try:
         try:
-            key = plugins_cmd._resolve_plugin_key(name) or name
-            if plugins_cmd._activate_key(key, enable=True):
-                changed = True
-            result["enabled"].append(key)
+            from hermes_cli import plugins_cmd
         except Exception as exc:  # noqa: BLE001
-            result["failed"].append({"name": name, "error": f"{type(exc).__name__}: {exc}"})
-    if changed:
-        try:
-            from hermes_cli.plugins_activation import reload_running_gateway
+            result["failed"] = [{"name": n, "error": f"{type(exc).__name__}: {exc}"} for n in names]
+            return result
+        changed = False
+        for name in names:
+            try:
+                key = plugins_cmd._resolve_plugin_key(name) or name
+                if plugins_cmd._activate_key(key, enable=True):
+                    changed = True
+                result["enabled"].append(key)
+            except Exception as exc:  # noqa: BLE001
+                result["failed"].append({"name": name, "error": f"{type(exc).__name__}: {exc}"})
+        if changed:
+            try:
+                from hermes_cli.plugins_activation import reload_running_gateway
 
-            answer = reload_running_gateway()
-            result["gateway_reloaded"] = bool(answer and answer.get("reloaded"))
-        except Exception:  # noqa: BLE001 - 配置已写入，重载只是尽力而为
-            logger.debug("plugin-importer: gateway reload nudge failed", exc_info=True)
-    return result
+                answer = reload_running_gateway()
+                result["gateway_reloaded"] = bool(answer and answer.get("reloaded"))
+            except Exception:  # noqa: BLE001 - 配置已写入，重载只是尽力而为
+                logger.debug("plugin-importer: gateway reload nudge failed", exc_info=True)
+        return result
+    finally:
+        _pop_home(token)
+
+
+def _enable_for_profiles(items: list[dict[str, Any]],
+                         selected: list[tuple[str, Path]]) -> dict[str, Any]:
+    """逐个勾选的 profile 启用它那份 Python 半边；合并结果 + 逐 profile 明细。"""
+    total: dict[str, Any] = {"enabled": [], "failed": [], "gateway_reloaded": False,
+                             "pendingReload": [], "profiles": {}}
+    any_enabled = False
+    for pname, home in selected:
+        names = [
+            item["name"] for item in items
+            if item.get("python") and any(p.get("name") == pname for p in item["python"].get("profiles", []))
+        ]
+        result = _enable_python(names, home)
+        total["profiles"][pname] = result
+        total["enabled"].extend(result["enabled"])
+        total["failed"].extend(result["failed"])
+        if result["enabled"]:
+            any_enabled = True
+            if not result["gateway_reloaded"]:
+                total["pendingReload"].append(pname)
+    total["gateway_reloaded"] = bool(any_enabled and not total["pendingReload"])
+    return total
+
+
+@router.get("/profiles")
+def list_profiles() -> dict[str, Any]:
+    """可勾选的 profile 列表（名字 + 路径 + 是否当前请求所属）。"""
+    try:
+        active, _root = _hermes_homes()
+        entries: list[dict[str, Any]] = []
+        active_name = ""
+        for name in _profile_names():
+            home = _profile_home(name)
+            is_active = home.resolve(strict=False) == active.resolve(strict=False)
+            if is_active:
+                active_name = name
+            entries.append({"name": name, "path": str(home), "active": is_active})
+        return {"ok": True, "data": {"profiles": entries, "active": active_name}}
+    except Exception as exc:  # noqa: BLE001 - 界面显示具体原因
+        logger.warning("plugin-importer: profile listing failed", exc_info=True)
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
 
 @router.post("/import")
 def import_directory(payload: dict = Body(...)) -> dict[str, Any]:
-    raw = str((payload or {}).get("directory") or "").strip()
+    body = payload or {}
+    raw = str(body.get("directory") or "").strip()
     if not raw:
         return {"ok": False, "error": "缺少 directory 参数"}
     directory = Path(raw).expanduser()
@@ -248,9 +396,19 @@ def import_directory(payload: dict = Body(...)) -> dict[str, Any]:
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
     try:
         active, root = _hermes_homes()
-        data = _import_directory(directory, active, root)
-        python_names = [item["name"] for item in data["items"] if item.get("python") is not None]
-        data["enable"] = _enable_python(python_names)
+        selected: list[tuple[str, Path]] | None = None
+        if body.get("profiles") is not None:
+            try:
+                selected = _selected_profiles(body.get("profiles"))
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+        data = _import_directory(directory, active, root, selected)
+        if selected:
+            data["enable"] = _enable_for_profiles(data["items"], selected)
+            data["profiles"] = [name for name, _home in selected]
+        else:
+            python_names = [item["name"] for item in data["items"] if item.get("python") is not None]
+            data["enable"] = _enable_python(python_names)
         return {"ok": True, "data": data}
     except Exception as exc:  # noqa: BLE001 - 界面显示具体原因
         logger.warning("plugin-importer: import failed for %s", raw, exc_info=True)

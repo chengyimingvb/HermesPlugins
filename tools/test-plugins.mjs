@@ -2516,6 +2516,273 @@ function chatSwitchFadeChecks() {
   )
 }
 
+// ── 2g. plugin-importer · profile picker (shipped source) ────────────────────
+function pluginImporterChecks() {
+  console.log('\n[logic] plugin-importer · profile picker (shipped source)')
+
+  const source = fs.readFileSync(path.join(REPO, 'plugin-importer', 'desktop', 'plugin.js'), 'utf8')
+  const rowsBlock = extract(source, ['function halfState', 'function readDecisions'])
+
+  check('halfState + pythonRows extracted from the shipped source', Boolean(rowsBlock))
+  if (!rowsBlock) {
+    return
+  }
+
+  const t = key => key
+  const jsx = (type, props, key) => ({ type, props, key })
+  const { pythonRows } = new Function('t', 'jsx', `${rowsBlock}\nreturn { pythonRows }`)(t, jsx)
+
+  const perProfile = pythonRows(t, {
+    copied: true,
+    files: 2,
+    target: '/a/plugins/x',
+    profiles: [
+      { name: 'fronter', target: '/a/plugins/x', copied: true, existed: false, files: 2 },
+      { name: 'ops', target: '/b/plugins/x', copied: false, existed: true, files: 0, inPlace: true }
+    ]
+  })
+  check(
+    'one python row per checked profile, keyed by profile name',
+    perProfile.length === 2 && perProfile[0].key === 'python-fronter' && perProfile[1].key === 'python-ops',
+    JSON.stringify(perProfile.map(row => row.key))
+  )
+  check(
+    'copied fresh target reads as newly copied',
+    perProfile[0] && String(perProfile[0].props.children).includes('result.copied'),
+    String(perProfile[0] && perProfile[0].props.children)
+  )
+  check(
+    'in-place target is reported as skipped, not copied',
+    perProfile[1] && String(perProfile[1].props.children).includes('result.inPlace'),
+    String(perProfile[1] && perProfile[1].props.children)
+  )
+  const legacy = pythonRows(t, { copied: true, files: 1, target: '/a/plugins/x' })
+  check(
+    'a payload without profiles still renders one legacy row',
+    legacy.length === 1 && legacy[0].key === 'python' && String(legacy[0].props.children).includes('/a/plugins/x'),
+    JSON.stringify(legacy)
+  )
+  const emptyProfiles = pythonRows(t, { copied: true, files: 1, target: '/a/plugins/x', profiles: [] })
+  check(
+    'an empty profiles list falls back to the single legacy row',
+    emptyProfiles.length === 1 && emptyProfiles[0].key === 'python',
+    JSON.stringify(emptyProfiles)
+  )
+
+  const toggleBlock = extract(source, ['const toggleProfile = name =>', 'const pick = async'])
+  check('toggleProfile extracted from the shipped source', Boolean(toggleBlock))
+  if (toggleBlock) {
+    const runToggle = new Function('setPicked', 'name', `${toggleBlock}\nreturn toggleProfile(name)`)
+    let state = ['fronter']
+    const toggle = name =>
+      runToggle(nextOrFn => {
+        state = typeof nextOrFn === 'function' ? nextOrFn(state) : nextOrFn
+      }, name)
+
+    toggle('ops')
+    check('toggling adds the profile', JSON.stringify(state) === JSON.stringify(['fronter', 'ops']), JSON.stringify(state))
+    toggle('fronter')
+    check('toggling again removes it', JSON.stringify(state) === JSON.stringify(['ops']), JSON.stringify(state))
+  }
+
+  const stripped = stripJsComments(source)
+  check(
+    'settings page loads the profile list from its own backend',
+    stripped.includes("restDoor('/profiles', { method: 'GET'")
+  )
+  check(
+    'default selection is the request\'s own profile',
+    stripped.includes('setPicked(activeName ? [activeName] : [])')
+  )
+  check(
+    'import posts the checked profiles, falling back to a bare directory without them',
+    stripped.includes('picked.length > 0 ? { directory, profiles: picked } : { directory }')
+  )
+  check(
+    'empty selection is refused before the request (only once the list loaded)',
+    /if \(profilesLoaded && !profilesError && picked\.length === 0\) \{\s*setError\(t\('error\.noProfile'\)\)/.test(stripped)
+  )
+  check(
+    'each profile checkbox drives the shared toggle',
+    stripped.includes('onCheckedChange: () => toggleProfile(p.name)')
+  )
+  check(
+    'import waits for the profile list to settle before posting',
+    stripped.includes('const profilesPending = !profilesLoaded && !profilesError') &&
+      /if \(busy \|\| profilesPending\) \{\s*return\s*\}/.test(stripped) &&
+      stripped.includes('disabled: busy || !dir.trim() || profilesPending')
+  )
+
+  const messages = MESSAGESBlock(source)
+  const newKeys = [
+    'settings.profilesLabel',
+    'settings.profilesHint',
+    'settings.profilesLoading',
+    'settings.profilesEmpty',
+    'settings.profilesFailed',
+    'settings.profilesFallback',
+    'settings.profileCurrent',
+    'error.noProfile',
+    'result.inPlace'
+  ]
+  const zhPaths = messages ? leafPaths(messages.raw.zh) : []
+  const enPaths = messages ? leafPaths(messages.raw.en) : []
+  const missingCopy = messages
+    ? newKeys.filter(key => !hasCopy(messages.raw.zh, key) || !hasCopy(messages.raw.en, key))
+    : newKeys
+  check(
+    'both locales carry every new string and the same key set',
+    Boolean(messages) &&
+      missingCopy.length === 0 &&
+      JSON.stringify([...zhPaths].sort()) === JSON.stringify([...enPaths].sort()),
+    missingCopy.length > 0 ? `missing: ${missingCopy.join(', ')}` : `zh ${zhPaths.length} keys / en ${enPaths.length} keys`
+  )
+
+  const usedKeys = [...new Set([...stripped.matchAll(/\bt\('([A-Za-z0-9_.]+)'/g)].map(match => match[1]))]
+  const missingUsed = messages
+    ? usedKeys.filter(key => !hasCopy(messages.raw.zh, key) || !hasCopy(messages.raw.en, key))
+    : usedKeys
+  check(
+    'every literal t() key in the shipped source resolves in both locales',
+    Boolean(messages) && usedKeys.length > 0 && missingUsed.length === 0,
+    missingUsed.join(', ') || `${usedKeys.length} keys`
+  )
+
+  const resultBlock = extract(source, ['function halfState', 'function SettingsPage'])
+  check('ResultView extracted from the shipped source', Boolean(resultBlock))
+  if (resultBlock) {
+    const { ResultView } = new Function(
+      'usePluginI18n',
+      'ID',
+      'host',
+      'MONO',
+      'MUTED',
+      'ERROR_STYLE',
+      'jsx',
+      'jsxs',
+      `${resultBlock}\nreturn { ResultView }`
+    )(() => key => key, 'plugin-importer', {}, {}, {}, {}, jsx, jsx)
+    const pendingTree = ResultView({
+      result: {
+        directory: '/in',
+        items: [
+          {
+            name: 'alpha',
+            desktop: { copied: true, existed: false, files: 1, target: '/d/alpha' },
+            python: {
+              copied: true,
+              files: 1,
+              target: '/p/alpha',
+              profiles: [{ name: 'ops', target: '/p/alpha', copied: true, existed: false, files: 1 }]
+            }
+          }
+        ],
+        enable: { enabled: ['alpha'], failed: [], gateway_reloaded: false, pendingReload: ['ops'] }
+      }
+    })
+    const pendingText = treeText(pendingTree)
+    check(
+      'pendingReload names the profiles that still need a gateway restart',
+      pendingText.includes('result.gatewayNotReloaded (ops)'),
+      pendingText
+    )
+    check(
+      'per-profile python rows render inside the result view',
+      pendingText.includes('result.python · ops: result.copied — /p/alpha'),
+      pendingText
+    )
+    const reloadedText = treeText(
+      ResultView({
+        result: {
+          directory: '/in',
+          items: [],
+          enable: { enabled: ['alpha'], failed: [], gateway_reloaded: true, pendingReload: [] }
+        }
+      })
+    )
+    check(
+      'reloaded gateway renders no restart notice',
+      !reloadedText.includes('result.gatewayNotReloaded'),
+      reloadedText
+    )
+  }
+}
+
+/** Leaf key paths of a locale object: nested string/function values only. */
+function leafPaths(node, prefix = '') {
+  const paths = []
+
+  for (const [key, value] of Object.entries(node || {})) {
+    const path = prefix ? `${prefix}.${key}` : key
+
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      paths.push(...leafPaths(value, path))
+    } else if ((typeof value === 'string' && value.trim() !== '') || typeof value === 'function') {
+      paths.push(path)
+    }
+  }
+
+  return paths
+}
+
+/** True when the locale carries a non-empty string (or parameterized function) at the dot path. */
+function hasCopy(locale, path) {
+  let node = locale
+
+  for (const part of path.split('.')) {
+    if (!node || typeof node !== 'object' || !Object.hasOwn(node, part)) {
+      return false
+    }
+
+    node = node[part]
+  }
+
+  return (typeof node === 'string' && node.trim() !== '') || typeof node === 'function'
+}
+
+/** Rendered text of a stubbed jsx tree. */
+function treeText(node) {
+  if (node === null || node === undefined || node === false) {
+    return ''
+  }
+
+  if (typeof node === 'string' || typeof node === 'number') {
+    return String(node)
+  }
+
+  if (Array.isArray(node)) {
+    return node.map(treeText).join('\n')
+  }
+
+  if (typeof node === 'object' && node.props) {
+    return treeText(node.props.children)
+  }
+
+  return ''
+}
+
+/** The MESSAGES literal parsed per locale, plus its rendered text for error details. */
+function MESSAGESBlock(source) {
+  const start = source.indexOf('const MESSAGES = {')
+  const end = source.indexOf('\nlet storage = null')
+
+  if (start === -1 || end === -1) {
+    return null
+  }
+
+  try {
+    const value = new Function(`${source.slice(start, end)}\nreturn MESSAGES`)()
+    const flatten = node =>
+      Object.values(node)
+        .map(child => (typeof child === 'function' ? child('X') : typeof child === 'object' ? flatten(child) : String(child)))
+        .join('\n')
+
+    return { raw: value, zh: flatten(value.zh), en: flatten(value.en) }
+  } catch {
+    return null
+  }
+}
+
 // ── run ──────────────────────────────────────────────────────────────────────
 for (const id of targets) {
   if (!plugins.includes(id)) {
@@ -2541,6 +2808,10 @@ if (targets.includes('sidebar-toolkit')) {
 
 if (targets.includes('chat-switch-fade')) {
   chatSwitchFadeChecks()
+}
+
+if (targets.includes('plugin-importer')) {
+  pluginImporterChecks()
 }
 
 if (targets.includes('git-ops')) {

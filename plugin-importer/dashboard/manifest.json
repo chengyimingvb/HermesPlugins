@@ -1,7 +1,7 @@
 {
   "name": "plugin-importer",
   "label": "Plugin importer",
-  "description": "Import every local plugin in a chosen directory: copies both halves from every subdirectory with a plugin.yaml into the app desktop-plugins root and the active profile's plugins directory, overwrites same-named plugins and enables the Python half.",
-  "version": "0.1.0",
+  "description": "Import every local plugin in a chosen directory: copies both halves from every subdirectory with a plugin.yaml into the shared desktop-plugins root and the Python half into only the profiles checked in the picker (GET /profiles), overwrites same-named plugins and enables the Python half per checked profile.",
+  "version": "0.2.0",
   "api": "plugin_api.py"
 }

@@ -1,13 +1,14 @@
 name: plugin-importer
-version: 0.1.0
+version: 0.2.0
 description: >
   Import every local plugin in a chosen directory, both halves at once: scans
   each subdirectory that carries a plugin.yaml and copies the desktop half to
-  the app desktop-plugins root and the Python half to the active profile's
-  plugins directory, overwriting same-named plugins and enabling the Python
-  half in plugins.enabled. Lives in Settings > Plugins > Plugin importer as a
-  directory field, a folder picker (Electron directory dialog) and an import
-  button; the result lists each plugin's halves, errors and ignored folders.
+  the shared desktop-plugins root and the Python half only into the profiles
+  checked in the picker, overwriting same-named plugins and enabling the Python
+  half in each checked profile's plugins.enabled. Lives in Settings > Plugins >
+  Plugin importer as a directory field, a folder picker (Electron directory
+  dialog), a profile checkbox list (GET /profiles) and an import button; the
+  result lists each plugin's halves per profile, errors and ignored folders.
 author: CY
 license: MIT
 requires_hermes: ">=0.22.7"
