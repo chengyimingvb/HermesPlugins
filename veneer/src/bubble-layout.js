@@ -31,6 +31,9 @@ import { jsx, jsxs } from 'react/jsx-runtime'
 import { atom, Button, host, Input, usePluginI18n, useValue } from '@hermes/plugin-sdk'
 
 const ID = 'bubble-layout'
+/** Merged veneer bundle: messages live under the veneer plugin, namespaced per module. */
+const VENEER_ID = 'veneer'
+const I18N_NS = 'layout'
 
 /** Stable element id: renaming it strands the old <style> in the document. */
 const STYLE_ID = 'bubble-layout-css'
@@ -294,7 +297,8 @@ const buildCss = p => {
 const MUTED = { color: 'var(--ui-text-tertiary)' }
 
 function SettingsPage() {
-  const t = usePluginI18n(ID)
+  const rawT = usePluginI18n(VENEER_ID)
+  const t = (key, ...args) => rawT(`${I18N_NS}.${key}`, ...args)
   const saved = useValue($prefs)
   const [draft, setDraft] = useState(saved)
   const set = key => event => setDraft(previous => ({ ...previous, [key]: event.target.value }))
@@ -382,17 +386,14 @@ export default {
   id: ID,
   name: 'Bubble layout',
   description: 'Makes the user chat bubble span the conversation column in the Portal shell, with classic bubble styling, left-aligned text and accent-mixed fill — Settings ▸ Plugins ▸ Bubble layout.',
+  messages: MESSAGES,
   register(ctx) {
     store = ctx.storage
     $prefs.set(readPrefs())
 
-    if (ctx.i18n && typeof ctx.i18n.register === 'function') {
-      ctx.i18n.register(MESSAGES)
-    }
-
     if (typeof ctx.registerSettingsPage === 'function') {
       ctx.registerSettingsPage({
-        id: 'prefs',
+        id: 'prefs-layout',
         // A product name in both bundles, so the rail label stays literal.
         title: 'Bubble layout',
         icon: 'paintcan',

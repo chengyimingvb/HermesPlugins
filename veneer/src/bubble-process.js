@@ -1667,7 +1667,7 @@ export default {
 
     if (typeof ctx.registerSettingsPage === 'function') {
       ctx.registerSettingsPage({
-        id: 'prefs',
+        id: 'prefs-process',
         title: 'Bubble process',
         icon: 'comment-discussion',
         order: 72,

@@ -43,6 +43,9 @@ import {
 } from '@hermes/plugin-sdk'
 
 const ID = 'chat-switch-fade'
+/** Merged veneer bundle: messages live under the veneer plugin, namespaced per module. */
+const VENEER_ID = 'veneer'
+const I18N_NS = 'fade'
 
 /** Stable element id: renaming it strands the old <style> in the document. */
 const STYLE_ID = 'chat-switch-fade-css'
@@ -229,7 +232,8 @@ function buildCss(p) {
 const MUTED = { color: 'var(--ui-text-tertiary)' }
 
 function SettingsPage() {
-  const t = usePluginI18n(ID)
+  const rawT = usePluginI18n(VENEER_ID)
+  const t = (key, ...args) => rawT(`${I18N_NS}.${key}`, ...args)
   const saved = useValue($prefs)
   const [draft, setDraft] = useState(saved)
   const set = key => event => setDraft(previous => ({ ...previous, [key]: event.target.value }))
@@ -354,17 +358,14 @@ export default {
   id: ID,
   name: 'Chat switch fade',
   description: 'Fades (and optionally lifts) the transcript in when switching conversations instead of snapping it — duration, start offset and easing live in Settings ▸ Plugins ▸ Chat switch fade.',
+  messages: MESSAGES,
   register(ctx) {
     store = ctx.storage
     $prefs.set(readPrefs())
 
-    if (ctx.i18n && typeof ctx.i18n.register === 'function') {
-      ctx.i18n.register(MESSAGES)
-    }
-
     if (typeof ctx.registerSettingsPage === 'function') {
       ctx.registerSettingsPage({
-        id: 'prefs',
+        id: 'prefs-fade',
         // A product name in both bundles, so the rail label stays literal.
         title: 'Chat switch fade',
         icon: 'pulse',

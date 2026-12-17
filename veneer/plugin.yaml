@@ -1,0 +1,19 @@
+name: veneer
+version: "0.1.0"
+description: >-
+  One appearance bundle for the Hermes desktop UI, assembled from four
+  factory-scoped modules (bubble-layout, bubble-process, sidebar-toolkit,
+  chat-switch-fade). A Veneer settings page (Settings ▸ Plugins ▸ Veneer) carries
+  one switch per module: turning one off disposes only that module's own
+  observers, timers, styles, registrations and settings page. Each module keeps
+  its own Settings page (Bubble layout, Bubble process, Sidebar toolkit, Chat
+  switch fade) and its own preferences under the veneer plugin's storage, with a
+  one-time fallback to the legacy standalone plugin's stored prefs. Bubble
+  fill, running-turn line geometry, sidebar fold limit / agent arc and
+  chat-switch duration / offset / easing are unchanged from their original
+  plugins. Classic shell and the HUD band are left untouched. No core edit;
+  disable the plugin to restore stock behaviour.
+author: CY
+license: MIT
+requires_hermes: ">=0.22.7"
+capabilities: {}

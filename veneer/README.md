@@ -1,0 +1,44 @@
+# veneer
+
+Hermes 桌面端的**外观综合插件**：把原本四个独立插件（`bubble-layout`、`bubble-process`、`sidebar-toolkit`、`chat-switch-fade`）合成一个插件，每个功能保留独立作用域、独立设置页、独立偏好和独立拆卸。
+
+**Settings ▸ Plugins ▸ Veneer** 顶部有四个子开关，细项仍在各自的页面：
+
+| 子开关（命名空间） | 原插件 | 设置页 |
+|---|---|---|
+| `layout` | `bubble-layout` | Bubble layout（气泡铺满对话列 / 底色混色） |
+| `process` | `bubble-process` | Bubble process（运行中一轮折叠成一行状态） |
+| `sidebar` | `sidebar-toolkit` | Sidebar toolkit（描边 / 旧对话折叠 / 运行流光） |
+| `fade` | `chat-switch-fade` | Chat switch fade（切换对话淡入） |
+
+- 关闭某个子开关只拆卸该模块自己的 observer / timer / 事件监听 / `<style>` / 设置页 / i18n 之外的注册；其它三个继续运行。子开关保存于 `hermes.plugin.veneer.switches`。
+- 各模块偏好存于 `hermes.plugin.veneer.<ns>.prefs`；首次读取缺失时回退读旧插件的 `hermes.plugin.<legacy-id>.prefs`，旧用户已调好的值不会丢，保存一次后写入新键。
+- 禁用整个插件（Settings ▸ Plugins）即恢复原生行为。
+
+## 结构
+
+```
+veneer/
+  plugin.yaml            # 清单：name: veneer
+  desktop/plugin.js      # 生成物：单文件 ESM（veneer 壳 + 4 个工厂函数）
+  src/
+    veneer.js              # 壳：子开关、i18n 命名空间合并、模块作用域与启停
+    bubble-layout.js     # 模块源码（保留 export default，可单独测试）
+    bubble-process.js
+    sidebar-toolkit.js
+    chat-switch-fade.js
+  README.md
+```
+
+**为什么有构建步骤**：桌面插件加载器把 `desktop/plugin.js` 当单文件 blob module 加载，相对 import 会被拒绝（只放行 `@hermes/plugin-sdk` 与 `react*`）。所以 `src/` 的四个源码在构建时各自包进 `function createXxxModule() { ... }` 工厂，再拼进 `desktop/plugin.js`（单文件、无运行时构建）。工厂作用域保证 `ID` / `STYLE_ID` / `MESSAGES` / prefs 助手等 16 个重名符号互不干扰。
+
+## 开发
+
+```bash
+node tools/build-veneer.mjs              # 修改 veneer/src/*.js 后重建 desktop/plugin.js
+node tools/test-plugins.mjs veneer       # 静态 + 逻辑测试（含生成物与 src 一致性）
+node tools/sync-desktop-plugins.mjs veneer   # 同步到桌面端（自动先重建）
+```
+
+- 只改 `desktop/plugin.js` 会在下次重建时被覆盖；改 `veneer/src/*.js`。
+- 旧的 4 个独立插件已移除；若桌面端仍装有旧插件目录（`<HERMES_HOME>/desktop-plugins/{bubble-layout,bubble-process,sidebar-toolkit,chat-switch-fade}`），请禁用/删除它们，只启用 `veneer`，避免两套同时注入样式与观察器。

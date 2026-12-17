@@ -30,6 +30,8 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+import { buildVeneer, VENEER_DIR } from './veneer-bundle.mjs'
+
 const MARKER = '.hermes-package.json'
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const DEBOUNCE_MS = 120
@@ -175,6 +177,23 @@ function syncPackage(id) {
   return written
 }
 
+/** veneer is built from veneer/src: never sync a stale bundle. */
+function rebuildVeneer() {
+  try {
+    const output = buildVeneer()
+    const target = path.join(VENEER_DIR, 'desktop', 'plugin.js')
+
+    if (!isFile(target) || fs.readFileSync(target, 'utf8') !== output) {
+      fs.writeFileSync(target, output)
+    }
+  } catch (error) {
+    console.error(`veneer rebuild failed: ${error instanceof Error ? error.message : String(error)}`)
+    process.exitCode = 1
+  }
+}
+
+rebuildVeneer()
+
 const { home, names, watch } = parseArgs(process.argv.slice(2))
 const ROOT = path.join(home, 'desktop-plugins')
 const install = names.length > 0
@@ -261,16 +280,28 @@ const watched = ids.filter(id => install || fs.existsSync(path.join(ROOT, id)))
 const timers = new Map()
 
 for (const id of watched) {
-  watchDir(path.join(REPO, id, 'desktop'), (event, file) => {
+  const onChange = (event, file) => {
     clearTimeout(timers.get(id))
     timers.set(
       id,
       setTimeout(() => {
         console.log(`${stamp()} ${id}: ${event} ${file ?? ''}`)
+
+        if (id === 'veneer') {
+          rebuildVeneer()
+        }
+
         run(id, install)
       }, DEBOUNCE_MS)
     )
-  })
+  }
+
+  watchDir(path.join(REPO, id, 'desktop'), onChange)
+
+  // veneer's sources live one level up; a save there rebuilds the bundle first.
+  if (id === 'veneer') {
+    watchDir(path.join(VENEER_DIR, 'src'), onChange)
+  }
 }
 
 console.log(`${stamp()} watching ${watched.length} plugin(s) — Ctrl-C to stop`)

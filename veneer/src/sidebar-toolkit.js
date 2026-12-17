@@ -72,6 +72,9 @@ import { jsx, jsxs } from 'react/jsx-runtime'
 import { atom, Button, Checkbox, host, Input, usePluginI18n, useValue } from '@hermes/plugin-sdk'
 
 const ID = 'sidebar-toolkit'
+/** Merged veneer bundle: messages live under the veneer plugin, namespaced per module. */
+const VENEER_ID = 'veneer'
+const I18N_NS = 'sidebar'
 
 /** Stable element id: renaming it strands the old <style> in the document. */
 const STYLE_ID = 'sidebar-toolkit-css'
@@ -220,7 +223,7 @@ function translate(key, ...args) {
 
   if (runtime && typeof runtime.t === 'function') {
     try {
-      const out = runtime.t(key, ...args)
+      const out = runtime.t(`${I18N_NS}.${key}`, ...args)
 
       if (typeof out === 'string' && out && out !== key) {
         return out
@@ -955,7 +958,8 @@ function sweep() {
 const MUTED = { color: 'var(--ui-text-tertiary)' }
 
 function SettingsPage() {
-  const t = usePluginI18n(ID)
+  const rawT = usePluginI18n(VENEER_ID)
+  const t = (key, ...args) => rawT(`${I18N_NS}.${key}`, ...args)
   const saved = useValue($prefs)
   const [draft, setDraft] = useState(saved)
   const set = key => event => setDraft(previous => ({ ...previous, [key]: event.target.value }))
@@ -1015,12 +1019,12 @@ export default {
   id: ID,
   name: 'Sidebar toolkit',
   description: 'Sidebar fixes: stable Agent card outline, running-agent arc, folded project chats, mouse-click-safe roll-up — Settings ▸ Plugins ▸ Sidebar toolkit.',
+  messages: MESSAGES,
   register(ctx) {
     ctxRef = ctx
     store = ctx.storage
 
-    if (ctx.i18n && typeof ctx.i18n.register === 'function') {
-      ctx.i18n.register(MESSAGES)
+    if (ctx.i18n) {
       i18nRef = ctx.i18n
     }
 
@@ -1028,7 +1032,7 @@ export default {
 
     if (typeof ctx.registerSettingsPage === 'function') {
       ctx.registerSettingsPage({
-        id: 'prefs',
+        id: 'prefs-sidebar',
         title: 'Sidebar toolkit',
         icon: 'list-tree',
         order: 71,

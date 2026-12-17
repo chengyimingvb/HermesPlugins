@@ -18,6 +18,7 @@
  * `$HERMES_HOME/logs/desktop.log`. See the plugin READMEs for that recipe.
  */
 import { execFileSync } from 'node:child_process'
+import { buildVeneer } from './veneer-bundle.mjs'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -1393,7 +1394,7 @@ async function gitopsPaneLoopChecks() {
 function bubbleLayoutChecks() {
   console.log('\n[logic] bubble-layout · injected CSS contract + fill preferences')
 
-  const source = fs.readFileSync(path.join(REPO, 'bubble-layout', 'desktop', 'plugin.js'), 'utf8')
+  const source = fs.readFileSync(path.join(REPO, 'veneer', 'src', 'bubble-layout.js'), 'utf8')
   const block = extract(source, ['const SCOPE =', 'const MUTED ='])
 
   if (!block) {
@@ -1446,7 +1447,10 @@ function bubbleLayoutChecks() {
   check('dispose unsubscribes first', /onDispose\(\(\) => \{[\s\S]*?unsubscribe\(\)[\s\S]*?style\.remove\(\)/.test(source))
   check('register reads stored prefs into the atom', source.includes('$prefs.set(readPrefs())'))
   check('register declares the settings page', /ctx\.registerSettingsPage\(\{[\s\S]*?title: 'Bubble layout'/.test(source))
-  check('settings page is i18n-driven', source.includes('usePluginI18n(ID)') && source.includes('ctx.i18n.register(MESSAGES)'))
+  check(
+    'settings page is i18n-driven through the veneer namespace',
+    source.includes('usePluginI18n(VENEER_ID)') && source.includes("const VENEER_ID = 'veneer'") && source.includes('messages: MESSAGES') && !source.includes('ctx.i18n.register(')
+  )
   check(
     'settings page edits every fill knob and saves through savePrefs',
     ["colourField('bubbleColor'", "percentField('accentStrength'", "colourField('overlayColor'", "percentField("].every(part => source.includes(part)) &&
@@ -1639,7 +1643,7 @@ function bubbleLayoutChecks() {
 function bubbleProcessChecks() {
   console.log('\n[logic] bubble-process · CSS, labels, prefs, latch (shipped source)')
 
-  const file = path.join(REPO, 'bubble-process', 'desktop', 'plugin.js')
+  const file = path.join(REPO, 'veneer', 'src', 'bubble-process.js')
   const source = fs.readFileSync(file, 'utf8')
 
   // 1) CSS contract: every hide rule is scoped to the live turn pair.
@@ -1979,7 +1983,7 @@ return { live, bumpPending, resetPending, focusedLive, pinUnscoped, tick, state:
 function sidebarToolkitChecks() {
   console.log('\n[logic] sidebar-toolkit · outline rule + project chat fold (shipped source)')
 
-  const source = fs.readFileSync(path.join(REPO, 'sidebar-toolkit', 'desktop', 'plugin.js'), 'utf8')
+  const source = fs.readFileSync(path.join(REPO, 'veneer', 'src', 'sidebar-toolkit.js'), 'utf8')
   const atomStub = initial => {
     let value = initial
 
@@ -2548,7 +2552,7 @@ function sidebarToolkitChecks() {
   })
 
   check('register keeps the plugin id', plugin.id === 'sidebar-toolkit')
-  check('register registers the plugin i18n bundle once', calls.i18n === 1)
+  check('module register leaves i18n bundle registration to the veneer shell', calls.i18n === 0 && !source.includes('ctx.i18n.register('))
   check(
     'register contributes Settings ▸ Plugins ▸ Sidebar toolkit',
     Boolean(calls.settings) && calls.settings.title === 'Sidebar toolkit' && typeof calls.settings.render === 'function'
@@ -2607,7 +2611,7 @@ function sidebarToolkitChecks() {
 function chatSwitchFadeChecks() {
   console.log('\n[logic] chat-switch-fade · switch fade stylesheet (shipped source)')
 
-  const source = fs.readFileSync(path.join(REPO, 'chat-switch-fade', 'desktop', 'plugin.js'), 'utf8')
+  const source = fs.readFileSync(path.join(REPO, 'veneer', 'src', 'chat-switch-fade.js'), 'utf8')
   const block = extract(source, ['const ID =', 'export default'])
 
   if (!block) {
@@ -2955,7 +2959,7 @@ function chatSwitchFadeChecks() {
   plugin.register(makeCtx())
 
   check('register keeps the plugin id', plugin.id === 'chat-switch-fade')
-  check('register registers the plugin i18n bundle once', calls.i18n === 1)
+  check('module register leaves i18n bundle registration to the veneer shell', calls.i18n === 0 && !source.includes('ctx.i18n.register('))
   check(
     'register contributes Settings ▸ Plugins ▸ Chat switch fade',
     Boolean(calls.settings) && calls.settings.title === 'Chat switch fade' && typeof calls.settings.render === 'function'
@@ -3020,9 +3024,142 @@ function chatSwitchFadeChecks() {
   }
 
   check(
-    'document-less host returns before touching the DOM (settings + i18n still registered)',
-    !threw && noDomDisposers.length === 0 && Boolean(noDomCalls.settings) && noDomCalls.i18n === 1
+    'document-less host returns before touching the DOM (settings registered; i18n stays with the shell)',
+    !threw && noDomDisposers.length === 0 && Boolean(noDomCalls.settings) && noDomCalls.i18n === 0
   )
+}
+
+
+// ── 2f-veneer. veneer bundle: generated file, factories, sub-switch teardown ─────
+function veneerChecks() {
+  console.log('\n[logic] veneer · generated bundle, module switches, scoped teardown')
+
+  const bundlePath = path.join(REPO, 'veneer', 'desktop', 'plugin.js')
+  const source = fs.readFileSync(bundlePath, 'utf8')
+
+  check('generated bundle matches veneer/src (rebuild with tools/build-veneer.mjs)', source === buildVeneer())
+  for (const factory of [
+    'createBubbleLayoutModule',
+    'createBubbleProcessModule',
+    'createSidebarToolkitModule',
+    'createChatSwitchFadeModule'
+  ]) {
+    check(`bundle wraps ${factory} in its own factory scope`, source.includes(`function ${factory}() {`))
+  }
+  for (const id of ['prefs-layout', 'prefs-process', 'prefs-sidebar', 'prefs-fade', 'prefs']) {
+    check(`settings page id ${id} is declared`, source.includes(`id: '${id}'`))
+  }
+
+  // Drive the shell with stub module factories so switch → start/stop can be
+  // asserted without a DOM. Everything the shell does at register time is real.
+  const shellStart = source.indexOf('// ── veneer shell')
+  const shellEnd = source.indexOf('// ── module: bubble-layout')
+  check('veneer shell slice extracted', shellStart !== -1 && shellEnd > shellStart)
+  if (shellStart === -1 || shellEnd <= shellStart) {
+    return
+  }
+  const shell = source.slice(shellStart, shellEnd).replace('export default {', 'const plugin = {')
+  const atomStub = initial => {
+    let value = initial
+    const listeners = new Set()
+
+    return {
+      get: () => value,
+      set: next => {
+        value = next
+        listeners.forEach(fn => fn(value))
+      },
+      subscribe: fn => {
+        listeners.add(fn)
+        fn(value)
+
+        return () => listeners.delete(fn)
+      }
+    }
+  }
+  const run = new Function(
+    'atom', 'useState', 'jsx', 'jsxs', 'Button', 'Checkbox', 'host', 'usePluginI18n', 'useValue',
+    'createBubbleLayoutModule', 'createBubbleProcessModule', 'createSidebarToolkitModule', 'createChatSwitchFadeModule',
+    `${shell}\nreturn { plugin, $switches, saveSwitches, readSwitches, VENEER_ID }`
+  )
+  const modState = {}
+  const modFactory = ns => () => {
+    const state = (modState[ns] = { starts: 0, stops: 0, pageOffs: 0 })
+
+    return {
+      messages: ns === 'process' ? undefined : { zh: { settings: {} }, en: { settings: {} } },
+      register(scope) {
+        state.starts += 1
+        scope.onDispose(() => {
+          state.stops += 1
+        })
+        scope.registerSettingsPage({ id: `stub-${ns}` })
+        state.eventOff = scope.onEvent('message.start', () => {})
+      }
+    }
+  }
+  const api = run(
+    atomStub, v => [v, () => {}], () => null, () => null, () => null, () => null, { notify() {} },
+    () => key => key, v => v,
+    modFactory('layout'), modFactory('process'), modFactory('sidebar'), modFactory('fade')
+  )
+  const storageData = {}
+  const calls = { i18n: 0, pages: [], pluginDisposers: [] }
+  const ctx = {
+    storage: {
+      get: (key, fallback) => (key in storageData ? storageData[key] : fallback),
+      set: (key, value) => { storageData[key] = value },
+      remove: key => { delete storageData[key] }
+    },
+    i18n: { register: bundles => { calls.i18n += 1; calls.bundles = bundles; return () => {} } },
+    registerSettingsPage: page => { calls.pages.push(page); return () => {} },
+    onEvent: () => () => {},
+    onDispose: fn => calls.pluginDisposers.push(fn)
+  }
+
+  api.plugin.register(ctx)
+
+  check('veneer registers one i18n bundle with all module namespaces',
+    calls.i18n === 1 && Boolean(calls.bundles.zh.layout) && Boolean(calls.bundles.zh.sidebar) && Boolean(calls.bundles.zh.fade) && Boolean(calls.bundles.zh.veneer) && !calls.bundles.zh.process)
+  check(
+    'veneer contributes its settings page',
+    calls.pages[0].id === 'prefs' && calls.pages[0].title === 'Veneer' && calls.pages.filter(page => page.title === 'Veneer').length === 1
+  )
+  check('all four modules start by default', ['layout', 'process', 'sidebar', 'fade'].every(ns => modState[ns].starts === 1 && modState[ns].stops === 0))
+
+  api.saveSwitches({ layout: false })
+  check('disabling layout stops only layout', modState.layout.stops === 1 && modState.process.stops === 0 && modState.sidebar.stops === 0 && modState.fade.stops === 0)
+  check('switches persist under the veneer storage key', storageData['switches']?.layout === false && storageData['switches']?.process === true)
+  api.saveSwitches({ layout: true })
+  check('re-enabling layout starts it again without touching the others', modState.layout.starts === 2 && modState.layout.stops === 1 && modState.process.starts === 1 && modState.sidebar.starts === 1)
+  api.saveSwitches({ process: false, sidebar: false, fade: false })
+  check('turning the rest off stops each module', modState.process.stops === 1 && modState.sidebar.stops === 1 && modState.fade.stops === 1 && modState.layout.stops === 1)
+
+  for (const dispose of calls.pluginDisposers) {
+    dispose()
+  }
+  check('plugin dispose stops every active module and unsubscribes', modState.layout.stops === 2 && modState.process.stops === 1)
+
+  // Legacy prefs: a missing veneer record falls back to the standalone plugin's key.
+  const legacyStore = {}
+  globalThis.window = {
+    localStorage: {
+      getItem: key => (key in legacyStore ? legacyStore[key] : null),
+      setItem: () => {},
+      removeItem: () => {}
+    }
+  }
+  legacyStore['hermes.plugin.bubble-layout.prefs'] = JSON.stringify({ accentStrength: 42 })
+  const scopeSource = source.slice(source.indexOf('function readLegacyPrefs('), source.indexOf('// ── register'))
+  const makeScope = new Function(`${scopeSource}\nreturn createModuleScope`)()
+  const offs = []
+  const realCtx = { storage: ctx.storage, onDispose: () => {}, registerSettingsPage: () => () => {} }
+  const scope = makeScope(realCtx, 'layout', 'bubble-layout', offs)
+  check('legacy standalone prefs are read when the veneer record is absent', scope.storage.get('prefs', {}).accentStrength === 42)
+  scope.storage.set('prefs', { accentStrength: 7 })
+  check('saving writes the namespaced veneer key, not the legacy key', storageData['layout.prefs']?.accentStrength === 7)
+  check('the namespaced read wins over the legacy fallback afterwards', scope.storage.get('prefs', {}).accentStrength === 7)
+  delete globalThis.window
 }
 
 // ── 2g. plugin-importer · profile picker (shipped source) ────────────────────
@@ -3303,20 +3440,24 @@ for (const id of targets) {
   staticChecks(id)
 }
 
-if (targets.includes('bubble-process')) {
+if (targets.includes('veneer')) {
   bubbleProcessChecks()
 }
 
-if (targets.includes('bubble-layout')) {
+if (targets.includes('veneer')) {
   bubbleLayoutChecks()
 }
 
-if (targets.includes('sidebar-toolkit')) {
+if (targets.includes('veneer')) {
   sidebarToolkitChecks()
 }
 
-if (targets.includes('chat-switch-fade')) {
+if (targets.includes('veneer')) {
   chatSwitchFadeChecks()
+}
+
+if (targets.includes('veneer')) {
+  veneerChecks()
 }
 
 if (targets.includes('plugin-importer')) {
