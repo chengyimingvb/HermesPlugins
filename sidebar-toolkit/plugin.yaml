@@ -1,5 +1,5 @@
 name: sidebar-toolkit
-version: "0.4.0"
+version: "0.5.0"
 description: >-
   Conversation-sidebar fixes and enhancements for the Hermes desktop app.
   (1) Stops the Portal sidebar's brand-coloured agent-card outline from
@@ -18,7 +18,10 @@ description: >-
   "Working" label) even when core's status falls back to idle/unread — a
   gateway-event latch (message.start/deltas/tool events → message.complete)
   plus core's busy flag drive it, and core's own running state always wins.
-  Disable the plugin to restore stock behaviour.
+  (5) Running-agent arc: while any chat under an Agent is running, the Agent
+  card overlays core's travelling arc ring (.arc-border) in the portal brand
+  colour; the expanded brand outline stays underneath. Toggle in Settings ▸
+  Plugins ▸ Sidebar toolkit. Disable the plugin to restore stock behaviour.
 author: CY
 license: MIT
 requires_hermes: ">=0.22.7"

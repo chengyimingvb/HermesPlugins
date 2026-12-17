@@ -1983,7 +1983,12 @@ function sidebarToolkitChecks() {
 
   check('prefs block extracted', Boolean(prefsApi))
   if (prefsApi) {
-    check('defaults are 5 completed chats and no time window', prefsApi.PREF_DEFAULTS.limit === 5 && !('hours' in prefsApi.PREF_DEFAULTS))
+    check(
+      'defaults are 5 completed chats, the agent arc on, and no time window',
+      prefsApi.PREF_DEFAULTS.limit === 5 &&
+        prefsApi.PREF_DEFAULTS.agentArc === true &&
+        !('hours' in prefsApi.PREF_DEFAULTS)
+    )
     check(
       'limit clamps to 1..50 and falls back on garbage',
       prefsApi.clampLimit(0) === 1 &&
@@ -1993,8 +1998,14 @@ function sidebarToolkitChecks() {
         prefsApi.clampLimit('') === 5
     )
     check(
-      'an hours-era record keeps its limit and drops hours',
-      JSON.stringify(prefsApi.readPrefsFrom({ hours: 24, limit: 7 })) === '{"limit":7}'
+      'an hours-era record keeps its limit, drops hours and defaults the arc on',
+      JSON.stringify(prefsApi.readPrefsFrom({ hours: 24, limit: 7 })) === '{"limit":7,"agentArc":true}'
+    )
+    check(
+      'agentArc coercion: saved false stays false, a non-boolean falls back to the default',
+      prefsApi.readPrefsFrom({ agentArc: false }).agentArc === false &&
+        prefsApi.readPrefsFrom({ agentArc: 'no' }).agentArc === true &&
+        prefsApi.readPrefsFrom({}).agentArc === true
     )
   }
 
@@ -2151,6 +2162,176 @@ function sidebarToolkitChecks() {
       source.includes('host.state.busyBySession') &&
       source.includes('host.state.focusedStoredSessionId')
   )
+
+  // Running-agent arc: the agent card overlays core's travelling ring while any
+  // chat under the agent runs; the expanded brand outline stays underneath.
+  check(
+    'agent arc CSS reuses core .arc-border in the brand colour over the card',
+    css.includes(".portal-sidebar [data-slot='agent-heading'] > .arc-border.arc-row.stk-agent-arc {") &&
+      css.includes('--arc-c1: var(--portal-text-brand);') &&
+      css.includes('--arc-c2: color-mix(in srgb, var(--portal-text-brand) 45%, transparent);') &&
+      css.includes('--arc-radius: var(--portal-sidebar-agent-radius);') &&
+      css.includes('z-index: 2;')
+  )
+  check(
+    'expanded brand outline rule is kept (the arc is an overlay, option 2)',
+    css.includes('outline-color: color-mix(in srgb, var(--portal-text-brand) 60%, transparent);')
+  )
+  check(
+    'the sweep runs the agent arc pass after the live marks',
+    /sweepLiveMarks\(sidebar\)\s*\n\s*sweepAgentArcs\(sidebar, prefs\)\s*\n\s*retargetClipAnimations\(sidebar\)/.test(source)
+  )
+  check(
+    'dispose removes every arc node',
+    /for \(const el of document\.querySelectorAll\(`\[\$\{AGENT_ARC_ATTR\}\]`\)\) \{\s*\n\s*el\.remove\(\)/.test(source)
+  )
+  check(
+    'the arc node counts as plugin-owned (never an app mutation) in the observer filter',
+    source.includes('node.matches(OUR_NODE_SELECTOR)') &&
+      /const OUR_NODE_SELECTOR = `\$\{MORE_SELECTOR\}, \[\$\{AGENT_ARC_ATTR\}\]`/.test(source)
+  )
+  check(
+    'agentArc reaches the consumer and the settings page (checkbox)',
+    source.includes('Boolean(prefs.agentArc)') &&
+      source.includes('jsx(Checkbox, {') &&
+      source.includes("checked: Boolean(draft.agentArc)") &&
+      source.includes("t('settings.agentArcLabel')")
+  )
+
+  const arcBlock = extract(source, ['const LIVE_STATES =', 'function projectKey('])
+  const createdArcs = []
+  const arcDoc = {
+    createElement: () => {
+      const node = {
+        className: '',
+        attrs: {},
+        parent: null,
+        removed: false,
+        setAttribute(key, value) {
+          node.attrs[key] = String(value)
+        },
+        getAttribute(key) {
+          return key in node.attrs ? node.attrs[key] : null
+        },
+        hasAttribute(key) {
+          return key in node.attrs
+        },
+        remove() {
+          node.removed = true
+
+          if (node.parent) {
+            node.parent.children = node.parent.children.filter(child => child !== node)
+          }
+        }
+      }
+      createdArcs.push(node)
+
+      return node
+    }
+  }
+  const arcApi = arcBlock
+    ? new Function('document', `${arcBlock}\nreturn { sweepAgentArcs, agentHasLiveChat, AGENT_ARC_ATTR }`)(arcDoc)
+    : null
+
+  check('agent arc block extracted', Boolean(arcApi))
+  if (arcApi) {
+    const makeGroup = ({ working = false, tagged = false, states = [] } = {}) => ({
+      querySelector(sel) {
+        if (sel.includes('data-working') && working) {
+          return {}
+        }
+
+        if (sel.includes('data-stk-live') && tagged) {
+          return {}
+        }
+
+        return null
+      },
+      querySelectorAll(sel) {
+        return sel.includes('session-status')
+          ? states.map(state => ({ getAttribute: key => (key === 'data-state' ? state : null) }))
+          : []
+      }
+    })
+    const makeHeading = group => {
+      const heading = {
+        children: [],
+        closest: sel => (sel === '[data-slot="agent-group"]' ? group : null),
+        appendChild(node) {
+          node.parent = heading
+          heading.children.push(node)
+
+          return node
+        }
+      }
+
+      return heading
+    }
+    const makeSidebar = headings => ({ querySelectorAll: sel => (sel === '[data-slot="agent-heading"]' ? headings : []) })
+    const arcCount = heading => heading.children.filter(child => child.hasAttribute(arcApi.AGENT_ARC_ATTR)).length
+
+    {
+      const group = makeGroup({ working: true })
+      const heading = makeHeading(group)
+      const sidebar = makeSidebar([heading])
+
+      arcApi.sweepAgentArcs(sidebar, { agentArc: true })
+
+      const node = heading.children[0]
+
+      check(
+        'a collapsed running agent (core data-working) gets exactly one core arc node',
+        heading.children.length === 1 &&
+          node.className === 'arc-border arc-row stk-agent-arc' &&
+          node.getAttribute('aria-hidden') === 'true' &&
+          node.attrs !== undefined
+      )
+
+      arcApi.sweepAgentArcs(sidebar, { agentArc: true })
+
+      check(
+        'a repeated sweep reuses the node (difference write, the animation never restarts)',
+        heading.children.length === 1 && createdArcs.length === 1 && heading.children[0] === node
+      )
+
+      group.querySelector = sel => (sel.includes('data-working') ? null : null)
+
+      arcApi.sweepAgentArcs(sidebar, { agentArc: true })
+
+      check(
+        'when the agent stops running the arc node is removed',
+        heading.children.length === 0 && node.removed === true
+      )
+    }
+    {
+      const idle = makeGroup({ states: ['idle', 'unread'] })
+
+      check(
+        'idle and unread marks do not light the arc',
+        arcApi.agentHasLiveChat(idle) === false &&
+          arcApi.agentHasLiveChat(makeGroup({ states: ['working'] })) === true &&
+          arcApi.agentHasLiveChat(makeGroup({ tagged: true })) === true &&
+          arcApi.agentHasLiveChat(makeGroup({ working: true })) === true
+      )
+    }
+    {
+      const group = makeGroup({ states: ['delegating'] })
+      const heading = makeHeading(group)
+      const sidebar = makeSidebar([heading])
+
+      arcApi.sweepAgentArcs(sidebar, { agentArc: false })
+
+      check('the agentArc pref off paints nothing', heading.children.length === 0)
+
+      arcApi.sweepAgentArcs(sidebar, { agentArc: true })
+      arcApi.sweepAgentArcs(sidebar, { agentArc: false })
+
+      check(
+        'turning the pref off removes a live arc',
+        heading.children.length === 0 && arcCount(heading) === 0
+      )
+    }
+  }
 
   // Sweep scheduler: the first mutation must sweep before paint, later ones coalesce.
   const sweeperBlock = extract(source, ['function createSweeper(', '/** Open projects'])

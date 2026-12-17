@@ -69,7 +69,7 @@
 
 import { useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
-import { atom, Button, host, Input, usePluginI18n, useValue } from '@hermes/plugin-sdk'
+import { atom, Button, Checkbox, host, Input, usePluginI18n, useValue } from '@hermes/plugin-sdk'
 
 const ID = 'sidebar-toolkit'
 
@@ -152,6 +152,19 @@ const CSS = `.portal-sidebar [data-slot='agent-heading'] .portal-agent-outline {
   letter-spacing: var(--portal-tracking-ui);
   white-space: nowrap;
 }
+/* Running agent card: core's own travelling arc (.arc-border / .arc-row),
+   tinted with the portal brand colour and fitted to the card's radius. The
+   sweep inserts the node while any chat under the agent is live and removes it
+   when the turn settles; the expanded brand outline stays underneath, so both
+   read as one border. Reusing core's classes keeps core's reduced-motion kill
+   and the window-hidden pause for this ring too. */
+.portal-sidebar [data-slot='agent-heading'] > .arc-border.arc-row.stk-agent-arc {
+  --arc-c1: var(--portal-text-brand);
+  --arc-c2: color-mix(in srgb, var(--portal-text-brand) 45%, transparent);
+  --arc-radius: var(--portal-sidebar-agent-radius);
+  --arc-width: 1.5px;
+  z-index: 2;
+}
 @media (prefers-reduced-motion: reduce) {
   .portal-session-item[data-stk-live='true'] .portal-session-row [data-slot='session-status']::after {
     animation: none;
@@ -166,7 +179,9 @@ const MESSAGES = {
       intro: '按配置（profile）保存，保存后立即生效。控制每个 Agent 下每个项目直接显示多少个较早的对话。',
       limitLabel: '最多显示（对话数）',
       limitHint: '每个项目按显示顺序直接显示前 N 个对话（默认 5）；排在其后的运行中、当前选中和未发送的对话仍会显示。',
-      windowedHint: '加载超过 60 条对话的项目（虚拟列表）暂不折叠，保持原样显示。'
+      windowedHint: '加载超过 60 条对话的项目（虚拟列表）暂不折叠，保持原样显示。',
+      agentArcLabel: 'Agent 运行中流光',
+      agentArcHint: 'Agent 下有对话正在运行时，在其卡片边缘叠加品牌色流光（保留展开时的描边）。'
     },
     button: { save: '保存', reset: '恢复默认' },
     toast: { saved: '已保存' },
@@ -179,7 +194,9 @@ const MESSAGES = {
       intro: 'Saved per profile and applied immediately. Controls how many older chats each project under an agent shows directly.',
       limitLabel: 'Show at most (chats)',
       limitHint: 'How many chats a project shows directly by display order; default 5. Running, selected and unsent chats past that position still show.',
-      windowedHint: 'Projects with more than 60 loaded chats (windowed list) are left unfolded.'
+      windowedHint: 'Projects with more than 60 loaded chats (windowed list) are left unfolded.',
+      agentArcLabel: 'Running-agent arc',
+      agentArcHint: 'While a chat under an Agent is running, overlays a brand-coloured travelling arc on the Agent card (the expanded outline stays).'
     },
     button: { save: 'Save', reset: 'Reset' },
     toast: { saved: 'Saved' },
@@ -223,7 +240,7 @@ function translate(key, ...args) {
 // sweep. The field clamps to its range on read and on write.
 
 const PREF_KEY = 'prefs'
-const PREF_DEFAULTS = { limit: 5 }
+const PREF_DEFAULTS = { limit: 5, agentArc: true }
 const LIMIT_MIN = 1
 const LIMIT_MAX = 50
 
@@ -241,7 +258,10 @@ function readPrefsFrom(raw) {
   // A record saved by the hours-era builds still carries `hours`; only `limit`
   // is read now, and savePrefs rewrites the record without it.
 
-  return { limit: clampLimit(source.limit) }
+  return {
+    limit: clampLimit(source.limit),
+    agentArc: typeof source.agentArc === 'boolean' ? source.agentArc : PREF_DEFAULTS.agentArc
+  }
 }
 
 function readPrefs() {
@@ -729,6 +749,67 @@ function sweepLiveMarks(sidebar) {
   }
 }
 
+/**
+ * Whether any chat under an agent is live: core's collapsed roll-up
+ * (`data-working` on the heading), a row carrying core's live flag or this
+ * plugin's latch mark (`data-stk-live`), or a session-status running state.
+ */
+function agentHasLiveChat(group) {
+  if (group.querySelector(`[${LIVE_ATTR}], [data-working]`)) {
+    return true
+  }
+
+  for (const mark of group.querySelectorAll('[data-slot="session-status"]')) {
+    if (LIVE_STATES.has(mark.getAttribute('data-state') || '')) {
+      return true
+    }
+  }
+
+  return false
+}
+
+/**
+ * Paint (or remove) the travelling brand arc on every agent card whose agent
+ * has a live chat. Core's `.arc-border` classes are reused; a DIFFERENCE
+ * write — the node is added only while missing and removed once, never
+ * re-created, so a periodic sweep cannot restart the animation.
+ */
+function sweepAgentArcs(sidebar, prefs) {
+  if (typeof sidebar.querySelectorAll !== 'function') {
+    return
+  }
+
+  for (const heading of sidebar.querySelectorAll('[data-slot="agent-heading"]')) {
+    const group = typeof heading.closest === 'function' ? heading.closest('[data-slot="agent-group"]') : null
+    const live = Boolean(prefs.agentArc) && Boolean(group) && agentHasLiveChat(group)
+    let arc = null
+
+    for (const child of heading.children) {
+      if (child.hasAttribute(AGENT_ARC_ATTR)) {
+        arc = child
+
+        break
+      }
+    }
+
+    if (live) {
+      if (!arc) {
+        const node = document.createElement('span')
+        node.className = 'arc-border arc-row stk-agent-arc'
+        node.setAttribute('aria-hidden', 'true')
+        node.setAttribute(AGENT_ARC_ATTR, '')
+        heading.appendChild(node)
+      }
+    } else if (arc) {
+      arc.remove()
+    }
+  }
+}
+
+const AGENT_ARC_ATTR = 'data-stk-agent-arc'
+/** Nodes this plugin owns inside core markup — never an app mutation. */
+const OUR_NODE_SELECTOR = `${MORE_SELECTOR}, [${AGENT_ARC_ATTR}]`
+
 function projectKey(chats) {
   const group = chats.closest('[data-slot="portal-project-group"]')
   const name = group?.querySelector('.portal-project-name')?.textContent?.trim() || ''
@@ -864,6 +945,7 @@ function sweep() {
     }
 
     sweepLiveMarks(sidebar)
+    sweepAgentArcs(sidebar, prefs)
     retargetClipAnimations(sidebar)
   }
 }
@@ -893,6 +975,17 @@ function SettingsPage() {
       jsx('div', { className: 'text-xs', style: MUTED, children: t('settings.intro') }),
       numberField('limit', t('settings.limitLabel'), t('settings.limitHint'), LIMIT_MIN, LIMIT_MAX, 1),
       jsx('div', { className: 'text-xs', style: MUTED, children: t('settings.windowedHint') }),
+      jsxs('label', {
+        className: 'flex items-center gap-2',
+        children: [
+          jsx(Checkbox, {
+            checked: Boolean(draft.agentArc),
+            onCheckedChange: value => setDraft(previous => ({ ...previous, agentArc: value === true }))
+          }),
+          jsx('span', { className: 'text-xs font-medium', children: t('settings.agentArcLabel') })
+        ]
+      }),
+      jsx('div', { className: 'text-xs', style: MUTED, children: t('settings.agentArcHint') }),
       jsxs('div', {
         className: 'flex gap-2 pt-1',
         children: [
@@ -921,7 +1014,7 @@ function SettingsPage() {
 export default {
   id: ID,
   name: 'Sidebar toolkit',
-  description: 'Sidebar fixes: stable expanded Agent card outline, older project chats folded behind Show more, and a collapsed project roll-up that survives a mouse click — Settings ▸ Plugins ▸ Sidebar toolkit.',
+  description: 'Sidebar fixes: stable Agent card outline, running-agent arc, folded project chats, mouse-click-safe roll-up — Settings ▸ Plugins ▸ Sidebar toolkit.',
   register(ctx) {
     ctxRef = ctx
     store = ctx.storage
@@ -1120,6 +1213,10 @@ export default {
           el.removeAttribute(LIVE_LABEL_ATTR)
         }
 
+        for (const el of document.querySelectorAll(`[${AGENT_ARC_ATTR}]`)) {
+          el.remove()
+        }
+
         turnLatch.liveRuntime.clear()
         turnLatch.storedByRuntime.clear()
 
@@ -1166,12 +1263,12 @@ function isForeignRecord(record) {
 
   const inOurs = node =>
     node.nodeType === 1
-      ? node.matches(MORE_SELECTOR) || Boolean(node.closest && node.closest(MORE_SELECTOR))
-      : Boolean(node.parentElement && node.parentElement.closest && node.parentElement.closest(MORE_SELECTOR))
+      ? node.matches(OUR_NODE_SELECTOR) || Boolean(node.closest && node.closest(OUR_NODE_SELECTOR))
+      : Boolean(node.parentElement && node.parentElement.closest && node.parentElement.closest(OUR_NODE_SELECTOR))
 
   const target = record.target.nodeType === 1 ? record.target : record.target.parentElement
 
-  if (target && target.closest && target.closest(MORE_SELECTOR)) {
+  if (target && target.closest && target.closest(OUR_NODE_SELECTOR)) {
     return false
   }
 
