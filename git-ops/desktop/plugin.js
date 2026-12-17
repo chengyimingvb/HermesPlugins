@@ -603,6 +603,68 @@ const MUTED = { color: 'var(--ui-text-tertiary)' }
 const STROKE = { borderColor: 'var(--ui-stroke-secondary)' }
 const MONO = { fontFamily: 'var(--font-mono, ui-monospace)' }
 
+// File-search module: one wrapper stays mounted for both directions — its grid row is
+// 1fr open and 0fr closed, and CSS transitions the row to the content's own height, so the
+// panel grows and shrinks without a max-height guess. The clipping child carries no padding
+// (padding there would leave a sliver at the collapsed end); the panel's padding sits one
+// level deeper. Closed also drops the subtree from focus and the accessibility tree
+// (visibility: hidden, delayed until the close transition ends) and pulls back the flex gap
+// the zero-height wrapper would otherwise add beside its neighbours (the pane's gap-2 is
+// 0.5rem), so the closed layout matches a wrapper that was absent. `prefers-reduced-motion`
+// drops both transitions.
+const STYLE_ID = 'git-ops-css'
+const EASE = 'cubic-bezier(0.2, 0.8, 0.2, 1)'
+const CSS = `.gitops-search-body {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  visibility: hidden;
+  margin-top: -0.5rem;
+  transition:
+    grid-template-rows 180ms ${EASE},
+    opacity 180ms ${EASE},
+    margin-top 180ms ${EASE},
+    visibility 0s linear 180ms;
+}
+.gitops-search-body[data-open='true'] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  visibility: visible;
+  margin-top: 0;
+  transition:
+    grid-template-rows 180ms ${EASE},
+    opacity 180ms ${EASE},
+    margin-top 180ms ${EASE},
+    visibility 0s;
+}
+.gitops-search-body > * {
+  min-height: 0;
+  overflow: hidden;
+}
+@media (prefers-reduced-motion: reduce) {
+  .gitops-search-body,
+  .gitops-search-body[data-open='true'] {
+    transition: none;
+  }
+}`
+
+// One id-addressed <style>: a reload replaces the rule set in place instead of stacking a
+// second element. A <style> is not a registered contribution, so disposing the plugin
+// (reload/disable) has to remove it itself.
+function injectCss(ctx) {
+  if (typeof document === 'undefined') return
+  let style = document.getElementById(STYLE_ID)
+  if (!style) {
+    style = document.createElement('style')
+    style.id = STYLE_ID
+    document.head.appendChild(style)
+  }
+  style.textContent = CSS
+  if (typeof ctx.onDispose === 'function') {
+    ctx.onDispose(() => { style.remove() })
+  }
+}
+
 // The SDK helper owns the Electron IPC → Clipboard API → selection-copy ladder. Returns
 // whether the write landed so the button can flash its copied state instead of being silent.
 async function copyPath(path) {
@@ -2096,7 +2158,12 @@ function GitPane() {
             className: 'flex min-w-0 flex-1 items-center gap-1 rounded px-1 py-0.5 text-left text-xs',
             title: searchOpen ? t('search.collapse') : t('search.expand'),
             children: [
-              jsx('span', { className: 'shrink-0', style: MUTED, children: searchOpen ? '▾' : '▸' }),
+              jsx('svg', {
+                className: 'shrink-0 transition-transform duration-150',
+                style: { ...MUTED, transform: searchOpen ? 'rotate(90deg)' : 'rotate(0deg)', width: 14, height: 14 },
+                viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': true,
+                children: jsx('path', { d: 'M6 4l4 4-4 4', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round' })
+              }),
               jsx('span', { style: MUTED, children: t('search.toggle') }),
               fileBusy ? jsx('span', { style: MUTED, children: ' …' }) : null
             ]
@@ -2109,8 +2176,12 @@ function GitPane() {
           })
         ]
       }),
-      searchOpen
-        ? jsxs('div', { className: 'shrink-0 flex flex-col gap-1 px-0.5 pb-1', children: [
+      jsx('div', {
+        className: 'gitops-search-body shrink-0',
+        'data-open': searchOpen ? 'true' : 'false',
+        children: jsx('div', {
+          className: 'min-h-0 overflow-hidden',
+          children: jsxs('div', { className: 'flex flex-col gap-1 px-0.5 pb-1', children: [
             jsxs('div', { className: 'grid grid-cols-2 gap-1', children: [
               jsx('input', {
                 value: searchTerm,
@@ -2149,7 +2220,8 @@ function GitPane() {
               onOpen: openInEditor
             })
           ] })
-        : null,
+        })
+      }),
         // Hairline dividing the File module (search) from the Git module below.
         jsx('div', { className: 'h-px shrink-0', style: { background: 'var(--ui-stroke-secondary)' } }),
       jsx('div', {
@@ -2459,6 +2531,8 @@ export default {
     rest = ctx.rest
     ctxRef = ctx
     store = ctx.storage
+
+    injectCss(ctx)
 
     // Preferences are read once the storage door exists; before register they were defaults.
     $prefs.set(readPrefs())

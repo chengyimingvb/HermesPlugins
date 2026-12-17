@@ -1149,6 +1149,88 @@ function gitopsCopyChecks() {
   )
 }
 
+// ── 2f-2. git-ops · the file-search expand/collapse animation (shipped source) ─
+/**
+ * The search panel stays mounted and toggles through `data-open`: its wrapper's grid row
+ * transitions between 0fr and 1fr, so both directions follow the content's own height (no
+ * max-height guess) and a re-toggle mid-way reverses from where it is. Closed also hides the
+ * subtree from focus and the accessibility tree (visibility, delayed until the close
+ * transition ends) and pulls back the flex gap a zero-height wrapper would add (the pane's
+ * gap-2 = 0.5rem), so the closed layout matches a wrapper that was absent.
+ * prefers-reduced-motion turns both transitions off. The stylesheet is injected by
+ * register() under one id and removed on dispose — a <style> is not a registered
+ * contribution, so disabling the plugin has to take it out itself.
+ */
+function gitopsSearchExpandChecks() {
+  console.log('\n[logic] git-ops · search expand/collapse animation (shipped source)')
+
+  const source = fs.readFileSync(path.join(REPO, 'git-ops', 'desktop', 'plugin.js'), 'utf8')
+  // Resolve the `${EASE}` interpolation before slicing rules: its `}` would otherwise end
+  // the rule regex early.
+  const css = (/const CSS = `([\s\S]*?)`/.exec(source)?.[1] ?? '').replace(/\$\{[^}]*\}/g, 'ease')
+  const closedRule = /\.gitops-search-body \{([^}]*)\}/.exec(css)?.[1] ?? ''
+  const openRule = /\.gitops-search-body\[data-open='true'\] \{([^}]*)\}/.exec(css)?.[1] ?? ''
+  const reduced = /@media \(prefers-reduced-motion: reduce\) \{\s*([\s\S]*?)\n\}/.exec(css)?.[1] ?? ''
+
+  check(
+    'the closed wrapper is a zero-row grid that transitions the row',
+    closedRule.includes('display: grid;') &&
+      closedRule.includes('grid-template-rows: 0fr;') &&
+      closedRule.includes('grid-template-rows 180ms')
+  )
+  check(
+    'the open state grows the row to the content height and fades in',
+    openRule.includes('grid-template-rows: 1fr;') &&
+      openRule.includes('opacity: 1;') &&
+      openRule.includes('grid-template-rows 180ms')
+  )
+  check(
+    'closed hides the subtree from focus/a11y only after the close transition',
+    closedRule.includes('visibility: hidden;') &&
+      closedRule.includes('visibility 0s linear 180ms') &&
+      openRule.includes('visibility: visible;') &&
+      openRule.includes('visibility 0s;')
+  )
+  check(
+    'closed pulls back the flex gap a zero-height wrapper would add',
+    closedRule.includes('margin-top: -0.5rem;') &&
+      closedRule.includes('margin-top 180ms') &&
+      openRule.includes('margin-top: 0;')
+  )
+  check(
+    'the clipping child collapses to zero (min-height 0 + overflow hidden)',
+    /\.gitops-search-body > \* \{[^}]*min-height: 0;[^}]*overflow: hidden;/.test(css)
+  )
+  check(
+    'prefers-reduced-motion turns the transitions off in both states',
+    reduced.includes('.gitops-search-body,') &&
+      reduced.includes(".gitops-search-body[data-open='true']") &&
+      reduced.includes('transition: none;')
+  )
+  check(
+    'the panel stays mounted and toggles through data-open',
+    source.includes("className: 'gitops-search-body shrink-0'") &&
+      source.includes("'data-open': searchOpen ? 'true' : 'false'") &&
+      !/searchOpen\s*\n\s*\? jsx\('div'/.test(source)
+  )
+  check(
+    'the clip child takes no padding; the padding sits one level deeper',
+    /children: jsx\('div', \{\s*\n\s*className: 'min-h-0 overflow-hidden',/.test(source) &&
+      /children: jsxs\('div', \{ className: 'flex flex-col gap-1 px-0\.5 pb-1'/.test(source)
+  )
+  check(
+    'the toggle chevron rotates with the state',
+    source.includes("transform: searchOpen ? 'rotate(90deg)' : 'rotate(0deg)'")
+  )
+  check(
+    'register injects the stylesheet under a stable id and removes it on dispose',
+    source.includes("const STYLE_ID = 'git-ops-css'") &&
+      source.includes('getElementById(STYLE_ID)') &&
+      source.indexOf('injectCss(ctx)', source.indexOf('register(ctx) {')) > -1 &&
+      source.includes('ctx.onDispose(() => { style.remove() })')
+  )
+}
+
 // ── 2g. git-ops · the pane's two loops (shipped source) ──────────────────────
 /**
  * Two things the pane must not do: scan one workspace twice (a workspace switch used to trigger
@@ -3112,6 +3194,7 @@ if (targets.includes('git-ops')) {
   await gitopsBranchMenuChecks()
   await gitopsRemoteBranchMenuChecks()
   gitopsCopyChecks()
+  gitopsSearchExpandChecks()
   await gitopsBrowserChecks()
   await gitopsPaneLoopChecks()
 }
