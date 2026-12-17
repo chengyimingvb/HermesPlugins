@@ -253,10 +253,142 @@ const MORE_ATTR = 'data-stk-more'
 const PROJECT_ATTR = 'data-stk-project'
 const MORE_SELECTOR = `[${MORE_ATTR}]`
 const UNIT_SELECTOR = '.portal-session-item, .portal-session-cluster'
-const SWEEP_DEBOUNCE_MS = 150
+const SWEEP_THROTTLE_MS = 150
+
+/**
+ * Leading-edge throttle for the DOM sweep: the first call runs immediately
+ * (inside the observer microtask, before the browser paints), and calls made
+ * within `windowMs` of that run coalesce into one trailing call. Core unmounts
+ * a project's chats (`if (!open) return null`) and the agent body
+ * (`{open && …}`), so the rows that mount on an expand carry no
+ * `data-stk-hidden` mark — sweeping after a delay would paint them unfolded
+ * first (the visible flash).
+ */
+function createSweeper(run, clock, defer, windowMs) {
+  let cancel = null
+  let lastRunAt = -Infinity
+
+  const fire = () => {
+    lastRunAt = clock()
+    run()
+  }
+
+  return {
+    schedule() {
+      const remaining = windowMs - (clock() - lastRunAt)
+
+      if (remaining <= 0) {
+        if (cancel) {
+          cancel()
+          cancel = null
+        }
+
+        fire()
+
+        return
+      }
+
+      if (cancel) {
+        return
+      }
+
+      cancel = defer(() => {
+        cancel = null
+        fire()
+      }, remaining)
+    },
+    flush() {
+      if (cancel) {
+        cancel()
+        cancel = null
+      }
+
+      fire()
+    },
+    cancel() {
+      if (cancel) {
+        cancel()
+        cancel = null
+      }
+    }
+  }
+}
+
 /** Open projects (by agent + project name) whose folded chats the user revealed. */
 const expandedProjects = new Set()
+/** Height-animated disclosure clips core settles to `height: auto` when its tween ends. */
+const CLIP_SELECTOR = '.portal-agent-body-clip, .portal-machine-agents-clip'
 let ctxRef = null
+
+/**
+ * Core's expand tween is computed in `PortalDisclosure`'s layout effect — before
+ * this plugin's observer microtask has folded the freshly mounted rows — so its
+ * target height still counts every folded chat. Left alone, the clip tweens to
+ * the unfolded height and snaps back to the folded one at the end (the Agent
+ * below is pulled down and back). Rewrite only an upward tween's last frame to
+ * the height the clip really has now; a collapse tween (last frame `0px`) and an
+ * already-matching target are left untouched.
+ */
+function retargetHeightFrames(frames, targetPx) {
+  if (!Array.isArray(frames) || frames.length === 0) {
+    return null
+  }
+
+  const last = frames[frames.length - 1]
+  const match = last && typeof last.height === 'string' && !/\s/.test(last.height) ? Number.parseFloat(last.height) : NaN
+
+  if (!Number.isFinite(match) || match <= 0 || match === targetPx) {
+    return null
+  }
+
+  const next = frames.map(frame => {
+    const out = { height: frame.height }
+
+    if (typeof frame.offset === 'number') {
+      out.offset = frame.offset
+    }
+
+    if (typeof frame.easing === 'string') {
+      out.easing = frame.easing
+    }
+
+    return out
+  })
+
+  next[next.length - 1].height = `${targetPx}px`
+
+  return next
+}
+
+function retargetClipAnimations(sidebar) {
+  if (typeof sidebar.querySelectorAll !== 'function') {
+    return
+  }
+
+  for (const clip of sidebar.querySelectorAll(CLIP_SELECTOR)) {
+    if (typeof clip.getAnimations !== 'function') {
+      continue
+    }
+
+    for (const animation of clip.getAnimations()) {
+      if (animation.playState !== 'running') {
+        continue
+      }
+
+      const effect = animation.effect
+
+      if (!effect || typeof effect.getKeyframes !== 'function' || typeof effect.setKeyframes !== 'function') {
+        continue
+      }
+
+      const next = retargetHeightFrames(effect.getKeyframes(), clip.scrollHeight)
+
+      if (next) {
+        effect.setKeyframes(next)
+      }
+    }
+  }
+}
 
 function unitRow(unit) {
   if (!unit.classList.contains('portal-session-cluster')) {
@@ -421,6 +553,8 @@ function sweep() {
     for (const chats of sidebar.querySelectorAll('.portal-project-chats')) {
       sweepProject(chats, prefs, blocked)
     }
+
+    retargetClipAnimations(sidebar)
   }
 }
 
@@ -526,25 +660,33 @@ export default {
       return () => clearTimeout(id)
     }
 
-    let cancelSweep = null
-
-    const schedule = () => {
-      if (cancelSweep) {
-        return
-      }
-
-      cancelSweep = scopedTimeout(() => {
-        cancelSweep = null
-        sweep()
-      }, SWEEP_DEBOUNCE_MS)
-    }
+    const sweeper = createSweeper(
+      sweep,
+      () => Date.now(),
+      (fn, ms) => scopedTimeout(fn, ms),
+      SWEEP_THROTTLE_MS
+    )
+    const schedule = () => sweeper.schedule()
 
     const unsubscribe = $prefs.subscribe(() => sweep())
 
     const observer = new MutationObserver(records => {
-      if (records.some(record => isForeignRecord(record) && touchesSidebar(record))) {
-        schedule()
+      const foreign = records.filter(record => isForeignRecord(record) && touchesSidebar(record))
+
+      if (foreign.length === 0) {
+        return
       }
+
+      // Mounted nodes never carry our marks, so a childList batch (project or
+      // agent expand, a refetch) must fold before paint — never wait out the
+      // throttle window. Attribute-only changes (status, selection) can coalesce.
+      if (foreign.some(record => record.type === 'childList')) {
+        sweeper.flush()
+
+        return
+      }
+
+      schedule()
     })
 
     // One observer on <body>: the sidebar may mount late or be replaced when
@@ -597,12 +739,7 @@ export default {
     const disposers = [
       listen(document, 'click', onClick),
       observer,
-      () => {
-        if (cancelSweep) {
-          cancelSweep()
-          cancelSweep = null
-        }
-      }
+      () => sweeper.cancel()
     ]
 
     if (ctx.i18n && typeof ctx.i18n.onLocaleChange === 'function') {

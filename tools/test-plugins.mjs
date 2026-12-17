@@ -2039,6 +2039,97 @@ function sidebarToolkitChecks() {
       foldApi.planProjectRows.length === 2 && !/HOUR_MS|hours/.test(foldBlock)
     )
   }
+
+  // Sweep scheduler: the first mutation must sweep before paint, later ones coalesce.
+  const sweeperBlock = extract(source, ['function createSweeper(', '/** Open projects'])
+  const sweeperApi = sweeperBlock ? new Function(`${sweeperBlock}\nreturn createSweeper`)() : null
+
+  check('sweeper block extracted', Boolean(sweeperApi))
+  if (sweeperApi) {
+    let now = 1_000
+    const runs = []
+    const timers = []
+    const sweeper = sweeperApi(
+      () => runs.push(now),
+      () => now,
+      (fn, ms) => {
+        const timer = { at: now + ms, fn, cancelled: false }
+        timers.push(timer)
+
+        return () => {
+          timer.cancelled = true
+        }
+      },
+      150
+    )
+
+    sweeper.schedule()
+    check('the first schedule sweeps synchronously (before any paint)', runs.join(',') === '1000')
+
+    now = 1_010
+    sweeper.schedule()
+    sweeper.schedule()
+    check(
+      'mutations inside the window coalesce into one trailing sweep',
+      runs.join(',') === '1000' && timers.length === 1 && timers[0].at === 1_150
+    )
+
+    now = timers[0].at
+    timers[0].fn()
+    check('the trailing sweep runs at the window edge', runs.join(',') === '1000,1150')
+
+    now = 1_160
+    sweeper.schedule()
+    sweeper.cancel()
+    check('cancel drops the pending trailing sweep', timers[1].cancelled === true && runs.join(',') === '1000,1150')
+
+    now = 1_400
+    sweeper.schedule()
+    check('after the window a new mutation sweeps immediately again', runs.join(',') === '1000,1150,1400')
+
+    sweeper.schedule()
+    now = 1_510
+    sweeper.schedule()
+    const pending = timers[timers.length - 1]
+    sweeper.flush()
+    check(
+      'flush (a childList batch) sweeps at once and cancels the pending trailing sweep',
+      pending.cancelled === true && runs.join(',') === '1000,1150,1400,1510'
+    )
+  }
+
+  // Clip tween retarget: the fold shrinks the Agent body after core measured it.
+  const retargetBlock = extract(source, ['const CLIP_SELECTOR =', 'function retargetClipAnimations'])
+  const retargetApi = retargetBlock ? new Function(`${retargetBlock}\nreturn retargetHeightFrames`)() : null
+
+  check('clip retarget block extracted', Boolean(retargetApi))
+  if (retargetApi) {
+    const expand = retargetApi([{ height: '0px' }, { height: '2000px' }], 400)
+
+    check(
+      'an upward tween is retargeted to the folded height',
+      Array.isArray(expand) &&
+        expand.length === 2 &&
+        expand[0].height === '0px' &&
+        expand[1].height === '400px'
+    )
+    check(
+      'a collapse tween (last frame 0px) is left alone',
+      retargetApi(
+        [
+          { height: '800px', offset: 0 },
+          { height: '800px', offset: 0.16 },
+          { height: '0px', offset: 1 }
+        ],
+        800
+      ) === null
+    )
+    check(
+      'an already-matching target is left alone',
+      retargetApi([{ height: '0px' }, { height: '400px' }], 400) === null &&
+        retargetApi([{ opacity: '0' }, { opacity: '1' }], 400) === null
+    )
+  }
   check(
     'the sweep no longer reads timestamps or ticks on a timer',
     !/session-meta|time\[datetime\]|HOUR_MS|setInterval/.test(source) &&
