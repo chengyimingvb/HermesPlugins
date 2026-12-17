@@ -1,5 +1,5 @@
 name: veneer
-version: "0.1.0"
+version: "0.2.0"
 description: >-
   One appearance bundle for the Hermes desktop UI, assembled from four
   factory-scoped modules (bubble-layout, bubble-process, sidebar-toolkit,
@@ -9,8 +9,9 @@ description: >-
   registrations. Each module keeps its own prefs field set and defaults under
   the veneer plugin's storage, with a one-time fallback to the legacy standalone
   plugin's stored prefs. Bubble fill, running-turn line geometry, sidebar fold
-  limit / agent arc and chat-switch duration / offset / easing are unchanged
-  from their original plugins. Classic shell and the HUD band are left
+  limit / agent arc / project expand-collapse animation and chat-switch
+  duration / offset / easing are unchanged from their original plugins except
+  the new project animation knob. Classic shell and the HUD band are left
   untouched. No core edit; disable the plugin to restore stock behaviour.
 author: CY
 license: MIT

@@ -2073,9 +2073,10 @@ function sidebarToolkitChecks() {
   check('prefs block extracted', Boolean(prefsApi))
   if (prefsApi) {
     check(
-      'defaults are 5 completed chats, the agent arc on, and no time window',
+      'defaults are 5 completed chats, the agent arc on, the project animation on, and no time window',
       prefsApi.PREF_DEFAULTS.limit === 5 &&
         prefsApi.PREF_DEFAULTS.agentArc === true &&
+        prefsApi.PREF_DEFAULTS.projectAnim === true &&
         !('hours' in prefsApi.PREF_DEFAULTS)
     )
     check(
@@ -2087,14 +2088,20 @@ function sidebarToolkitChecks() {
         prefsApi.clampLimit('') === 5
     )
     check(
-      'an hours-era record keeps its limit, drops hours and defaults the arc on',
-      JSON.stringify(prefsApi.readPrefsFrom({ hours: 24, limit: 7 })) === '{"limit":7,"agentArc":true}'
+      'an hours-era record keeps its limit, drops hours and defaults the arc and animation on',
+      JSON.stringify(prefsApi.readPrefsFrom({ hours: 24, limit: 7 })) === '{"limit":7,"agentArc":true,"projectAnim":true}'
     )
     check(
       'agentArc coercion: saved false stays false, a non-boolean falls back to the default',
       prefsApi.readPrefsFrom({ agentArc: false }).agentArc === false &&
         prefsApi.readPrefsFrom({ agentArc: 'no' }).agentArc === true &&
         prefsApi.readPrefsFrom({}).agentArc === true
+    )
+    check(
+      'projectAnim coercion: saved false stays false, a non-boolean falls back to the default',
+      prefsApi.readPrefsFrom({ projectAnim: false }).projectAnim === false &&
+        prefsApi.readPrefsFrom({ projectAnim: 'no' }).projectAnim === true &&
+        prefsApi.readPrefsFrom({}).projectAnim === true
     )
   }
 
@@ -2421,6 +2428,178 @@ function sidebarToolkitChecks() {
       )
     }
   }
+
+  // Project expand / collapse animation: a first-seen chats node tweens open,
+  // an open project row's click tweens closed and is replayed to core.
+  const motionBlock = extract(source, ['const PROJECT_MOTION_MS =', 'function unitRow('])
+  const motionApi = motionBlock
+    ? new Function(
+        `${motionBlock}\nreturn { PROJECT_MOTION_MS, projectMotionFrames, startProjectMotion, projectCollapseTarget, projectMotions, knownProjectChats }`
+      )()
+    : null
+
+  check('project motion block extracted', Boolean(motionApi))
+  if (motionApi) {
+    const makeChats = () => {
+      const calls = []
+      const chats = {
+        style: { overflow: '' },
+        animate(frames, options) {
+          const listeners = {}
+          const animation = {
+            frames,
+            options,
+            addEventListener(type, fn) {
+              listeners[type] = fn
+            },
+            fire(type) {
+              if (typeof listeners[type] === 'function') {
+                listeners[type]()
+              }
+            },
+            cancel() {
+              if (typeof listeners.cancel === 'function') {
+                listeners.cancel()
+              }
+            }
+          }
+
+          calls.push(animation)
+
+          return animation
+        }
+      }
+
+      return { chats, calls }
+    }
+
+    {
+      const { chats, calls } = makeChats()
+      const animation = motionApi.startProjectMotion(chats, 0, 120)
+
+      check(
+        'expand tween grows height and opacity from 0 to the list height, clipping while it runs',
+        calls.length === 1 &&
+          calls[0].frames[0].height === '0px' &&
+          calls[0].frames[0].opacity === 0 &&
+          calls[0].frames[1].height === '120px' &&
+          calls[0].frames[1].opacity === 1 &&
+          calls[0].options.duration === motionApi.PROJECT_MOTION_MS &&
+          chats.style.overflow === 'hidden'
+      )
+      animation.fire('finish')
+
+      check(
+        'finish releases the clip and stops tracking the motion',
+        chats.style.overflow === '' && motionApi.projectMotions.size === 0
+      )
+    }
+    {
+      const { chats, calls } = makeChats()
+      const animation = motionApi.startProjectMotion(chats, 80, 0)
+
+      check(
+        'collapse tween shrinks height to 0 and fades out',
+        calls[0].frames[0].height === '80px' &&
+          calls[0].frames[0].opacity === 1 &&
+          calls[0].frames[1].height === '0px' &&
+          calls[0].frames[1].opacity === 0
+      )
+      animation.fire('cancel')
+
+      check(
+        'cancel also releases the clip and stops tracking',
+        chats.style.overflow === '' && motionApi.projectMotions.size === 0
+      )
+    }
+    check(
+      'a chats node without WAAPI is left to core instant show',
+      motionApi.startProjectMotion({ style: {}, animate: null }, 0, 10) === null
+    )
+    {
+      const { chats, calls } = makeChats()
+      const first = motionApi.startProjectMotion(chats, 0, 120)
+      motionApi.startProjectMotion(chats, 60, 0)
+
+      check(
+        'a second tween on the same list cancels the first instead of stacking two',
+        chats.style.overflow === 'hidden' &&
+          motionApi.projectMotions.size === 1 &&
+          calls.length === 2 &&
+          calls[0].frames[0].height === '0px'
+      )
+      first.fire('finish')
+
+      check(
+        'the cancelled tween finishing late cannot release the clip of the live one',
+        chats.style.overflow === 'hidden' && motionApi.projectMotions.size === 1
+      )
+      calls[1].fire('finish')
+
+      check(
+        'the live tween finishing releases the clip and stops tracking',
+        chats.style.overflow === '' && motionApi.projectMotions.size === 0
+      )
+    }
+    {
+      const chatsNode = { nodeType: 1 }
+      const makeEvent = ({ expanded = 'true', inSidebar = true, hasChats = true } = {}) => {
+        const group = { querySelector: sel => (hasChats && sel === '.portal-project-chats' ? chatsNode : null) }
+        const row = {
+          getAttribute: key => (key === 'aria-expanded' ? expanded : null),
+          closest: sel => {
+            if (sel === '.portal-sidebar') {
+              return inSidebar ? {} : null
+            }
+
+            if (sel === '[data-slot="portal-project-group"]') {
+              return inSidebar ? group : null
+            }
+
+            return null
+          }
+        }
+
+        return { target: { closest: sel => (sel === '.portal-project-row' ? row : null) } }
+      }
+      const open = motionApi.projectCollapseTarget(makeEvent())
+
+      check(
+        'an open project row click resolves to that row and its chats',
+        Boolean(open) && open.chats === chatsNode
+      )
+      check(
+        'a collapsed row, a row outside the sidebar and a project without chats are not intercepted',
+        motionApi.projectCollapseTarget(makeEvent({ expanded: 'false' })) === null &&
+          motionApi.projectCollapseTarget(makeEvent({ inSidebar: false })) === null &&
+          motionApi.projectCollapseTarget(makeEvent({ hasChats: false })) === null
+      )
+    }
+  }
+  check(
+    'the sweep tweens a first-seen project chats node and skips ones already on screen',
+    source.includes('knownProjectChats.has(chats)') &&
+      source.includes('startProjectMotion(chats, 0, height)') &&
+      source.indexOf("for (const chats of document.querySelectorAll('.portal-project-chats'))") >
+        source.indexOf('register(ctx) {')
+  )
+  check(
+    'the collapse click is intercepted at document capture and replayed to core behind a suppress guard',
+    source.includes("listen(document, 'click', onProjectClickCapture, true)") &&
+      source.includes('suppressProjectClick = true') &&
+      source.includes('row.click()')
+  )
+  check(
+    'projectAnim reaches the consumer and the settings page (checkbox)',
+    source.includes('prefs.projectAnim') &&
+      source.includes('checked: Boolean(draft.projectAnim)') &&
+      source.includes("t('settings.projectAnimLabel')")
+  )
+  check(
+    'dispose cancels in-flight project tweens and clears the collapse map',
+    source.includes('for (const entry of [...projectMotions])') &&
+      source.includes('collapsingProjects = new WeakMap()')
+  )
 
   // Sweep scheduler: the first mutation must sweep before paint, later ones coalesce.
   const sweeperBlock = extract(source, ['function createSweeper(', '/** Open projects'])

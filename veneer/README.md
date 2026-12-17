@@ -8,7 +8,7 @@ Hermes 桌面端的**外观综合插件**：把原本四个独立插件（`bubbl
 |---|---|---|
 | `layout` | `bubble-layout` | 气泡铺满对话列 / 底色混色 |
 | `process` | `bubble-process` | 运行中一轮折叠成一行状态 |
-| `sidebar` | `sidebar-toolkit` | 描边 / 旧对话折叠 / 运行流光 |
+| `sidebar` | `sidebar-toolkit` | 描边 / 旧对话折叠 / 运行流光 / 项目展开收起动画 |
 | `fade` | `chat-switch-fade` | 切换对话淡入 |
 
 - 关闭某个子开关只拆卸该模块自己的 observer / timer / 事件监听 / `<style>` 等注册，其余三个继续运行；它的参数区块随开关隐藏。子开关保存于 `hermes.plugin.veneer.switches`。

@@ -2636,6 +2636,14 @@ function createSidebarToolkitModule() {
  *    false report mid-turn is the case this exists for; it still keeps core's
  *    busy flag authoritative while true.
  *
+ * 5. Project expand / collapse animation: core mounts `.portal-project-chats`
+ *    only while a project is open (`ProjectChats: if (!open) return null`), so
+ *    the list pops in and vanishes with no motion. The sweep tweens a
+ *    first-seen chats node from 0 to its height; a capture-phase click on an
+ *    open project row tweens it down to 0 and then replays the click for core
+ *    to unmount. Knob `projectAnim` on the Settings page; reduced motion
+ *    skips both directions.
+ *
  * Plain ESM, loaded uncompiled. No bare imports beyond `@hermes/plugin-sdk`,
  * `react` and `react/jsx-runtime`.
  */
@@ -2754,7 +2762,9 @@ const MESSAGES = {
       limitHint: '每个项目按显示顺序直接显示前 N 个对话（默认 5）；排在其后的运行中、当前选中和未发送的对话仍会显示。',
       windowedHint: '加载超过 60 条对话的项目（虚拟列表）暂不折叠，保持原样显示。',
       agentArcLabel: 'Agent 运行中流光',
-      agentArcHint: 'Agent 下有对话正在运行时，在其卡片边缘叠加品牌色流光（保留展开时的描边）。'
+      agentArcHint: 'Agent 下有对话正在运行时，在其卡片边缘叠加品牌色流光（保留展开时的描边）。',
+      projectAnimLabel: '项目展开 / 收起动画',
+      projectAnimHint: '展开或收起侧栏中的项目时，对话列表以高度和淡入淡出过渡；关闭则恢复即时显隐。'
     },
     button: { save: '保存', reset: '恢复默认' },
     toast: { saved: '已保存' },
@@ -2769,7 +2779,9 @@ const MESSAGES = {
       limitHint: 'How many chats a project shows directly by display order; default 5. Running, selected and unsent chats past that position still show.',
       windowedHint: 'Projects with more than 60 loaded chats (windowed list) are left unfolded.',
       agentArcLabel: 'Running-agent arc',
-      agentArcHint: 'While a chat under an Agent is running, overlays a brand-coloured travelling arc on the Agent card (the expanded outline stays).'
+      agentArcHint: 'While a chat under an Agent is running, overlays a brand-coloured travelling arc on the Agent card (the expanded outline stays).',
+      projectAnimLabel: 'Project expand / collapse animation',
+      projectAnimHint: 'Height and fade tween when a sidebar project expands or collapses; off restores the instant swap.'
     },
     button: { save: 'Save', reset: 'Reset' },
     toast: { saved: 'Saved' },
@@ -2813,7 +2825,7 @@ function translate(key, ...args) {
 // sweep. The field clamps to its range on read and on write.
 
 const PREF_KEY = 'prefs'
-const PREF_DEFAULTS = { limit: 5, agentArc: true }
+const PREF_DEFAULTS = { limit: 5, agentArc: true, projectAnim: true }
 const LIMIT_MIN = 1
 const LIMIT_MAX = 50
 
@@ -2833,7 +2845,8 @@ function readPrefsFrom(raw) {
 
   return {
     limit: clampLimit(source.limit),
-    agentArc: typeof source.agentArc === 'boolean' ? source.agentArc : PREF_DEFAULTS.agentArc
+    agentArc: typeof source.agentArc === 'boolean' ? source.agentArc : PREF_DEFAULTS.agentArc,
+    projectAnim: typeof source.projectAnim === 'boolean' ? source.projectAnim : PREF_DEFAULTS.projectAnim
   }
 }
 
@@ -3039,6 +3052,103 @@ function retargetClipAnimations(sidebar) {
       }
     }
   }
+}
+
+// ── project expand / collapse animation ─────────────────────────────────
+// Core mounts a project's chats only while it is open
+// (`ProjectChats: if (!open) return null`), so the list arrives with no
+// entrance motion and its collapse is an instant unmount. Expand is a WAAPI
+// height + opacity tween started by the sweep the first time a chats node is
+// seen; collapse is a capture-phase click on the project row: tween the same
+// list down to 0, then replay the click so core's own toggle unmounts it.
+// Core's stylesheet prefers-reduced-motion kill does not cover WAAPI, so the
+// reduce case is checked here and leaves both directions to core.
+
+const PROJECT_MOTION_MS = 180
+const PROJECT_MOTION_EASE = 'cubic-bezier(0.2, 0.8, 0.2, 1)'
+const PROJECT_ROW_SELECTOR = '.portal-project-row'
+const PROJECT_GROUP_SELECTOR = '[data-slot="portal-project-group"]'
+
+/** Chats nodes already on screen (no entrance tween on load or hot reload). */
+const knownProjectChats = new WeakSet()
+/** In-flight project tweens: `{ chats, animation }`, cancelled on dispose. */
+const projectMotions = new Set()
+/** Chats playing the collapse tween right now: chats → Animation. */
+let collapsingProjects = new WeakMap()
+
+function reducedMotion() {
+  return typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches
+}
+
+function projectMotionFrames(fromHeight, toHeight) {
+  return [
+    { height: `${fromHeight}px`, opacity: fromHeight > 0 ? 1 : 0 },
+    { height: `${toHeight}px`, opacity: toHeight > 0 ? 1 : 0 }
+  ]
+}
+
+/**
+ * Start one height / opacity tween on a project's chats. The list is clipped
+ * while it runs and released right after; `finish` fires before the frame is
+ * painted, so a caller's finish listener can replay the click with no flash.
+ */
+function startProjectMotion(chats, fromHeight, toHeight) {
+  if (typeof chats.animate !== 'function') {
+    return null
+  }
+
+  // One tween per list: a click mid-expand (or mid-collapse) replaces the
+  // running one instead of stacking two animations over the same property.
+  for (const active of [...projectMotions]) {
+    if (active.chats === chats) {
+      projectMotions.delete(active)
+      active.animation.cancel()
+    }
+  }
+
+  chats.style.overflow = 'hidden'
+
+  const animation = chats.animate(projectMotionFrames(fromHeight, toHeight), {
+    duration: PROJECT_MOTION_MS,
+    easing: PROJECT_MOTION_EASE
+  })
+  const entry = { chats, animation }
+  const settle = () => {
+    projectMotions.delete(entry)
+
+    if ([...projectMotions].some(other => other.chats === chats)) {
+      return
+    }
+
+    if (chats.style.overflow === 'hidden') {
+      chats.style.overflow = ''
+    }
+  }
+
+  projectMotions.add(entry)
+  animation.addEventListener('finish', settle)
+  animation.addEventListener('cancel', settle)
+
+  return animation
+}
+
+/** The open project's row and chats when a click is about to collapse one. */
+function projectCollapseTarget(event) {
+  const start = event && event.target && typeof event.target.closest === 'function' ? event.target : null
+  const row = start ? start.closest(PROJECT_ROW_SELECTOR) : null
+
+  if (!row || row.getAttribute('aria-expanded') !== 'true') {
+    return null
+  }
+
+  if (typeof row.closest === 'function' && !row.closest('.portal-sidebar')) {
+    return null
+  }
+
+  const group = row.closest(PROJECT_GROUP_SELECTOR)
+  const chats = group && typeof group.querySelector === 'function' ? group.querySelector('.portal-project-chats') : null
+
+  return chats ? { row, chats } : null
 }
 
 function unitRow(unit) {
@@ -3515,6 +3625,22 @@ function sweep() {
 
     for (const chats of sidebar.querySelectorAll('.portal-project-chats')) {
       sweepProject(chats, prefs, blocked)
+
+      if (knownProjectChats.has(chats)) {
+        continue
+      }
+
+      knownProjectChats.add(chats)
+
+      if (!prefs.projectAnim || reducedMotion()) {
+        continue
+      }
+
+      const height = chats.scrollHeight
+
+      if (height > 0) {
+        startProjectMotion(chats, 0, height)
+      }
     }
 
     sweepLiveMarks(sidebar)
@@ -3560,6 +3686,17 @@ function SettingsPage() {
         ]
       }),
       jsx('div', { className: 'text-xs', style: MUTED, children: t('settings.agentArcHint') }),
+      jsxs('label', {
+        className: 'flex items-center gap-2',
+        children: [
+          jsx(Checkbox, {
+            checked: Boolean(draft.projectAnim),
+            onCheckedChange: value => setDraft(previous => ({ ...previous, projectAnim: value === true }))
+          }),
+          jsx('span', { className: 'text-xs font-medium', children: t('settings.projectAnimLabel') })
+        ]
+      }),
+      jsx('div', { className: 'text-xs', style: MUTED, children: t('settings.projectAnimHint') }),
       jsxs('div', {
         className: 'flex gap-2 pt-1',
         children: [
@@ -3588,12 +3725,13 @@ function SettingsPage() {
 return {
   id: ID,
   name: 'Sidebar toolkit',
-  description: 'Sidebar fixes: stable Agent card outline, running-agent arc, folded project chats, mouse-click-safe roll-up — knobs on the Veneer settings page.',
+  description: 'Sidebar fixes: stable Agent card outline, running-agent arc, folded project chats, expand / collapse animation, mouse-click-safe roll-up — knobs on the Veneer settings page.',
   messages: MESSAGES,
   settings: SettingsPage,
   register(ctx) {
     ctxRef = ctx
     store = ctx.storage
+    let disposed = false
 
     if (ctx.i18n) {
       i18nRef = ctx.i18n
@@ -3627,6 +3765,13 @@ return {
       const id = setTimeout(fn, ms)
 
       return () => clearTimeout(id)
+    }
+
+    // Chats already on screen must not replay their entrance tween on load or
+    // hot reload; only nodes first seen by a later sweep animate. Seeded
+    // before the prefs subscription, whose first call runs the sweep now.
+    for (const chats of document.querySelectorAll('.portal-project-chats')) {
+      knownProjectChats.add(chats)
     }
 
     const sweeper = createSweeper(
@@ -3695,18 +3840,106 @@ return {
       sweep()
     }
 
-    const listen = (target, type, listener) => {
-      if (typeof ctx.addEventListener === 'function') {
-        return ctx.addEventListener(target, type, listener)
+    // Project collapse: core unmounts a project's chats on the row's click, so
+    // the exit tween runs first and the click is replayed to core afterwards.
+    // Document capture runs before React's root listener, which is what lets
+    // the click be held; the replay sets `suppressProjectClick` to pass through.
+    let suppressProjectClick = false
+
+    const onProjectClickCapture = event => {
+      if (disposed || suppressProjectClick || event.defaultPrevented) {
+        return
       }
 
-      target.addEventListener(type, listener)
+      const prefs = $prefs.get()
 
-      return () => target.removeEventListener(type, listener)
+      if (
+        !prefs.projectAnim ||
+        reducedMotion() ||
+        event.button !== 0 ||
+        event.metaKey ||
+        event.ctrlKey ||
+        event.shiftKey ||
+        event.altKey
+      ) {
+        return
+      }
+
+      const hit = projectCollapseTarget(event)
+
+      if (!hit) {
+        return
+      }
+
+      const { row, chats } = hit
+      const running = collapsingProjects.get(chats)
+
+      if (running) {
+        // A second click while the exit tween runs keeps the project open.
+        event.preventDefault()
+        event.stopPropagation()
+        collapsingProjects.delete(chats)
+        running.cancel()
+
+        if (chats.style.overflow === 'hidden') {
+          chats.style.overflow = ''
+        }
+
+        return
+      }
+
+      if (typeof chats.animate !== 'function' || typeof chats.getBoundingClientRect !== 'function') {
+        return
+      }
+
+      const height = chats.getBoundingClientRect().height
+
+      if (!(height > 0)) {
+        return
+      }
+
+      event.preventDefault()
+      event.stopPropagation()
+
+      const animation = startProjectMotion(chats, height, 0)
+
+      if (!animation) {
+        return
+      }
+
+      collapsingProjects.set(chats, animation)
+      animation.addEventListener('finish', () => {
+        if (disposed || collapsingProjects.get(chats) !== animation) {
+          return
+        }
+
+        collapsingProjects.delete(chats)
+
+        if (row.isConnected && chats.isConnected && row.getAttribute('aria-expanded') === 'true') {
+          suppressProjectClick = true
+
+          try {
+            row.click()
+          } finally {
+            suppressProjectClick = false
+          }
+        }
+      })
+    }
+
+    const listen = (target, type, listener, options) => {
+      if (typeof ctx.addEventListener === 'function') {
+        return ctx.addEventListener(target, type, listener, options)
+      }
+
+      target.addEventListener(type, listener, options)
+
+      return () => target.removeEventListener(type, listener, options)
     }
 
     const disposers = [
       listen(document, 'click', onClick),
+      listen(document, 'click', onProjectClickCapture, true),
       observer,
       () => sweeper.cancel()
     ]
@@ -3752,6 +3985,8 @@ return {
 
     if (typeof ctx.onDispose === 'function') {
       ctx.onDispose(() => {
+        disposed = true
+
         if (ctxRef === ctx) {
           ctxRef = null
         }
@@ -3784,6 +4019,21 @@ return {
 
         turnLatch.liveRuntime.clear()
         turnLatch.storedByRuntime.clear()
+
+        for (const entry of [...projectMotions]) {
+          try {
+            entry.animation.cancel()
+          } catch (error) {
+            // best-effort teardown
+          }
+
+          if (entry.chats.style.overflow === 'hidden') {
+            entry.chats.style.overflow = ''
+          }
+        }
+
+        projectMotions.clear()
+        collapsingProjects = new WeakMap()
 
         for (const box of document.querySelectorAll(MORE_SELECTOR)) {
           box.remove()
