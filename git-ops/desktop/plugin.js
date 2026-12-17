@@ -329,6 +329,7 @@ const MESSAGES = {
       openFile: (name) => `点击用编辑器打开（${name}）`,
       openHtml: '点击用默认浏览器打开',
       copyPath: '复制工程内路径',
+      copied: '已复制',
       untracked: '新文件：放弃修改不会删除它'
     },
     message: { placeholder: '提交信息（可留空，提交时自动生成）' },
@@ -476,6 +477,7 @@ const MESSAGES = {
       openFile: (name) => `Click to open in the editor (${name})`,
       openHtml: 'Click to open in the default browser',
       copyPath: 'Copy the repo-relative path',
+      copied: 'Copied',
       untracked: 'New file: discarding never deletes it'
     },
     message: { placeholder: 'Commit message (leave empty to generate one)' },
@@ -601,10 +603,16 @@ const MUTED = { color: 'var(--ui-text-tertiary)' }
 const STROKE = { borderColor: 'var(--ui-stroke-secondary)' }
 const MONO = { fontFamily: 'var(--font-mono, ui-monospace)' }
 
-function copyPath(path) {
-  // Silent: the row itself is the affordance, no toast on success or failure. The SDK
-  // helper owns the Electron IPC → Clipboard API → selection-copy ladder.
-  void writeClipboardText(path)
+// The SDK helper owns the Electron IPC → Clipboard API → selection-copy ladder. Returns
+// whether the write landed so the button can flash its copied state instead of being silent.
+async function copyPath(path) {
+  try {
+    await writeClipboardText(path)
+    return true
+  } catch (err) {
+    console.warn('[git-ops] copy', err && err.message)
+    return false
+  }
 }
 
 // Workspace rows get a status-driven text color from the porcelain-v2 XY code
@@ -667,6 +675,55 @@ function CopyIcon() {
       d: 'M6.5 1.5H11a1 1 0 0 1 1 1V7M4.5 4.5h5a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1h-5a1 1 0 0 1-1-1v-5a1 1 0 0 1 1-1Z',
       stroke: 'currentColor', strokeWidth: 1.2, strokeLinecap: 'round', strokeLinejoin: 'round'
     })
+  })
+}
+
+// The same 13px slot as the copy glyph: a green check while the copied state holds.
+function CheckIcon() {
+  return jsx('svg', {
+    className: 'shrink-0', viewBox: '0 0 16 16', width: 13, height: 13,
+    fill: 'none', 'aria-hidden': true, style: { color: 'var(--ui-green)' },
+    children: jsx('path', {
+      d: 'M3.5 8.5 6.5 11.5 12.5 4.5',
+      stroke: 'currentColor', strokeWidth: 1.4, strokeLinecap: 'round', strokeLinejoin: 'round'
+    })
+  })
+}
+
+const COPIED_MS = 1200
+
+// The row's copy door, shared by the changed-file rows and the search/tree rows (directories
+// included). Revealed and clickable from the list's `hovered` state, so the hit area follows
+// the fade; the click answers with a check for a moment (kept visible if the pointer leaves).
+function CopyPathButton({ path, show, onFocus, onBlur }) {
+  const t = usePluginI18n(ID)
+  const [copied, setCopied] = useState(false)
+  const cancelRef = useRef(null)
+  useEffect(() => () => { if (cancelRef.current) cancelRef.current() }, [])
+  const label = copied ? t('tip.copied') : t('tip.copyPath')
+  return jsx('button', {
+    type: 'button',
+    className: 'ml-1 shrink-0 cursor-pointer rounded px-1 py-0.5',
+    style: {
+      opacity: show || copied ? 1 : 0,
+      pointerEvents: show || copied ? 'auto' : 'none',
+      transition: 'opacity 120ms'
+    },
+    title: label,
+    'aria-label': label,
+    onFocus,
+    onBlur,
+    onClick: async (e) => {
+      e.stopPropagation()
+      if (!(await copyPath(path))) return
+      setCopied(true)
+      if (cancelRef.current) cancelRef.current()
+      cancelRef.current = scopedTimeout(() => {
+        cancelRef.current = null
+        setCopied(false)
+      }, COPIED_MS)
+    },
+    children: copied ? jsx(CheckIcon, {}) : jsx(CopyIcon, {})
   })
 }
 
@@ -807,16 +864,11 @@ function FileList({ browserSuffixes, files, pickedSet, onPick, onOpen }) {
         // path needs its own button. Hidden by opacity only, so the path column never shifts —
         // and the hit area follows the fade (inline, see `hovered`), so a click on the invisible
         // corner still opens the row.
-        jsx('button', {
-          type: 'button',
-          className: 'ml-1 shrink-0 cursor-pointer rounded px-1 py-0.5',
-          style: { opacity: showCopy ? 1 : 0, pointerEvents: showCopy ? 'auto' : 'none', transition: 'opacity 120ms' },
-          title: t('tip.copyPath'),
-          'aria-label': t('tip.copyPath'),
+        jsx(CopyPathButton, {
+          path: f.path,
+          show: showCopy,
           onFocus: () => setHovered(f.path),
-          onBlur: () => setHovered((h) => (h === f.path ? null : h)),
-          onClick: (e) => { e.stopPropagation(); copyPath(f.path) },
-          children: jsx(CopyIcon, {})
+          onBlur: () => setHovered((h) => (h === f.path ? null : h))
         })
       ]
     }, f.path + f.code)
@@ -937,13 +989,13 @@ function SearchList({ all, browserSuffixes, deleted, files, filterActive, onOpen
     : t('tip.openFile', editorName(editor)))
   const renderRow = (it) => {
     const isOpen = it.isDir && open.has(it.path)
-    const showCopy = !it.isDir && hovered === it.path
+    const showCopy = hovered === it.path
     return jsxs('div', {
       className: 'group flex min-w-0 cursor-pointer items-center gap-2 rounded px-1 text-xs hover:bg-(--ui-row-hover-background)',
       style: { height: ROW, paddingLeft: 4 + it.depth * 12 },
       title: it.isDir ? it.path : `${it.path} · ${fileTip(it.path)}`,
       onClick: () => (it.isDir ? toggle(it.path) : void onOpen(it.path)),
-      onMouseEnter: () => setHovered(it.isDir ? null : it.path),
+      onMouseEnter: () => setHovered(it.path),
       onMouseLeave: () => setHovered((h) => (h === it.path ? null : h)),
       children: [
         it.isDir
@@ -961,18 +1013,13 @@ function SearchList({ all, browserSuffixes, deleted, files, filterActive, onOpen
           children: it.name
         }),
         // The row opens the file (or toggles the folder), so copying its repo-relative path
-        // needs its own door. Revealed from `hovered` (see above) — the hit area follows the
-        // fade, so a click on the invisible corner still opens the file.
-        jsx('button', {
-          type: 'button',
-          className: 'ml-1 shrink-0 cursor-pointer rounded px-1 py-0.5',
-          style: { opacity: showCopy ? 1 : 0, pointerEvents: showCopy ? 'auto' : 'none', transition: 'opacity 120ms' },
-          title: t('tip.copyPath'),
-          'aria-label': t('tip.copyPath'),
+        // needs its own door — directory rows included. Revealed from `hovered` (see above) —
+        // the hit area follows the fade, so a click on the invisible corner still opens the row.
+        jsx(CopyPathButton, {
+          path: it.path,
+          show: showCopy,
           onFocus: () => setHovered(it.path),
-          onBlur: () => setHovered((h) => (h === it.path ? null : h)),
-          onClick: (e) => { e.stopPropagation(); copyPath(it.path) },
-          children: jsx(CopyIcon, {})
+          onBlur: () => setHovered((h) => (h === it.path ? null : h))
         })
       ]
     }, it.path)

@@ -1114,11 +1114,18 @@ function gitopsCopyChecks() {
   console.log('\n[logic] git-ops · copy button (shipped source)')
 
   const source = fs.readFileSync(path.join(REPO, 'git-ops', 'desktop', 'plugin.js'), 'utf8')
-  const stateDriven = [...source.matchAll(/pointerEvents: showCopy \? 'auto' : 'none'/g)].length
+  const stateDriven = [...source.matchAll(/pointerEvents: show \|\| copied \? 'auto' : 'none'/g)].length
   const hoverFeeds = [...source.matchAll(/onMouseEnter: \(\) => setHovered\(/g)].length
+  const sharedButtons = [...source.matchAll(/jsx\(CopyPathButton, \{/g)].length
 
-  check('both copy buttons take their hit area from state', stateDriven === 2, `found ${stateDriven}`)
+  check('the shared copy button takes its hit area from state', stateDriven === 1, `found ${stateDriven}`)
+  check('both lists render the shared copy button', sharedButtons === 2, `found ${sharedButtons}`)
   check('both rows feed that state on hover', hoverFeeds === 2, `found ${hoverFeeds}`)
+  check('directory rows reveal the copy button too',
+    source.includes('const showCopy = hovered === it.path') && !source.includes('!it.isDir && hovered'))
+  check('a click answers with a copied state that reverts',
+    source.includes('children: copied ? jsx(CheckIcon, {}) : jsx(CopyIcon, {})')
+      && /const COPIED_MS = \d+/.test(source))
   check(
     'no copy button relies on a CSS-only reveal',
     !/opacity-0[^']*group-hover/.test(source),
@@ -1957,17 +1964,14 @@ function sidebarToolkitChecks() {
   check('dispose removes the style element', /style\.remove\(\)/.test(source))
 
   // Prefs coercion: hand-edited storage must not poison the sweep.
-  const prefsBlock = extract(source, ['const PREF_KEY =', 'let store = null'])
+  const prefsBlock = extract(source, ['const PREF_KEY =', 'function readPrefs()'])
   const prefsApi = prefsBlock
-    ? new Function(`${prefsBlock}\nreturn { PREF_DEFAULTS, clampLimit, clampHours }`)()
+    ? new Function(`${prefsBlock}\nreturn { PREF_DEFAULTS, clampLimit, readPrefsFrom }`)()
     : null
 
   check('prefs block extracted', Boolean(prefsApi))
   if (prefsApi) {
-    check(
-      'defaults are 5 completed chats and 24 hours',
-      prefsApi.PREF_DEFAULTS.limit === 5 && prefsApi.PREF_DEFAULTS.hours === 24
-    )
+    check('defaults are 5 completed chats and no time window', prefsApi.PREF_DEFAULTS.limit === 5 && !('hours' in prefsApi.PREF_DEFAULTS))
     check(
       'limit clamps to 1..50 and falls back on garbage',
       prefsApi.clampLimit(0) === 1 &&
@@ -1977,82 +1981,69 @@ function sidebarToolkitChecks() {
         prefsApi.clampLimit('') === 5
     )
     check(
-      'hours clamps to 0..8760, keeps fractions and falls back on garbage',
-      prefsApi.clampHours(-3) === 0 &&
-        prefsApi.clampHours(99999) === 8760 &&
-        prefsApi.clampHours('0.5') === 0.5 &&
-        prefsApi.clampHours('') === 24
+      'an hours-era record keeps its limit and drops hours',
+      JSON.stringify(prefsApi.readPrefsFrom({ hours: 24, limit: 7 })) === '{"limit":7}'
     )
   }
 
   // Fold plan: the pure rule the sweep applies to each project's rows.
   const foldBlock = extract(source, ['const LIVE_STATES =', 'function unitRow'])
-  const foldApi = foldBlock
-    ? new Function('HOUR_MS', `${foldBlock}\nreturn { planProjectRows }`)(3_600_000)
-    : null
+  const foldApi = foldBlock ? new Function(`${foldBlock}\nreturn { planProjectRows }`)() : null
 
   check('fold plan block extracted', Boolean(foldApi))
   if (foldApi) {
-    const now = 1_800_000_000_000
-    const old = now - 48 * 3_600_000
-    const recent = now - 60_000
-    const oldRow = extra => ({ live: false, provisional: false, selected: false, time: old, ...extra })
-    const plan = (units, limit = 5, hours = 24) => foldApi.planProjectRows(units, now, limit, hours)
+    const row = extra => ({ live: false, provisional: false, selected: false, ...extra })
+    const plan = (units, limit = 5) => foldApi.planProjectRows(units, limit)
 
     {
-      const out = plan(Array.from({ length: 8 }, () => oldRow()))
+      const out = plan(Array.from({ length: 8 }, () => row()))
 
       check(
-        'first 5 completed stay, older ones past rank 5 fold',
+        'first 5 rows stay, the rest fold',
         out.hidden.join(',') === 'false,false,false,false,false,true,true,true' && out.hiddenCount === 3,
         JSON.stringify(out)
       )
     }
     {
-      const out = plan([oldRow({ live: true }), ...Array.from({ length: 6 }, () => oldRow())])
+      const before = plan(Array.from({ length: 6 }, () => row()))
+      const after = plan([row({ selected: true }), ...Array.from({ length: 5 }, () => row())])
 
       check(
-        'a running chat never folds and takes no completed slot',
-        out.hidden[0] === false && out.hidden.slice(1).join(',') === 'false,false,false,false,false,true'
+        'selecting a chat inside the limit keeps the hidden set identical',
+        before.hidden.join(',') === after.hidden.join(',') && before.hiddenCount === after.hiddenCount,
+        `${JSON.stringify(before)} vs ${JSON.stringify(after)}`
       )
     }
     {
-      const out = plan([...Array.from({ length: 6 }, () => oldRow()), oldRow({ selected: true })])
+      const out = plan([row({ live: true }), ...Array.from({ length: 5 }, () => row())])
 
       check(
-        'the selected chat never folds even past the limit and old',
-        out.hidden[5] === true && out.hidden[6] === false
+        'active rows past the limit stay visible on top of it (selected, live, draft)',
+        plan([...Array.from({ length: 6 }, () => row()), row({ selected: true })]).hidden[6] === false &&
+          plan([...Array.from({ length: 6 }, () => row()), row({ live: true })]).hidden[6] === false &&
+          plan([...Array.from({ length: 6 }, () => row()), row({ provisional: true })]).hidden[6] === false &&
+          out.hidden.join(',') === 'false,false,false,false,false,true' &&
+          out.hiddenCount === 1
       )
     }
     {
-      const out = plan([...Array.from({ length: 5 }, () => oldRow()), oldRow({ time: recent })])
-
-      check('a recent chat past the limit stays visible (within hours)', out.hidden[5] === false && out.hiddenCount === 0)
-    }
-    {
-      const out = plan([...Array.from({ length: 5 }, () => oldRow()), oldRow({ time: now - 1 })], 5, 0)
-
-      check('hours = 0 folds everything past the limit', out.hidden[5] === true && out.hiddenCount === 1)
-    }
-    {
-      const out = plan([...Array.from({ length: 5 }, () => oldRow()), oldRow({ time: Number.NaN })])
-
-      check('a row with no readable timestamp fails open', out.hidden[5] === false)
-    }
-    {
-      const out = plan([...Array.from({ length: 5 }, () => oldRow()), oldRow({ time: now - 3_600_000 })])
-
-      check('a chat exactly at the hour boundary does not fold (strictly older)', out.hidden[5] === false)
-    }
-    {
-      const out = plan([oldRow({ provisional: true }), ...Array.from({ length: 3 }, () => oldRow())], 2, 24)
+      const out = plan(Array.from({ length: 4 }, () => row()), 2)
 
       check(
-        'an unsent draft never folds and takes no completed slot; limit is configurable',
-        out.hidden[0] === false && out.hidden.join(',') === 'false,false,false,true' && out.hiddenCount === 1
+        'limit is configurable by position',
+        out.hidden.join(',') === 'false,false,true,true' && out.hiddenCount === 2
       )
     }
+    check(
+      'the plan takes only (units, limit): no clock, no hours',
+      foldApi.planProjectRows.length === 2 && !/HOUR_MS|hours/.test(foldBlock)
+    )
   }
+  check(
+    'the sweep no longer reads timestamps or ticks on a timer',
+    !/session-meta|time\[datetime\]|HOUR_MS|setInterval/.test(source) &&
+      !/HOURS_(MIN|MAX)|clampHours|hoursLabel|hoursHint|prefs\.hours/.test(source)
+  )
 
   // Register contract (document-less host: tests / webapp): the settings page,
   // the plugin i18n bundle and the prefs read all land before the DOM guard.
