@@ -1,5 +1,5 @@
 name: veneer
-version: "0.2.0"
+version: "0.2.1"
 description: >-
   One appearance bundle for the Hermes desktop UI, assembled from four
   factory-scoped modules (bubble-layout, bubble-process, sidebar-toolkit,

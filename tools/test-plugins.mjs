@@ -2434,7 +2434,7 @@ function sidebarToolkitChecks() {
   const motionBlock = extract(source, ['const PROJECT_MOTION_MS =', 'function unitRow('])
   const motionApi = motionBlock
     ? new Function(
-        `${motionBlock}\nreturn { PROJECT_MOTION_MS, projectMotionFrames, startProjectMotion, projectCollapseTarget, projectMotions, knownProjectChats }`
+        `${motionBlock}\nreturn { PROJECT_MOTION_MS, projectMotionFrames, startProjectMotion, projectCollapseTarget, projectExpandAnimates, projectMotions, knownProjectChats, projectOpenStates }`
       )()
     : null
 
@@ -2515,6 +2515,32 @@ function sidebarToolkitChecks() {
     check(
       'a chats node without WAAPI is left to core instant show',
       motionApi.startProjectMotion({ style: {}, animate: null }, 0, 10) === null
+    )
+    {
+      const key = 'agent\u0000proj'
+
+      motionApi.projectOpenStates.clear()
+      motionApi.projectOpenStates.set(key, true)
+
+      check(
+        'a chats remount while its project already reported open (Agent expand) is not tweened',
+        motionApi.projectExpandAnimates(key, { projectAnim: true }) === false
+      )
+
+      motionApi.projectOpenStates.set(key, false)
+
+      check(
+        'a project that last reported closed tweens on its own expand only when the pref is on',
+        motionApi.projectExpandAnimates(key, { projectAnim: true }) === true &&
+          motionApi.projectExpandAnimates(key, { projectAnim: false }) === false &&
+          motionApi.projectExpandAnimates('', { projectAnim: true }) === false &&
+          motionApi.projectExpandAnimates('agent\u0000other', { projectAnim: true }) === false
+      )
+    }
+    check(
+      'the sweep records each project row open state AFTER deciding on first-seen chats',
+      source.indexOf('projectOpenStates.set(key,') > source.indexOf('projectExpandAnimates(projectKey(chats), prefs)') &&
+        source.indexOf('projectExpandAnimates(projectKey(chats), prefs)') > 0
     )
     {
       const { chats, calls } = makeChats()

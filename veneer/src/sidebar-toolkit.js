@@ -501,6 +501,8 @@ const PROJECT_GROUP_SELECTOR = '[data-slot="portal-project-group"]'
 
 /** Chats nodes already on screen (no entrance tween on load or hot reload). */
 const knownProjectChats = new WeakSet()
+/** Last open state reported by each project row: key → `aria-expanded === true`. */
+const projectOpenStates = new Map()
 /** In-flight project tweens: `{ chats, animation }`, cancelled on dispose. */
 const projectMotions = new Set()
 /** Chats playing the collapse tween right now: chats → Animation. */
@@ -560,6 +562,19 @@ function startProjectMotion(chats, fromHeight, toHeight) {
   animation.addEventListener('cancel', settle)
 
   return animation
+}
+
+/**
+ * True when a first-seen chats node is a real project expand: the project's
+ * row last reported `aria-expanded="false"`. An ancestor remount (expanding an
+ * Agent card mounts its whole body, projects included) leaves the last state
+ * at `true`, so the list must not tween inside core's own body tween — that
+ * inner height animation also polluted the clip height `retargetClipAnimations`
+ * measured for core's tween (height 0 at sweep time), which made the Agent
+ * expand jump.
+ */
+function projectExpandAnimates(key, prefs) {
+  return Boolean(key) && projectOpenStates.get(key) === false && Boolean(prefs.projectAnim) && !reducedMotion()
 }
 
 /** The open project's row and chats when a click is about to collapse one. */
@@ -923,12 +938,15 @@ const AGENT_ARC_ATTR = 'data-stk-agent-arc'
 /** Nodes this plugin owns inside core markup — never an app mutation. */
 const OUR_NODE_SELECTOR = `${MORE_SELECTOR}, [${AGENT_ARC_ATTR}]`
 
-function projectKey(chats) {
-  const group = chats.closest('[data-slot="portal-project-group"]')
+function groupKey(group) {
   const name = group?.querySelector('.portal-project-name')?.textContent?.trim() || ''
   const agent = group?.closest('[data-slot="agent-group"]')?.getAttribute('aria-label') || ''
 
   return `${agent}\u0000${name}`
+}
+
+function projectKey(chats) {
+  return groupKey(chats.closest(PROJECT_GROUP_SELECTOR))
 }
 
 function searchActive(sidebar) {
@@ -1062,7 +1080,7 @@ function sweep() {
 
       knownProjectChats.add(chats)
 
-      if (!prefs.projectAnim || reducedMotion()) {
+      if (blocked || !projectExpandAnimates(projectKey(chats), prefs)) {
         continue
       }
 
@@ -1070,6 +1088,18 @@ function sweep() {
 
       if (height > 0) {
         startProjectMotion(chats, 0, height)
+      }
+    }
+
+    // Remember each project row's open state for the next sweep: a chats node
+    // that mounts while its project already reported open came from an
+    // ancestor remount, not from the user expanding the project.
+    for (const row of sidebar.querySelectorAll(PROJECT_ROW_SELECTOR)) {
+      const group = row.closest(PROJECT_GROUP_SELECTOR)
+      const key = group ? groupKey(group) : ''
+
+      if (key) {
+        projectOpenStates.set(key, row.getAttribute('aria-expanded') === 'true')
       }
     }
 
