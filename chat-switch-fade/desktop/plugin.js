@@ -333,6 +333,7 @@ function syncSkipStamp(surface) {
 export default {
   id: ID,
   name: 'Chat switch fade',
+  description: 'Fades (and optionally lifts) the transcript in when switching conversations instead of snapping it — duration, start offset and easing live in Settings ▸ Plugins ▸ Chat switch fade.',
   register(ctx) {
     store = ctx.storage
     $prefs.set(readPrefs())

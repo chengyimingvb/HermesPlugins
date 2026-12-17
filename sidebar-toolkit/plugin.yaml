@@ -1,5 +1,5 @@
 name: sidebar-toolkit
-version: "0.3.0"
+version: "0.4.0"
 description: >-
   Conversation-sidebar fixes and enhancements for the Hermes desktop app.
   (1) Stops the Portal sidebar's brand-coloured agent-card outline from
@@ -13,8 +13,12 @@ description: >-
   a collapsed project's live roll-up (running status), count and chevron
   visible after a mouse click on its row leaves the button focused — core's
   :focus-within rule hid them until focus moved (e.g. clicking an agent
-  toggle); keyboard focus still behaves as core does. Disable the plugin to
-  restore stock behaviour.
+  toggle); keyboard focus still behaves as core does. (4) Live-turn hold: while
+  a turn is still running the sidebar row keeps its running effect (spinner +
+  "Working" label) even when core's status falls back to idle/unread — a
+  gateway-event latch (message.start/deltas/tool events → message.complete)
+  plus core's busy flag drive it, and core's own running state always wins.
+  Disable the plugin to restore stock behaviour.
 author: CY
 license: MIT
 requires_hermes: ">=0.22.7"

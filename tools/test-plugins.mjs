@@ -110,6 +110,18 @@ function staticChecks(id) {
     check(`plugin.yaml declares ${field}`, new RegExp(`^${field}:`, 'm').test(manifest))
   }
 
+  // Capabilities ▸ Plugins draws the desktop half's inventory line from the
+  // default export's `description` (HermesPlugin.description) — a standalone
+  // desktop plugin has no agent package row to borrow the plugin.yaml text,
+  // so without it its row shows nothing. Keep it one short line.
+  const exported = /export default \{([\s\S]*)$/.exec(source)?.[1] ?? ''
+  const exportDescription = /^\s*description:\s*'([^'\n]*)',?\s*$/m.exec(exported)?.[1] ?? ''
+  check(
+    'default export carries a one-line description',
+    exportDescription.trim().length > 0 && exportDescription.length <= 200,
+    exportDescription ? `${exportDescription.length} chars` : 'missing description'
+  )
+
   // Recommended, not required: the loader never reads it, `hermes plugins
   // validate` never asks for it.
   if (!/^requires_hermes:/m.test(manifest)) {
@@ -2039,6 +2051,106 @@ function sidebarToolkitChecks() {
       foldApi.planProjectRows.length === 2 && !/HOUR_MS|hours/.test(foldBlock)
     )
   }
+
+  // Live-turn latch: the pure event → latch logic the sweep's live hold rests on.
+  const latchBlock = extract(source, ['const LIVE_ATTR =', 'function readUnit('])
+  const latchApi = latchBlock
+    ? new Function(`${latchBlock}\nreturn { TURN_ACTIVITY_EVENTS, storedIdFromKey, applyTurnEvent, storedTurnLive, turnLatch }`)()
+    : null
+
+  check('live-turn latch block extracted', Boolean(latchApi))
+  if (latchApi) {
+    const key = id => JSON.stringify(['', 'default', id])
+    const fresh = () => ({ liveRuntime: new Set(), storedByRuntime: new Map() })
+
+    check(
+      'row key parser reads the stored id out of data-session-key',
+      latchApi.storedIdFromKey(key('stored-1')) === 'stored-1' &&
+        latchApi.storedIdFromKey('') === '' &&
+        latchApi.storedIdFromKey('not json') === ''
+    )
+    {
+      const latch = fresh()
+      const start = { type: 'message.start', session_id: 'rt-1' }
+
+      check(
+        'message.start opens the latch once',
+        latchApi.applyTurnEvent(start, latch) === true &&
+          latch.liveRuntime.has('rt-1') &&
+          latchApi.applyTurnEvent(start, latch) === false
+      )
+    }
+    {
+      const latch = fresh()
+
+      latchApi.applyTurnEvent({ type: 'session.info', session_id: 'rt-2', payload: { running: true, stored_session_id: 'stored-2' } }, latch)
+
+      check('session.info maps runtime to stored id and running:true opens', latch.liveRuntime.has('rt-2') && latch.storedByRuntime.get('rt-2') === 'stored-2')
+
+      const hold = { focusedStored: '', focusedBusy: false, busyByRuntime: null }
+
+      check('a latched runtime reads live under its stored id', latchApi.storedTurnLive('stored-2', latch, hold) === true)
+
+      latchApi.applyTurnEvent({ type: 'session.info', session_id: 'rt-2', payload: { running: false, stored_session_id: 'stored-2' } }, latch)
+
+      check(
+        'session.info running:false does NOT close the latch (the mid-turn false report is the case it covers)',
+        latch.liveRuntime.has('rt-2') && latchApi.storedTurnLive('stored-2', latch, hold) === true
+      )
+
+      latchApi.applyTurnEvent({ type: 'message.complete', session_id: 'rt-2' }, latch)
+
+      check('message.complete closes the latch', !latch.liveRuntime.has('rt-2') && latchApi.storedTurnLive('stored-2', latch, hold) === false)
+    }
+    {
+      const latch = fresh()
+
+      latchApi.applyTurnEvent({ type: 'tool.start', session_id: 'rt-3' }, latch)
+      latchApi.applyTurnEvent({ type: 'gateway.ready' }, latch)
+
+      check('gateway.ready closes every open latch', latch.liveRuntime.size === 0)
+    }
+    {
+      const latch = fresh()
+
+      latch.storedByRuntime.set('rt-4', 'stored-4')
+
+      check(
+        'core busy by session keeps a row live when the latch never opened',
+        latchApi.storedTurnLive('stored-4', latch, { focusedStored: '', focusedBusy: false, busyByRuntime: { 'rt-4': true } }) === true &&
+          latchApi.storedTurnLive('stored-4', latch, { focusedStored: '', focusedBusy: false, busyByRuntime: { 'rt-4': false } }) === false
+      )
+      check(
+        'core focused busy keeps the focused stored id live',
+        latchApi.storedTurnLive('stored-4', latch, { focusedStored: 'stored-4', focusedBusy: true, busyByRuntime: null }) === true &&
+          latchApi.storedTurnLive('stored-4', latch, { focusedStored: 'stored-4', focusedBusy: false, busyByRuntime: null }) === false
+      )
+    }
+    check(
+      'activity events omit message.complete / session.reclaimed / gateway.ready (they are close signals)',
+      !latchApi.TURN_ACTIVITY_EVENTS.includes('message.complete') &&
+        !latchApi.TURN_ACTIVITY_EVENTS.includes('session.reclaimed') &&
+        !latchApi.TURN_ACTIVITY_EVENTS.includes('gateway.ready')
+    )
+  }
+  check(
+    'live mark CSS hides the idle dot and paints a spinning arc + label only on data-stk-live rows',
+    css.includes(".portal-session-item[data-stk-live='true'] .portal-session-row [data-slot='session-status']::after") &&
+      css.includes('@keyframes stk-live-spin') &&
+      css.includes(".portal-session-item[data-stk-live='true'] .portal-type-slot::after") &&
+      css.includes('content: attr(data-stk-live-label);') &&
+      css.includes(".portal-session-item[data-stk-live='true'] .portal-session-row [data-slot='session-status'] > * {")
+  )
+  check(
+    'the paint only targets rows core is not already reporting live on',
+    /const want = !coreLive && Boolean\(id && storedTurnLive\(id, turnLatch, core\)\)/.test(source)
+  )
+  check(
+    'register subscribes gateway events and the core busy/focus atoms',
+    source.includes('ctx.onEvent(type, event =>') &&
+      source.includes('host.state.busyBySession') &&
+      source.includes('host.state.focusedStoredSessionId')
+  )
 
   // Sweep scheduler: the first mutation must sweep before paint, later ones coalesce.
   const sweeperBlock = extract(source, ['function createSweeper(', '/** Open projects'])

@@ -50,6 +50,19 @@
  *    them back for that mouse-focus case only; keyboard focus (:focus-visible)
  *    keeps core's behaviour.
  *
+ * 4. Live-turn hold: core's sidebar status can fall back to idle/unread while
+ *    the turn is still running (a lost busy claim, a reconnect downgrade or an
+ *    id the dot map cannot match). The plugin latches every turn opened by a
+ *    gateway event (or core's busy flag) and closes it only when the turn
+ *    completes (`message.complete`), the session is reclaimed or the gateway
+ *    re-readies. For a row that latch knows is live while the row's own mark is
+ *    not, the sweep stamps `data-stk-live` on the row and a CSS rule paints the
+ *    running spinner and "处理中" label in core's tokens; core's own running
+ *    state is never overwritten and takes over again the moment it reports it.
+ *    `session.info` `running: false` is deliberately NOT a close signal — a
+ *    false report mid-turn is the case this exists for; it still keeps core's
+ *    busy flag authoritative while true.
+ *
  * Plain ESM, loaded uncompiled. No bare imports beyond `@hermes/plugin-sdk`,
  * `react` and `react/jsx-runtime`.
  */
@@ -101,6 +114,48 @@ const CSS = `.portal-sidebar [data-slot='agent-heading'] .portal-agent-outline {
     .portal-project-actions {
     opacity: 0;
   }
+}
+/* Live-turn hold: a row whose turn the event latch knows is open, while core's
+   own mark fell back to idle/unread/draft, paints the running arc and the
+   "working" label over it (core's running states are never touched). */
+@keyframes stk-live-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.portal-agent-sessions .portal-session-item[data-stk-live='true'] > .portal-session-row {
+  color: var(--portal-sidebar-row-selected-ink);
+}
+.portal-session-item[data-stk-live='true'] .portal-session-row [data-slot='session-status'] > * {
+  opacity: 0;
+}
+.portal-session-item[data-stk-live='true'] .portal-session-row [data-slot='session-status']::after {
+  content: '';
+  display: block;
+  box-sizing: border-box;
+  width: 0.6875rem;
+  height: 0.6875rem;
+  border: 1.6px solid color-mix(in srgb, var(--portal-text-brand) 28%, transparent);
+  border-top-color: var(--portal-text-brand);
+  border-radius: 50%;
+  animation: stk-live-spin var(--portal-motion-spin, 1.2s) linear infinite;
+}
+.portal-session-item[data-stk-live='true'] .portal-type-slot > * {
+  visibility: hidden;
+}
+.portal-session-item[data-stk-live='true'] .portal-type-slot::after {
+  content: attr(data-stk-live-label);
+  grid-area: 1 / 1;
+  color: var(--portal-text-brand);
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: var(--portal-tracking-ui);
+  white-space: nowrap;
+}
+@media (prefers-reduced-motion: reduce) {
+  .portal-session-item[data-stk-live='true'] .portal-session-row [data-slot='session-status']::after {
+    animation: none;
+  }
 }`
 
 // ── i18n ─────────────────────────────────────────────────────────────────
@@ -116,7 +171,8 @@ const MESSAGES = {
     button: { save: '保存', reset: '恢复默认' },
     toast: { saved: '已保存' },
     more: n => `显示更多 (${n})`,
-    less: '收起'
+    less: '收起',
+    working: '处理中'
   },
   en: {
     settings: {
@@ -128,7 +184,8 @@ const MESSAGES = {
     button: { save: 'Save', reset: 'Reset' },
     toast: { saved: 'Saved' },
     more: n => `Show more (${n})`,
-    less: 'Show less'
+    less: 'Show less',
+    working: 'Working'
   }
 }
 
@@ -136,7 +193,8 @@ let i18nRef = null
 
 const FALLBACK_STRINGS = {
   more: n => `显示更多 (${n})`,
-  less: '收起'
+  less: '收起',
+  working: '处理中'
 }
 
 /** Static DOM copy (the fold row) has no React hook: use the module translator. */
@@ -398,6 +456,210 @@ function unitRow(unit) {
   return unit.querySelector('.portal-session-item:not([data-branch-row])') || unit
 }
 
+// ── live-turn latch (gateway events) ─────────────────────────────────────
+// Core's sidebar status can fall back to idle/unread while a turn is still
+// running (a lost busy claim, a reconnect downgrade, an id the dot map could
+// not match). The latch holds the turn open from its first live signal until
+// `message.complete`, `session.reclaimed` or `gateway.ready`; `session.info`
+// `running: false` is deliberately NOT a close signal (a false report mid-turn
+// is exactly the case here), while `running: true` opens the latch.
+
+const LIVE_ATTR = 'data-stk-live'
+const LIVE_LABEL_ATTR = 'data-stk-live-label'
+
+const TURN_ACTIVITY_EVENTS = [
+  'message.start', 'message.delta', 'message.interim', 'message.reaction',
+  'thinking.delta', 'reasoning.delta', 'reasoning.available',
+  'tool.start', 'tool.generating', 'tool.progress', 'tool.complete',
+  'status.update', 'session.usage',
+  'approval.request', 'clarify.request', 'connection.request', 'secret.request',
+  'sudo.request', 'vault.code.request', 'vault.save_login.request', 'vault.unlock.request'
+]
+
+const turnLatch = { liveRuntime: new Set(), storedByRuntime: new Map() }
+
+/** Stored session id out of a row's `data-session-key` (`[connection, profile, id]`). */
+function storedIdFromKey(raw) {
+  if (typeof raw !== 'string' || !raw) {
+    return ''
+  }
+
+  try {
+    const parsed = JSON.parse(raw)
+
+    return Array.isArray(parsed) && typeof parsed[2] === 'string' ? parsed[2] : ''
+  } catch (error) {
+    return ''
+  }
+}
+
+function eventStoredId(event) {
+  const payload = event && event.payload && typeof event.payload === 'object' ? event.payload : null
+
+  if (!payload) {
+    return ''
+  }
+
+  if (typeof payload.stored_session_id === 'string' && payload.stored_session_id) {
+    return payload.stored_session_id
+  }
+
+  const info = payload.info && typeof payload.info === 'object' ? payload.info : null
+
+  return info && typeof info.stored_session_id === 'string' ? info.stored_session_id : ''
+}
+
+/** Apply one gateway event to a latch; true when it changed (the caller repaints). */
+function applyTurnEvent(event, latch) {
+  if (!event || typeof event.type !== 'string') {
+    return false
+  }
+
+  if (event.type === 'gateway.ready') {
+    if (latch.liveRuntime.size === 0) {
+      return false
+    }
+
+    latch.liveRuntime.clear()
+
+    return true
+  }
+
+  const runtime = typeof event.session_id === 'string' ? event.session_id : ''
+
+  if (!runtime) {
+    return false
+  }
+
+  let changed = false
+  const stored = eventStoredId(event)
+
+  if (stored && latch.storedByRuntime.get(runtime) !== stored) {
+    latch.storedByRuntime.set(runtime, stored)
+    changed = true
+  }
+
+  if (TURN_ACTIVITY_EVENTS.includes(event.type)) {
+    if (!latch.liveRuntime.has(runtime)) {
+      latch.liveRuntime.add(runtime)
+      changed = true
+    }
+
+    return changed
+  }
+
+  if (event.type === 'message.complete' || event.type === 'session.reclaimed') {
+    if (latch.liveRuntime.delete(runtime)) {
+      changed = true
+    }
+
+    return changed
+  }
+
+  if (event.type === 'session.info' && event.payload && event.payload.running === true) {
+    if (!latch.liveRuntime.has(runtime)) {
+      latch.liveRuntime.add(runtime)
+      changed = true
+    }
+  }
+
+  return changed
+}
+
+/**
+ * Whether a stored session id is a live turn by the latch or core's own busy
+ * flag (`core`: focusedStored / focusedBusy / busyByRuntime). The latch alone
+ * would miss a row whose runtime id was never mapped; core's busy alone is the
+ * claim that goes missing — either one is enough.
+ */
+function storedTurnLive(storedId, latch, core) {
+  if (!storedId || !latch) {
+    return false
+  }
+
+  if (core && core.focusedStored === storedId && core.focusedBusy) {
+    return true
+  }
+
+  for (const runtime of latch.liveRuntime) {
+    if (runtime === storedId || latch.storedByRuntime.get(runtime) === storedId) {
+      return true
+    }
+  }
+
+  const busy = core && core.busyByRuntime
+
+  if (busy && typeof busy === 'object') {
+    for (const runtime of Object.keys(busy)) {
+      if (busy[runtime] && latch.storedByRuntime.get(runtime) === storedId) {
+        return true
+      }
+    }
+  }
+
+  return false
+}
+
+/** The focused runtime↔stored pair is a mapping source when no event carried one. */
+function rememberFocusedPair() {
+  const state = host && host.state
+  const read = atom => (atom && typeof atom.get === 'function' ? atom.get() : '')
+  const runtime = read(state && state.focusedSessionId)
+  const stored = read(state && state.focusedStoredSessionId)
+
+  if (runtime && stored && turnLatch.storedByRuntime.get(runtime) !== stored) {
+    turnLatch.storedByRuntime.set(runtime, stored)
+  }
+}
+
+function coreTurnSnapshot() {
+  rememberFocusedPair()
+
+  const state = host && host.state
+  const read = atom => (atom && typeof atom.get === 'function' ? atom.get() : undefined)
+
+  return {
+    focusedStored: String(read(state && state.focusedStoredSessionId) || ''),
+    focusedBusy: Boolean(read(state && state.busy)),
+    busyByRuntime: read(state && state.busyBySession) || null
+  }
+}
+
+function unitStoredIds(unit) {
+  const ids = []
+  const own = unit.getAttribute('data-session-key')
+
+  if (own) {
+    const id = storedIdFromKey(own)
+
+    if (id) {
+      ids.push(id)
+    }
+  }
+
+  for (const el of unit.querySelectorAll('[data-session-key]')) {
+    const id = storedIdFromKey(el.getAttribute('data-session-key'))
+
+    if (id) {
+      ids.push(id)
+    }
+  }
+
+  return ids
+}
+
+function unitLatchedLive(unit) {
+  const ids = unitStoredIds(unit)
+
+  if (ids.length === 0) {
+    return false
+  }
+
+  const core = coreTurnSnapshot()
+
+  return ids.some(id => storedTurnLive(id, turnLatch, core))
+}
+
 function readUnit(unit) {
   const row = unitRow(unit)
   let live = row.hasAttribute('data-working') || unit.hasAttribute('data-working')
@@ -412,12 +674,59 @@ function readUnit(unit) {
     }
   }
 
+  if (!live && unitLatchedLive(unit)) {
+    live = true
+  }
+
   const selected = Boolean(unit.querySelector('[aria-current="page"]'))
   const provisional =
     row.hasAttribute('data-provisional') ||
     Boolean(unit.querySelector('[data-provisional="true"], [data-slot="portal-project-draft-chat"]'))
 
   return { live, provisional, selected }
+}
+
+/**
+ * Paint (or clear) the plugin's running effect on every row: only where core's
+ * own mark is NOT a running state, so core's real status always wins.
+ */
+function sweepLiveMarks(sidebar) {
+  if (typeof sidebar.querySelectorAll !== 'function') {
+    return
+  }
+
+  const core = coreTurnSnapshot()
+  const label = translate('working')
+
+  for (const item of sidebar.querySelectorAll('.portal-session-item')) {
+    const mark = item.querySelector('[data-slot="session-status"]')
+    const coreState = mark ? mark.getAttribute('data-state') || '' : ''
+    const coreLive = LIVE_STATES.has(coreState)
+    const id = storedIdFromKey(item.getAttribute('data-session-key') || '')
+    const want = !coreLive && Boolean(id && storedTurnLive(id, turnLatch, core))
+
+    if (want) {
+      if (item.getAttribute(LIVE_ATTR) !== 'true') {
+        item.setAttribute(LIVE_ATTR, 'true')
+      }
+    } else if (item.hasAttribute(LIVE_ATTR)) {
+      item.removeAttribute(LIVE_ATTR)
+    }
+
+    const slot = item.querySelector('.portal-type-slot')
+
+    if (!slot) {
+      continue
+    }
+
+    if (want) {
+      if (slot.getAttribute(LIVE_LABEL_ATTR) !== label) {
+        slot.setAttribute(LIVE_LABEL_ATTR, label)
+      }
+    } else if (slot.hasAttribute(LIVE_LABEL_ATTR)) {
+      slot.removeAttribute(LIVE_LABEL_ATTR)
+    }
+  }
 }
 
 function projectKey(chats) {
@@ -554,6 +863,7 @@ function sweep() {
       sweepProject(chats, prefs, blocked)
     }
 
+    sweepLiveMarks(sidebar)
     retargetClipAnimations(sidebar)
   }
 }
@@ -611,6 +921,7 @@ function SettingsPage() {
 export default {
   id: ID,
   name: 'Sidebar toolkit',
+  description: 'Sidebar fixes: stable expanded Agent card outline, older project chats folded behind Show more, and a collapsed project roll-up that survives a mouse click — Settings ▸ Plugins ▸ Sidebar toolkit.',
   register(ctx) {
     ctxRef = ctx
     store = ctx.storage
@@ -742,6 +1053,39 @@ export default {
       () => sweeper.cancel()
     ]
 
+    // Live-turn latch: gateway events open/close turns; core's busy atoms and
+    // focus pair are consulted on every sweep and their changes schedule one.
+    if (typeof ctx.onEvent === 'function') {
+      const types = [...new Set([...TURN_ACTIVITY_EVENTS, 'message.complete', 'session.info', 'session.reclaimed', 'gateway.ready'])]
+
+      for (const type of types) {
+        const off = ctx.onEvent(type, event => {
+          if (applyTurnEvent(event, turnLatch)) {
+            schedule()
+          }
+        })
+
+        if (typeof off === 'function') {
+          disposers.push(off)
+        }
+      }
+    }
+
+    const liveStores = [
+      host && host.state && host.state.busy,
+      host && host.state && host.state.busyBySession,
+      host && host.state && host.state.focusedSessionId,
+      host && host.state && host.state.focusedStoredSessionId
+    ].filter(store => store && typeof store.subscribe === 'function')
+
+    const offLiveStores = liveStores.map(store => store.subscribe(() => schedule()))
+
+    disposers.push(() => {
+      for (const off of offLiveStores) {
+        off()
+      }
+    })
+
     if (ctx.i18n && typeof ctx.i18n.onLocaleChange === 'function') {
       disposers.push(ctx.i18n.onLocaleChange(() => schedule()))
     }
@@ -770,6 +1114,14 @@ export default {
         for (const unit of document.querySelectorAll(`[${HIDDEN_ATTR}]`)) {
           unit.removeAttribute(HIDDEN_ATTR)
         }
+
+        for (const el of document.querySelectorAll(`[${LIVE_ATTR}], [${LIVE_LABEL_ATTR}]`)) {
+          el.removeAttribute(LIVE_ATTR)
+          el.removeAttribute(LIVE_LABEL_ATTR)
+        }
+
+        turnLatch.liveRuntime.clear()
+        turnLatch.storedByRuntime.clear()
 
         for (const box of document.querySelectorAll(MORE_SELECTOR)) {
           box.remove()

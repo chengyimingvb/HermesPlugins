@@ -2453,6 +2453,7 @@ function SettingsPage() {
 export default {
   id: ID,
   name: 'Git Ops',
+  description: 'Right-side Git pane with ten agent tools: status, diff, log, commit, push, pull, discard, conflicted-operation finish, branch switching and browser-open suffixes — Settings ▸ Plugins ▸ Git Ops.',
   register(ctx) {
 
     rest = ctx.rest

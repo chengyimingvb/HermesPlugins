@@ -558,6 +558,7 @@ function SettingsPage() {
 export default {
   id: ID,
   name: 'Bubble process',
+  description: 'Collapses the running turn into one live status line under the assistant bubble (action, step, timers, progress) and hides its tool and thinking rows — Settings ▸ Plugins ▸ Bubble process.',
   register(ctx) {
     store = ctx.storage
     $prefs.set(readPrefs())

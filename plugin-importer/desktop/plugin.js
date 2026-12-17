@@ -529,6 +529,7 @@ function SettingsPage() {
 export default {
   id: ID,
   name: 'Plugin importer',
+  description: 'Batch-imports local plugins from a folder: desktop half to the shared root, Python half only to the checked profiles where it is enabled — Settings ▸ Plugins ▸ Plugin importer.',
   register(ctx) {
     storage = ctx.storage
     osDoor = ctx.os || null

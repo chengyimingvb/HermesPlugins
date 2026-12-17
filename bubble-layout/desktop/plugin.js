@@ -381,6 +381,7 @@ function SettingsPage() {
 export default {
   id: ID,
   name: 'Bubble layout',
+  description: 'Makes the user chat bubble span the conversation column in the Portal shell, with classic bubble styling, left-aligned text and accent-mixed fill — Settings ▸ Plugins ▸ Bubble layout.',
   register(ctx) {
     store = ctx.storage
     $prefs.set(readPrefs())
