@@ -2661,16 +2661,16 @@ function chatSwitchFadeChecks() {
     usePluginI18n: () => key => key,
     useValue: v => v
   }
-  const makeInstance = doc =>
+  const makeInstance = (doc, win = { location: { hash: '#/session/abc', pathname: '/' } }) =>
     new Function(
       'atom', 'useState', 'jsx', 'jsxs', 'Button', 'Input', 'Select', 'SelectContent', 'SelectItem',
-      'SelectTrigger', 'SelectValue', 'host', 'usePluginI18n', 'useValue', 'document',
-      `${stripped}\nreturn { plugin, ID, STYLE_ID, VIEWPORT, SWITCHING, MESSAGES, PREF_DEFAULTS, EASINGS, PREF_KEY, buildCss, readPrefsFrom, clampDuration, clampOffset, normalizeEasing, savePrefs }`
+      'SelectTrigger', 'SelectValue', 'host', 'usePluginI18n', 'useValue', 'document', 'window',
+      `${stripped}\nreturn { plugin, ID, STYLE_ID, VIEWPORT, SWITCHING, SKIPPED, MESSAGES, PREF_DEFAULTS, EASINGS, PREF_KEY, buildCss, readPrefsFrom, clampDuration, clampOffset, normalizeEasing, savePrefs, onNewChatRoute, syncSkipStamp }`
     )(
       disposeStubs.atom, disposeStubs.useState, disposeStubs.jsx, disposeStubs.jsxs, disposeStubs.Button,
       disposeStubs.Input, disposeStubs.Select, disposeStubs.SelectContent, disposeStubs.SelectItem,
       disposeStubs.SelectTrigger, disposeStubs.SelectValue, disposeStubs.host, disposeStubs.usePluginI18n,
-      disposeStubs.useValue, doc
+      disposeStubs.useValue, doc, win
     )
   const api = makeInstance(documentStub)
   const css = api.buildCss(api.PREF_DEFAULTS)
@@ -2686,7 +2686,17 @@ function chatSwitchFadeChecks() {
   check('new-chat draft stamp keeps the hold rule off that surface', api.SWITCHING.includes(':not([data-csf-skip])'))
   check(
     'marker changes are watched on the session-switching attribute only',
-    source.includes("attributeFilter: ['data-session-switching']") && source.includes("record.attributeName === 'data-session-switching'")
+    source.includes("attributeFilter: ['data-session-switching']") && source.includes("record.attributeName !== 'data-session-switching'")
+  )
+  check(
+    'draft stamp rule also lifts the core portal mask from the stamped draft',
+    css.includes(`${api.SKIPPED} {\n  visibility: visible;\n}`) && api.SKIPPED.includes('[data-csf-skip]') && !css.includes('!important')
+  )
+  check(
+    'a marker armed on a non-draft route is re-checked per frame until core releases it',
+    source.includes('requestAnimationFrame(tick)') &&
+      source.includes("querySelectorAll('[data-chat-surface][data-session-switching]')") &&
+      /cancelAnimationFrame\(frame\)/.test(source)
   )
   check(
     'dispose disconnects the marker observer and drops the draft stamp',
@@ -2716,11 +2726,135 @@ function chatSwitchFadeChecks() {
     )
   }
 
+  // Skip-stamp behaviour across a route change: a marker armed on a session
+  // route gets stamped as soon as the route turns draft, and is dropped again
+  // once the marker goes (or the route leaves the draft).
+  const surfaceStub = () => {
+    const attrs = new Set()
+
+    return {
+      nodeType: 1,
+      hasAttribute: name => attrs.has(name),
+      setAttribute: name => attrs.add(name),
+      removeAttribute: name => attrs.delete(name)
+    }
+  }
+  const stampWin = { location: { hash: '#/session/abc', pathname: '/' } }
+  const stampApi = makeInstance(documentStub, stampWin)
+  const stampSurface = surfaceStub()
+
+  stampSurface.setAttribute('data-session-switching')
+  stampApi.syncSkipStamp(stampSurface)
+  const stampedOnSessionRoute = stampSurface.hasAttribute('data-csf-skip')
+  stampWin.location = { hash: '#/', pathname: '/' }
+  stampApi.syncSkipStamp(stampSurface)
+  const stampedAfterRouteChange = stampSurface.hasAttribute('data-csf-skip')
+  stampSurface.removeAttribute('data-session-switching')
+  stampApi.syncSkipStamp(stampSurface)
+
+  check(
+    'a marker armed on a session route is stamped once the route turns draft, and unstamped on release',
+    stampedOnSessionRoute === false &&
+      stampedAfterRouteChange === true &&
+      stampSurface.hasAttribute('data-csf-skip') === false
+  )
+
+  // Route-watch loop: pushState fires no event, so the per-frame tick must
+  // catch the route change and stop by itself when core releases the marker.
+  {
+    const surfaces = []
+    const loopDoc = {
+      head: { appendChild: () => {} },
+      getElementById: () => null,
+      createElement: () => ({ id: '', textContent: '', remove() {} }),
+      documentElement: {},
+      querySelectorAll: sel => {
+        if (sel === '[data-chat-surface]') {
+          return surfaces
+        }
+
+        if (sel === '[data-chat-surface][data-session-switching]') {
+          return surfaces.filter(s => s.hasAttribute('data-session-switching'))
+        }
+
+        if (sel === '[data-csf-skip]') {
+          return surfaces.filter(s => s.hasAttribute('data-csf-skip'))
+        }
+
+        return []
+      }
+    }
+    const loopWin = { location: { hash: '#/session/abc', pathname: '/' } }
+    const frames = []
+    const savedRaf = globalThis.requestAnimationFrame
+    const savedCancel = globalThis.cancelAnimationFrame
+    const savedObserver = globalThis.MutationObserver
+    let observerCallback = null
+    let cancelled = 0
+
+    globalThis.requestAnimationFrame = fn => {
+      frames.push(fn)
+
+      return frames.length
+    }
+    globalThis.cancelAnimationFrame = () => {
+      cancelled += 1
+    }
+    globalThis.MutationObserver = class {
+      constructor(callback) {
+        observerCallback = callback
+      }
+      observe() {}
+      disconnect() {}
+    }
+
+    try {
+      const loopApi = makeInstance(loopDoc, loopWin)
+      const loopDisposers = []
+
+      loopApi.plugin.register({
+        storage: { get: (key, fallback) => fallback, set() {} },
+        i18n: { register: () => () => {} },
+        onDispose: fn => loopDisposers.push(fn)
+      })
+
+      const loopSurface = surfaceStub()
+
+      surfaces.push(loopSurface)
+      loopSurface.setAttribute('data-session-switching')
+      observerCallback([{ attributeName: 'data-session-switching', target: loopSurface }])
+      const beforeTick = loopSurface.hasAttribute('data-csf-skip')
+      loopWin.location = { hash: '#/', pathname: '/' }
+      frames.shift()()
+      const afterTick = loopSurface.hasAttribute('data-csf-skip')
+      const tickingWhileMarked = frames.length
+      loopSurface.removeAttribute('data-session-switching')
+      observerCallback([{ attributeName: 'data-session-switching', target: loopSurface }])
+      frames.shift()()
+      const framesAfterRelease = frames.length
+      loopDisposers[0]()
+
+      check(
+        'per-frame route watch stamps a draft whose marker was armed earlier and stops on release',
+        beforeTick === false &&
+          afterTick === true &&
+          tickingWhileMarked === 1 &&
+          framesAfterRelease === 0 &&
+          cancelled === 0 &&
+          loopSurface.hasAttribute('data-csf-skip') === false
+      )
+    } finally {
+      globalThis.requestAnimationFrame = savedRaf
+      globalThis.cancelAnimationFrame = savedCancel
+      globalThis.MutationObserver = savedObserver
+    }
+  }
+
   const viewportLines = css.split('\n').filter(line => line.includes('aui_thread-viewport'))
 
   check(
-    'every viewport selector excludes the HUD band (base, hold, reduced-motion)',
-    viewportLines.length === 3 && viewportLines.every(line => line.includes(':not([data-hud-shell] *)')),
+    'every viewport selector excludes the HUD band (base, hold, draft skip, reduced-motion)',
+    viewportLines.length === 4 && viewportLines.every(line => line.includes(':not([data-hud-shell] *)')),
     viewportLines.join(' | ')
   )
 

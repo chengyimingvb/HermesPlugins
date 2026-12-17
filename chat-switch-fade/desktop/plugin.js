@@ -60,6 +60,9 @@ const VIEWPORT = "[data-chat-surface] [data-slot='aui_thread-viewport']:not([dat
 const SKIP_ATTR = 'data-csf-skip'
 const SWITCHING = `[data-chat-surface][data-session-switching]:not([${SKIP_ATTR}]) [data-slot='aui_thread-viewport']:not([data-hud-shell] *)`
 
+/** The stamped draft surface itself: the core's portal mask must skip it too. */
+const SKIPPED = `[data-chat-surface][data-session-switching][${SKIP_ATTR}] [data-slot='aui_thread-viewport']:not([data-hud-shell] *)`
+
 // ── i18n ─────────────────────────────────────────────────────────────────
 // Strings live in this plugin's own bundles; the app's active locale picks one.
 
@@ -205,6 +208,10 @@ function buildCss(p) {
 
   lines.push(
     '}',
+    '/* the stamped new-chat draft is not a switch: the core portal mask skips it too */',
+    `${SKIPPED} {`,
+    '  visibility: visible;',
+    '}',
     '@media (prefers-reduced-motion: reduce) {',
     `  ${VIEWPORT} {`,
     '    transition: none;',
@@ -323,9 +330,22 @@ function syncSkipStamp(surface) {
     return
   }
 
-  if (surface.hasAttribute('data-session-switching') && onNewChatRoute()) {
-    surface.setAttribute(SKIP_ATTR, '')
-  } else if (surface.hasAttribute(SKIP_ATTR)) {
+  const switching = surface.hasAttribute('data-session-switching')
+  const stamped = surface.hasAttribute(SKIP_ATTR)
+
+  if (!switching) {
+    if (stamped) {
+      surface.removeAttribute(SKIP_ATTR)
+    }
+
+    return
+  }
+
+  if (onNewChatRoute()) {
+    if (!stamped) {
+      surface.setAttribute(SKIP_ATTR, '')
+    }
+  } else if (stamped) {
     surface.removeAttribute(SKIP_ATTR)
   }
 }
@@ -377,14 +397,53 @@ export default {
     // Stamp/unstamp a surface the frame the core arms or clears its switch
     // marker. The observer callback is a microtask of that same commit, so the
     // stamp lands before the frame paints and a draft is never hidden.
+    //
+    // A navigation through history.pushState (HashRouter) fires no event, so a
+    // marker armed on a session route outlives the move to the draft: click
+    // New chat while the previous switch still holds the marker and the stamp
+    // missed its only chance. While any surface carries the marker, re-check
+    // the route once per frame — the core releases it within 500ms, so the
+    // loop is short and ends by itself.
     let observer = null
+    let frame = 0
     const canQuery = typeof document.querySelectorAll === 'function'
+    const canFrame = typeof requestAnimationFrame === 'function' && typeof cancelAnimationFrame === 'function'
+
+    const watchRoute = () => {
+      if (frame || !canQuery || !canFrame) {
+        return
+      }
+
+      const tick = () => {
+        frame = 0
+
+        const marked = document.querySelectorAll('[data-chat-surface][data-session-switching]')
+
+        if (!marked.length) {
+          return
+        }
+
+        for (const surface of marked) {
+          syncSkipStamp(surface)
+        }
+
+        frame = requestAnimationFrame(tick)
+      }
+
+      frame = requestAnimationFrame(tick)
+    }
 
     if (typeof MutationObserver === 'function' && canQuery) {
       observer = new MutationObserver(records => {
         for (const record of records) {
-          if (record.attributeName === 'data-session-switching') {
-            syncSkipStamp(record.target)
+          if (record.attributeName !== 'data-session-switching') {
+            continue
+          }
+
+          syncSkipStamp(record.target)
+
+          if (record.target.hasAttribute('data-session-switching')) {
+            watchRoute()
           }
         }
       })
@@ -397,6 +456,8 @@ export default {
       for (const surface of document.querySelectorAll('[data-chat-surface]')) {
         syncSkipStamp(surface)
       }
+
+      watchRoute()
     }
 
     // A <style> is not a registered contribution: disabling or unloading the
@@ -408,6 +469,11 @@ export default {
         unsubscribe()
         style.remove()
         observer?.disconnect()
+
+        if (frame && canFrame) {
+          cancelAnimationFrame(frame)
+          frame = 0
+        }
 
         if (canQuery) {
           for (const el of document.querySelectorAll(`[${SKIP_ATTR}]`)) {

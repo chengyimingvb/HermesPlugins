@@ -1,5 +1,5 @@
 name: chat-switch-fade
-version: "0.2.0"
+version: "0.2.1"
 description: >-
   Fades the transcript in when switching conversations instead of snapping it.
   Uses core's supported chat-switch hook: while the chat surface carries
