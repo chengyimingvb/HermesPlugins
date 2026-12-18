@@ -731,59 +731,101 @@ def main() -> int:
             bridge.winc_exe = real_winc
             bridge.devenv_exe = real_devenv
             bridge.raise_window_to_front, bridge.os = real_raise, real_os
-        # Hermes 项目下拉：GET /projects 只读 projects.db（id / name / 解析后的 path / 文件夹），
-        # `?path=` 再问 Hermes 核心自己（projects_db.project_for_path）这个目录属于哪个活跃项目。
-        # 无库时回空且不建文件；归档项目不列出也不参与归属；坏库回空而不是 500。
-        import sqlite3 as _sqlite3
-        from hermes_cli import projects_db as _projects_db
-        proj_home = fx.root / "projects-home"
-        proj_home.mkdir(exist_ok=True)
-        proj_db = proj_home / "projects.db"
+        # Hermes 项目下拉：GET /projects 与桌面侧栏同源 —— 调 core 自己的侧栏项目树
+        # （get_profiles_projects_tree，即 GET /api/profiles/projects/tree 的处理函数），
+        # 聚合所有 profile 的声明项目 + 会话派生的自动项目，按文件夹合并；这里把它 stub 掉，
+        # 断言扁平化（{id,name,path,folders} / 无文件夹的 Home 桶不列）、`?path=` 最长前缀归属、
+        # core 抛错时回空列表而不是 500。
+        import hermes_cli.web_routers.profiles as _wprof
         alpha = str(fx.root / "alpha")
         alpha_extra = str(fx.root / "alpha" / "extra")
         beta = str(fx.root / "beta")
+        tree_calls = []
+        fake_tree = {
+            "projects": [
+                {"id": "p_a", "label": "Alpha", "path": alpha, "isAuto": False, "isNoProject": False,
+                 "folders": [alpha]},
+                {"id": "p_n", "label": "AlphaNested", "path": None, "folders": [alpha_extra]},
+                {"id": beta, "label": "beta", "path": beta, "isAuto": True, "isNoProject": False},
+                {"id": "__no_project__", "label": "Home", "path": None, "isNoProject": True},
+            ],
+            "active_id": None,
+        }
 
-        real_projects_path = _projects_db.projects_db_path
-        _projects_db.projects_db_path = lambda: proj_db
+        def _fake_tree(**kwargs):
+            tree_calls.append(kwargs)
+            return fake_tree
+
+        real_tree = _wprof.get_profiles_projects_tree
+        _wprof.get_profiles_projects_tree = _fake_tree
         try:
             r = client.get(f"{BASE}/projects").json()
-            check("GET /projects lists nothing without a store",
-                  r.get("ok") and r["data"]["projects"] == [] and r["data"]["active_id"] == "", r)
-            check("GET /projects never creates projects.db", not proj_db.exists())
-            conn = _sqlite3.connect(str(proj_db))
-            conn.executescript(
-                "CREATE TABLE projects (id TEXT PRIMARY KEY, slug TEXT, name TEXT,"
-                " description TEXT, icon TEXT, color TEXT, board_slug TEXT, primary_path TEXT,"
-                " created_at INTEGER, archived INTEGER);"
-                "CREATE TABLE project_folders (project_id TEXT, path TEXT, label TEXT,"
-                " is_primary INTEGER, added_at INTEGER);")
-            conn.execute("INSERT INTO projects VALUES ('p_a','alpha','Alpha',NULL,NULL,NULL,"
-                         "NULL,?,1,0)", (alpha,))
-            conn.execute("INSERT INTO projects VALUES ('p_b','beta','Beta',NULL,NULL,NULL,"
-                         "NULL,?,2,1)", (beta,))
-            conn.execute("INSERT INTO project_folders VALUES ('p_a',?,NULL,1,1)", (alpha,))
-            conn.execute("INSERT INTO project_folders VALUES ('p_a',?,NULL,0,2)", (alpha_extra,))
-            conn.execute("INSERT INTO project_folders VALUES ('p_b',?,NULL,1,1)", (beta,))
-            conn.commit()
-            conn.close()
+            items = r["data"]["projects"] if r.get("ok") else []
+            check("GET /projects lists the sidebar's projects, flattened, Home dropped",
+                  r.get("ok") and [i["name"] for i in items] == ["Alpha", "AlphaNested", "beta"]
+                  and items[0]["path"] == alpha and items[0]["folders"] == [alpha]
+                  and items[1]["path"] == alpha_extra and items[2]["path"] == beta, r)
+            check("GET /projects asks the sidebar builder for nodes only (previews off, sidebar window)",
+                  tree_calls == [{"preview_limit": 0,
+                                  "session_limit": api._PROJECT_TREE_SESSION_LIMIT}], tree_calls)
+            r = client.get(f"{BASE}/projects", params={"path": alpha_extra}).json()
+            check("GET /projects?path= picks the longest folder (nested project wins)",
+                  r.get("ok") and r["data"]["active_id"] == "p_n", r)
+            r = client.get(f"{BASE}/projects", params={"path": alpha}).json()
+            check("GET /projects?path= names the folder's own project",
+                  r.get("ok") and r["data"]["active_id"] == "p_a", r)
+            r = client.get(f"{BASE}/projects", params={"path": str(fx.root / "nowhere")}).json()
+            check("GET /projects?path= answers no owner for a directory no project claims",
+                  r.get("ok") and r["data"]["active_id"] == "", r)
+
+            r = client.get(f"{BASE}/projects", params={"path": alpha + os.sep}).json()
+            check("GET /projects?path= tolerates a trailing separator",
+                  r.get("ok") and r["data"]["active_id"] == "p_a", r)
+            drive = os.path.splitdrive(alpha)[0]
+            root_folder = (drive + os.sep) if drive else os.sep
+            _wprof.get_profiles_projects_tree = lambda **kw: {"projects": [
+                {"id": "p_root", "label": "Root", "path": root_folder, "folders": [root_folder]}]}
+            r = client.get(f"{BASE}/projects", params={"path": alpha}).json()
+            check("GET /projects?path= matches a project whose folder is a filesystem root",
+                  r.get("ok") and r["data"]["active_id"] == "p_root", r)
+
+            # 链接 worktree 不在任何已登记文件夹里：按其主克隆归属（core project_for_path 的规则）
+            wt = fx.root / "wt-probe"
+            made = run("worktree", "add", "-b", "wt-probe", str(wt), cwd=fx.work, env=fx.env)
+            check("fixture: linked worktree created", made.returncode == 0, made.stderr)
+            _wprof.get_profiles_projects_tree = lambda **kw: {"projects": [
+                {"id": "p_wt", "label": "Work", "path": str(fx.work), "folders": [str(fx.work)]}]}
+            r = client.get(f"{BASE}/projects", params={"path": str(wt)}).json()
+            check("GET /projects?path= resolves a linked worktree through its main clone",
+                  r.get("ok") and r["data"]["active_id"] == "p_wt", r)
+
+            # 畸形载荷：非列表 projects、非 dict 节点、字符串 / 错误类型的 folders 都被消化，不 500
+            _wprof.get_profiles_projects_tree = lambda **kw: {"projects": "nope"}
+            r = client.get(f"{BASE}/projects").json()
+            check("GET /projects answers ok with no projects for a non-list payload",
+                  r.get("ok") and r["data"] == {"projects": [], "active_id": ""}, r)
+            _wprof.get_profiles_projects_tree = lambda **kw: {"projects": [
+                "not-a-node",
+                {"id": "p_s", "label": "StrFolders", "path": None, "folders": alpha},
+                {"id": "p_e", "label": "BadFolders", "path": None, "folders": 7},
+                {"id": "p_d", "label": "DictFolders", "path": None, "folders": [{"path": beta}, 5]},
+            ]}
             r = client.get(f"{BASE}/projects").json()
             items = r["data"]["projects"] if r.get("ok") else []
-            check("GET /projects lists live projects with their folders",
-                  len(items) == 1 and items[0]["name"] == "Alpha"
-                  and items[0]["path"] == alpha
-                  and items[0]["folders"] == [alpha, alpha_extra], r)
+            check("GET /projects survives malformed nodes (bad types dropped / tolerated)",
+                  r.get("ok") and [(i["name"], i["path"]) for i in items]
+                  == [("StrFolders", alpha), ("DictFolders", beta)]
+                  and all(i["folders"] == [i["path"]] for i in items), r)
+
+            def _boom(**_kwargs):
+                raise RuntimeError("core builder moved")
+
+            _wprof.get_profiles_projects_tree = _boom
             r = client.get(f"{BASE}/projects", params={"path": alpha_extra}).json()
-            check("GET /projects?path= names the project owning the directory",
-                  r.get("ok") and r["data"]["active_id"] == "p_a", r)
-            r = client.get(f"{BASE}/projects", params={"path": beta}).json()
-            check("GET /projects?path= never names an archived project",
-                  r.get("ok") and r["data"]["active_id"] == "", r)
-            proj_db.write_bytes(b"not a sqlite file")
-            r = client.get(f"{BASE}/projects", params={"path": alpha_extra}).json()
-            check("GET /projects answers an empty list for a broken store",
-                  r.get("ok") and r["data"]["projects"] == [] and r["data"]["active_id"] == "", r)
+            check("GET /projects answers an empty list when the core builder fails",
+                  r.get("ok") and r["data"] == {"projects": [], "active_id": ""}, r)
         finally:
-            _projects_db.projects_db_path = real_projects_path
+            _wprof.get_profiles_projects_tree = real_tree
 
     finally:
         fx.close()

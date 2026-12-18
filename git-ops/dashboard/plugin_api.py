@@ -12,7 +12,6 @@ from __future__ import annotations
 import importlib.util
 import logging
 import os
-import sqlite3
 import sys
 import threading
 from pathlib import Path
@@ -153,70 +152,119 @@ def _inside(top: str, path: str) -> str:
     return target
 
 
-def _read_projects(at: str = "") -> dict[str, Any]:
-    """Hermes projects of this agent (id, name, resolved path, folders), read-only.
+# Session rows the sidebar's per-profile tree read takes (its own default). The picker needs only
+# project nodes, so previews stay off (preview_limit=0) while the session window stays at the
+# sidebar's size: a smaller window would drop an older auto project the sidebar still lists.
+_PROJECT_TREE_SESSION_LIMIT = 2000
 
-    ``projects.db`` is opened read-only and never created; a missing, unreadable or
-    pre-``primary_path`` store answers no projects — the pane's picker always has the
-    focused chat's workspace to fall back on, so no store state may fail its mount.
-    ``at`` also asks which live project owns that directory, answered by Hermes core's own
-    rule (longest folder, linked git worktrees included) as ``active_id``.
+
+def _sidebar_projects() -> list[dict[str, Any]]:
+    """Project nodes as the desktop's all-profiles sidebar draws them, from Hermes core itself.
+
+    ``get_profiles_projects_tree`` is the handler behind ``GET /api/profiles/projects/tree`` — the
+    one call that sidebar makes — so the picker lists the same set instead of a second, narrower
+    reading of one ``projects.db``: every profile's declared projects AND the auto projects a
+    session's own repo root implies (``isAuto``, id = that root), folded by folder across
+    profiles, archived projects excluded. Reading that list carries the handler's own store
+    behaviour: it opens each profile's ``projects.db`` through Hermes' store opener, so a missing
+    or older store is created / migrated exactly as the sidebar's own refresh does. A private
+    core API on purpose (no public one exists); the caller falls back to an empty list when it
+    moves or fails, and the pane still has the focused chat's workspace.
     """
-    from hermes_cli import projects_db as pdb
-    db_path = Path(pdb.projects_db_path())
-    empty = {"projects": [], "active_id": ""}
-    if not db_path.is_file():
-        return empty
+    from hermes_cli.web_routers.profiles import get_profiles_projects_tree
+    payload = get_profiles_projects_tree(preview_limit=0, session_limit=_PROJECT_TREE_SESSION_LIMIT)
+    projects = payload.get("projects") if isinstance(payload, dict) else None
+    return projects if isinstance(projects, list) else []
+
+
+def _owner_prefix(at: str, folders: list[tuple[str, str]]) -> str:
+    """Longest folder in ``folders`` (path, project id) equal to or containing ``at``, else ``""``.
+
+    A folder that is itself a filesystem root already ends with a separator, so the descendant
+    prefix must not append a second one there.
+    """
+    target = os.path.normcase(os.path.normpath(at))
+    best, best_len = "", -1
+    for folder, pid in folders:
+        path = os.path.normcase(os.path.normpath(folder)) if folder else ""
+        if not path:
+            continue
+        prefix = path if path.endswith(os.sep) else path + os.sep
+        if (target == path or target.startswith(prefix)) and len(path) > best_len:
+            best, best_len = pid, len(path)
+    return best
+
+
+def _owner_id(projects: list[dict[str, Any]], at: str) -> str:
+    """Id of the project owning ``at``: the longest folder equal to or containing it (the sidebar's
+    own folder-index rule). A path no folder claims is retried as its main clone when it sits in a
+    linked git worktree, so a worktree outside every folder still resolves to its project (Hermes
+    core's ``projects_db.project_for_path`` rule). ``""`` when nothing claims it.
+    """
+    if not at:
+        return ""
+    folders = [(folder, project["id"]) for project in projects
+               for folder in (project["path"], *project["folders"]) if folder]
+    owner = _owner_prefix(at, folders)
+    if owner:
+        return owner
     try:
-        conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=2.0)
-    except sqlite3.Error as exc:
-        logger.debug("git-ops: projects store unreadable: %s", exc)
-        return empty
-    conn.row_factory = sqlite3.Row
-    active = ""
+        from agent.session_worktrees import git_toplevel, main_checkout
+    except Exception as exc:  # noqa: BLE001 - a moved core module costs the worktree lookup only
+        logger.debug("git-ops: worktree lookup unavailable: %s", exc)
+        return ""
+    top = git_toplevel(at)
+    if not top:
+        return ""
+    main = main_checkout(top, folders=[folder for folder, _ in folders])
+    if os.path.normcase(main) == os.path.normcase(top):
+        return ""
+    rel = os.path.relpath(os.path.realpath(at), top)
+    mapped = main if rel == os.curdir else os.path.join(main, rel)
+    return _owner_prefix(mapped, [(os.path.realpath(folder), pid) for folder, pid in folders])
+
+
+def _read_projects(at: str = "") -> dict[str, Any]:
+    """Hermes projects for the pane's picker — the desktop sidebar's own project set, flattened.
+
+    One row per sidebar project: ``{id, name, path, folders}`` (a declared ``p_<hex>`` project or
+    an auto one whose id is its repo root). The pane acts on one directory per project — the
+    project's path, else its first folder — and the sidebar's synthetic Home bucket has no folder,
+    so it is dropped. ``at`` answers which project owns that directory as ``active_id``. A core
+    builder that throws, or answers anything other than a list of project nodes, degrades to an
+    empty list instead of a 500 and never fails the pane's mount.
+    """
     try:
-        cols = {row["name"] for row in conn.execute("PRAGMA table_info(projects)")}
-        if not {"id", "name"} <= cols:
-            return empty
-        primary = "primary_path" if "primary_path" in cols else "NULL AS primary_path"
-        where = " WHERE archived = 0" if "archived" in cols else ""
-        rows = conn.execute(
-            f"SELECT id, name, {primary} FROM projects{where} ORDER BY created_at ASC"
-        ).fetchall()
-        folders: dict[str, list[str]] = {}
-        if rows:
-            marks = ",".join("?" * len(rows))
-            try:
-                for row in conn.execute(
-                    f"SELECT project_id, path FROM project_folders WHERE project_id IN ({marks})"
-                    " ORDER BY is_primary DESC, added_at ASC", [r["id"] for r in rows]):
-                    folders.setdefault(row["project_id"], []).append(row["path"])
-            except sqlite3.Error as exc:
-                # Folders are the picker's detail rows; losing them must not lose the list.
-                logger.debug("git-ops: project folders unreadable: %s", exc)
-        if at and "archived" in cols:
-            try:
-                owner = pdb.project_for_path(conn, at)
-                active = owner.id if owner else ""
-            except sqlite3.Error as exc:
-                logger.debug("git-ops: project owner lookup failed: %s", exc)
-    except sqlite3.Error as exc:
-        logger.debug("git-ops: projects store unreadable: %s", exc)
-        return empty
-    finally:
-        conn.close()
+        nodes = _sidebar_projects()
+    except Exception as exc:  # noqa: BLE001 - a moved core module is a missing list, not a crash
+        logger.debug("git-ops: sidebar project tree unavailable: %s", exc)
+        nodes = []
     out = []
-    for row in rows:
-        own = folders.get(row["id"], [])
-        # The pane acts on one directory per project: the primary path, else its first folder.
-        out.append({"id": row["id"], "name": row["name"],
-                    "path": row["primary_path"] or (own[0] if own else ""), "folders": own})
-    return {"projects": out, "active_id": active}
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        raw_folders = node.get("folders")
+        if isinstance(raw_folders, str):
+            raw_folders = [raw_folders]
+        elif not isinstance(raw_folders, (list, tuple)):
+            raw_folders = []
+        folders = []
+        for folder in raw_folders:
+            if isinstance(folder, dict):
+                folder = folder.get("path")
+            if isinstance(folder, (str, os.PathLike)) and str(folder).strip():
+                folders.append(str(folder))
+        path = str(node.get("path") or "") or (folders[0] if folders else "")
+        if not path:
+            continue
+        out.append({"id": str(node.get("id") or path), "name": str(node.get("label") or path),
+                    "path": path, "folders": folders or [path]})
+    return {"projects": out, "active_id": _owner_id(out, at)}
 
 
 @router.get("/projects")
 def projects(path: str = Query("", description="Resolve the project owning this directory")) -> dict[str, Any]:
-    """Hermes projects of this agent (name + folders) plus the one owning ``path``."""
+    """Hermes projects the sidebar shows (name + path + folders) plus the one owning ``path``."""
     return _envelope(_read_projects, path)
 
 
