@@ -52,20 +52,26 @@
  *
  * 4. Live-turn hold: core's sidebar status can fall back to idle/unread while
  *    the turn is still running (a lost busy claim, a reconnect downgrade or an
- *    id the dot map cannot match). The plugin latches every turn opened by a
- *    gateway event (or core's busy flag) and closes it only when the turn
- *    completes (`message.complete`), the session is reclaimed, the gateway
- *    re-readies, or it has been quiet for IDLE_CLOSE_MS while core does not
- *    claim that runtime busy (the idle fallback for a close frame that never
- *    arrived). Replayed frames (reconnect catch-up) may close but never open a
- *    latch: they are history, and opening on one painted an ended conversation
- *    as running. For a row that latch knows is live while the row's own mark
- *    is not, the sweep stamps `data-stk-live` on the row and a CSS rule paints
+ *    id the dot map cannot match). The plugin latches a turn from a genuine
+ *    in-turn gateway frame (message / thinking / tool start-progress / waiting
+ *    request / `session.info` `running: true`), closing it on a terminal frame
+ *    (`message.complete`, `error`, `session.reclaimed`, `request.cancel`,
+ *    `approval.settled`, `clarify.settled`), on `gateway.ready`, or after
+ *    IDLE_CLOSE_MS of quiet while core does not claim that runtime busy (that
+ *    busy spare is bounded by BUSY_SPARE_MS). Frames that merely ride on or
+ *    outlive a turn never open a latch: `session.usage` (idle prompt-cache
+ *    keep-alive, cold-cache notice), `status.update` (post-turn /goal and
+ *    /loop verdicts, heartbeats, process notices) and `tool.complete`. An
+ *    unscoped frame is attributed to the focused runtime, as core does.
+ *    Replayed frames (reconnect catch-up) may close but never open a latch:
+ *    they are history, and opening on one painted an ended conversation as
+ *    running. For a row the latch knows is live while the row's own mark is
+ *    not, the sweep stamps `data-stk-live` on the row and a CSS rule paints
  *    the running spinner and "处理中" label in core's tokens; core's own
- *    running state is never overwritten and takes over the moment it reports it.
- *    `session.info` `running: false` is deliberately NOT a close signal — a
- *    false report mid-turn is the case this exists for; it still keeps core's
- *    busy flag authoritative while true.
+ *    running state is never overwritten and takes over the moment it reports
+ *    it. `session.info` `running: false` is deliberately NOT a close signal —
+ *    a false report mid-turn is the case this exists for; it still keeps
+ *    core's busy flag authoritative while true.
  *
  * 5. Project expand / collapse animation: core mounts `.portal-project-chats`
  *    only while a project is open (`ProjectChats: if (!open) return null`), so
@@ -758,25 +764,43 @@ function unitRow(unit) {
 // ── live-turn latch (gateway events) ─────────────────────────────────────
 // Core's sidebar status can fall back to idle/unread while a turn is still
 // running (a lost busy claim, a reconnect downgrade, an id the dot map could
-// not match). The latch holds the turn open from its first LIVE signal until
-// `message.complete`, `session.reclaimed`, `gateway.ready`, or IDLE_CLOSE_MS of
-// quiet while core does not mark that runtime busy. `session.info`
-// `running: false` is deliberately NOT a close signal (a false report mid-turn
-// is exactly the case here), while `running: true` opens the latch. Replayed
-// frames (reconnect catch-up, stream rewind) are history: they close but never
-// open a latch, or an ended conversation painted 处理中 when the viewer
-// re-attached to it.
+// not match). The latch holds the turn open from its first LIVE signal until a
+// terminal frame (`message.complete`, `error`, `session.reclaimed`,
+// `request.cancel`, `approval.settled`, `clarify.settled`), `gateway.ready`,
+// or IDLE_CLOSE_MS of quiet while core does not mark that runtime busy; that
+// busy spare is itself bounded by BUSY_SPARE_MS. `session.info` `running:
+// false` is deliberately NOT a close signal (a false report mid-turn is
+// exactly the case here), while `running: true` opens the latch. Replayed
+// frames (reconnect catch-up, stream rewind) are history: they close but
+// never open a latch, or an ended conversation painted 处理中 when the viewer
+// re-attached to it. Frames that merely ride on or outlive a turn NEVER open
+// a latch (see TURN_ACTIVITY_EVENTS): the backend emits `session.usage` for
+// idle prompt-cache keep-alives and cold-cache notices, `status.update` for
+// post-turn /goal and /loop verdicts plus heartbeat/process notices, and
+// `tool.complete` is a completion.
 
 const LIVE_ATTR = 'data-stk-live'
 const LIVE_LABEL_ATTR = 'data-stk-live-label'
 
+/**
+ * Frames that mean a turn is doing work RIGHT NOW. Deliberately excludes
+ * `session.usage` (idle keep-alive / cold-cache notice), `status.update`
+ * (post-turn /goal and /loop verdicts, heartbeat, process notices) and
+ * `tool.complete` (a completion never starts work): each of those also fires
+ * on an ended conversation and would re-open the latch there.
+ */
 const TURN_ACTIVITY_EVENTS = [
   'message.start', 'message.delta', 'message.interim', 'message.reaction',
   'thinking.delta', 'reasoning.delta', 'reasoning.available',
-  'tool.start', 'tool.generating', 'tool.progress', 'tool.complete',
-  'status.update', 'session.usage',
+  'tool.start', 'tool.generating', 'tool.progress',
   'approval.request', 'clarify.request', 'connection.request', 'secret.request',
   'sudo.request', 'vault.code.request', 'vault.save_login.request', 'vault.unlock.request'
+]
+
+/** Frames that end the turn (or the wait it was holding) for their runtime. */
+const CLOSE_EVENT_TYPES = [
+  'message.complete', 'error', 'session.reclaimed', 'request.cancel',
+  'approval.settled', 'clarify.settled'
 ]
 
 /**
@@ -788,10 +812,19 @@ const TURN_ACTIVITY_EVENTS = [
  */
 const IDLE_CLOSE_MS = 5 * 60 * 1000
 
+/**
+ * Total time one latch may be spared by core's busy flag (3 windows). Core's
+ * client busy flag can outlive its turn when the close frame was lost; an
+ * unbounded spare kept that row 处理中 forever.
+ */
+const BUSY_SPARE_MS = 3 * IDLE_CLOSE_MS
+
 const turnLatch = {
   /** Runtime session id → time of its last live frame; a key is a latched turn. */
   live: new Map(),
-  storedByRuntime: new Map()
+  storedByRuntime: new Map(),
+  /** Runtime session id → busy-spared ms already spent on this latch. */
+  spared: new Map()
 }
 
 /** Stored session id out of a row's `data-session-key` (`[connection, profile, id]`). */
@@ -825,6 +858,34 @@ function eventStoredId(event) {
   return info && typeof info.stored_session_id === 'string' ? info.stored_session_id : ''
 }
 
+/**
+ * The runtime id a frame speaks for: the frame's own `session_id`, the
+ * reclaimed broadcast's nested `payload.session_id` (the global broadcast
+ * carries `session_id: ''` at the top level), else the focused runtime for an
+ * unscoped stream frame — core attributes an unscoped stream frame the same
+ * way (gateway-events.ts `UNSCOPED_STREAM_EVENT_TYPES`).
+ */
+function eventRuntimeId(event) {
+  if (event && typeof event.session_id === 'string' && event.session_id) {
+    return event.session_id
+  }
+
+  const payload = event && event.payload && typeof event.payload === 'object' ? event.payload : null
+
+  if (payload && typeof payload.session_id === 'string' && payload.session_id) {
+    return payload.session_id
+  }
+
+  if (typeof host === 'undefined' || !host || !host.state) {
+    return ''
+  }
+
+  const atom = host.state.focusedSessionId
+  const focused = atom && typeof atom.get === 'function' ? atom.get() : ''
+
+  return typeof focused === 'string' ? focused : ''
+}
+
 /** Apply one gateway event to a latch; true when it changed (the caller repaints). */
 function applyTurnEvent(event, latch, now = Date.now()) {
   if (!event || typeof event.type !== 'string') {
@@ -832,16 +893,20 @@ function applyTurnEvent(event, latch, now = Date.now()) {
   }
 
   if (event.type === 'gateway.ready') {
-    if (latch.live.size === 0) {
+    if (latch.live.size === 0 && (latch.spared ? latch.spared.size === 0 : true)) {
       return false
     }
 
     latch.live.clear()
 
+    if (latch.spared) {
+      latch.spared.clear()
+    }
+
     return true
   }
 
-  const runtime = typeof event.session_id === 'string' ? event.session_id : ''
+  const runtime = eventRuntimeId(event)
 
   if (!runtime) {
     return false
@@ -855,11 +920,15 @@ function applyTurnEvent(event, latch, now = Date.now()) {
     changed = true
   }
 
-  if (event.type === 'message.complete' || event.type === 'session.reclaimed') {
+  if (CLOSE_EVENT_TYPES.includes(event.type)) {
     // A replayed close still closes: closing is safe (core's busy flag takes
     // over) and this is how a close missed while the socket was down lands.
     if (latch.live.delete(runtime)) {
       changed = true
+    }
+
+    if (latch.spared) {
+      latch.spared.delete(runtime)
     }
 
     return changed
@@ -884,6 +953,10 @@ function applyTurnEvent(event, latch, now = Date.now()) {
 
   latch.live.set(runtime, now)
 
+  if (latch.spared) {
+    latch.spared.delete(runtime)
+  }
+
   return changed
 }
 
@@ -894,24 +967,34 @@ const idleDeadline = at => at + IDLE_CLOSE_MS
  * Close latches quiet for IDLE_CLOSE_MS that core does not claim busy: the
  * fallback for a turn whose close frame never arrived (a lost `message.complete`
  * on a socket that never reconnected). A runtime core still reports busy is
- * spared and its window restarts, so a long silent tool keeps its spinner.
+ * spared and its window restarts, so a long silent tool keeps its spinner —
+ * but only up to BUSY_SPARE_MS in total, because core's busy flag can itself
+ * outlive its turn when the close frame was lost.
  */
 function expireIdleTurns(latch, core, now = Date.now()) {
   let changed = false
   const busy = core && core.busyByRuntime
+
+  if (!(latch.spared instanceof Map)) {
+    latch.spared = new Map()
+  }
 
   for (const [runtime, at] of [...latch.live]) {
     if (now < idleDeadline(at)) {
       continue
     }
 
-    if (busy && typeof busy === 'object' && busy[runtime]) {
+    const spareMs = latch.spared.get(runtime) || 0
+
+    if (busy && typeof busy === 'object' && busy[runtime] && spareMs < BUSY_SPARE_MS) {
+      latch.spared.set(runtime, spareMs + Math.max(0, now - at))
       latch.live.set(runtime, now)
 
       continue
     }
 
     latch.live.delete(runtime)
+    latch.spared.delete(runtime)
     changed = true
   }
 
@@ -934,10 +1017,11 @@ function nextIdleDeadline(latch) {
 }
 
 /**
- * Whether a stored session id is a live turn by the latch or core's own busy
- * flag (`core`: focusedStored / focusedBusy / busyByRuntime). The latch alone
- * would miss a row whose runtime id was never mapped; core's busy alone is the
- * claim that goes missing — either one is enough.
+ * Whether a stored session id is a live turn: core's focused busy claim, or a
+ * latched runtime that maps to this stored id. Core's per-runtime busy map is
+ * NOT a source of its own — it can outlive its turn when the close frame was
+ * lost, and painting off it kept an ended conversation 处理中 with no expiry
+ * path; the latch (with its bounded busy spare) is the one clock.
  */
 function storedTurnLive(storedId, latch, core) {
   if (!storedId || !latch) {
@@ -951,16 +1035,6 @@ function storedTurnLive(storedId, latch, core) {
   for (const runtime of latch.live.keys()) {
     if (runtime === storedId || latch.storedByRuntime.get(runtime) === storedId) {
       return true
-    }
-  }
-
-  const busy = core && core.busyByRuntime
-
-  if (busy && typeof busy === 'object') {
-    for (const runtime of Object.keys(busy)) {
-      if (busy[runtime] && latch.storedByRuntime.get(runtime) === storedId) {
-        return true
-      }
     }
   }
 
@@ -1029,7 +1103,10 @@ function unitLatchedLive(unit) {
 
 function readUnit(unit) {
   const row = unitRow(unit)
-  let live = row.hasAttribute('data-working') || unit.hasAttribute('data-working')
+  let live =
+    row.hasAttribute('data-working') ||
+    unit.hasAttribute('data-working') ||
+    Boolean(unit.querySelector('[data-working="true"]'))
 
   if (!live) {
     for (const mark of unit.querySelectorAll('[data-slot="session-status"]')) {
@@ -1103,7 +1180,7 @@ function sweepLiveMarks(sidebar) {
  * plugin's latch mark (`data-stk-live`), or a session-status running state.
  */
 function agentHasLiveChat(group) {
-  if (group.querySelector(`[${LIVE_ATTR}], [data-working]`)) {
+  if (group.querySelector(`[${LIVE_ATTR}="true"], [data-working="true"]`)) {
     return true
   }
 
@@ -1714,7 +1791,7 @@ export default {
     // Live-turn latch: gateway events open/close turns; core's busy atoms and
     // focus pair are consulted on every sweep and their changes schedule one.
     if (typeof ctx.onEvent === 'function') {
-      const types = [...new Set([...TURN_ACTIVITY_EVENTS, 'message.complete', 'session.info', 'session.reclaimed', 'gateway.ready'])]
+      const types = [...new Set([...TURN_ACTIVITY_EVENTS, ...CLOSE_EVENT_TYPES, 'session.info', 'gateway.ready'])]
 
       for (const type of types) {
         const off = ctx.onEvent(type, event => {

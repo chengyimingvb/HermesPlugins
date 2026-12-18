@@ -731,6 +731,60 @@ def main() -> int:
             bridge.winc_exe = real_winc
             bridge.devenv_exe = real_devenv
             bridge.raise_window_to_front, bridge.os = real_raise, real_os
+        # Hermes 项目下拉：GET /projects 只读 projects.db（id / name / 解析后的 path / 文件夹），
+        # `?path=` 再问 Hermes 核心自己（projects_db.project_for_path）这个目录属于哪个活跃项目。
+        # 无库时回空且不建文件；归档项目不列出也不参与归属；坏库回空而不是 500。
+        import sqlite3 as _sqlite3
+        from hermes_cli import projects_db as _projects_db
+        proj_home = fx.root / "projects-home"
+        proj_home.mkdir(exist_ok=True)
+        proj_db = proj_home / "projects.db"
+        alpha = str(fx.root / "alpha")
+        alpha_extra = str(fx.root / "alpha" / "extra")
+        beta = str(fx.root / "beta")
+
+        real_projects_path = _projects_db.projects_db_path
+        _projects_db.projects_db_path = lambda: proj_db
+        try:
+            r = client.get(f"{BASE}/projects").json()
+            check("GET /projects lists nothing without a store",
+                  r.get("ok") and r["data"]["projects"] == [] and r["data"]["active_id"] == "", r)
+            check("GET /projects never creates projects.db", not proj_db.exists())
+            conn = _sqlite3.connect(str(proj_db))
+            conn.executescript(
+                "CREATE TABLE projects (id TEXT PRIMARY KEY, slug TEXT, name TEXT,"
+                " description TEXT, icon TEXT, color TEXT, board_slug TEXT, primary_path TEXT,"
+                " created_at INTEGER, archived INTEGER);"
+                "CREATE TABLE project_folders (project_id TEXT, path TEXT, label TEXT,"
+                " is_primary INTEGER, added_at INTEGER);")
+            conn.execute("INSERT INTO projects VALUES ('p_a','alpha','Alpha',NULL,NULL,NULL,"
+                         "NULL,?,1,0)", (alpha,))
+            conn.execute("INSERT INTO projects VALUES ('p_b','beta','Beta',NULL,NULL,NULL,"
+                         "NULL,?,2,1)", (beta,))
+            conn.execute("INSERT INTO project_folders VALUES ('p_a',?,NULL,1,1)", (alpha,))
+            conn.execute("INSERT INTO project_folders VALUES ('p_a',?,NULL,0,2)", (alpha_extra,))
+            conn.execute("INSERT INTO project_folders VALUES ('p_b',?,NULL,1,1)", (beta,))
+            conn.commit()
+            conn.close()
+            r = client.get(f"{BASE}/projects").json()
+            items = r["data"]["projects"] if r.get("ok") else []
+            check("GET /projects lists live projects with their folders",
+                  len(items) == 1 and items[0]["name"] == "Alpha"
+                  and items[0]["path"] == alpha
+                  and items[0]["folders"] == [alpha, alpha_extra], r)
+            r = client.get(f"{BASE}/projects", params={"path": alpha_extra}).json()
+            check("GET /projects?path= names the project owning the directory",
+                  r.get("ok") and r["data"]["active_id"] == "p_a", r)
+            r = client.get(f"{BASE}/projects", params={"path": beta}).json()
+            check("GET /projects?path= never names an archived project",
+                  r.get("ok") and r["data"]["active_id"] == "", r)
+            proj_db.write_bytes(b"not a sqlite file")
+            r = client.get(f"{BASE}/projects", params={"path": alpha_extra}).json()
+            check("GET /projects answers an empty list for a broken store",
+                  r.get("ok") and r["data"]["projects"] == [] and r["data"]["active_id"] == "", r)
+        finally:
+            _projects_db.projects_db_path = real_projects_path
+
     finally:
         fx.close()
     print(f"\nSUMMARY: {len(failures)} failed")

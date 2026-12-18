@@ -12,6 +12,7 @@ from __future__ import annotations
 import importlib.util
 import logging
 import os
+import sqlite3
 import sys
 import threading
 from pathlib import Path
@@ -150,6 +151,73 @@ def _inside(top: str, path: str) -> str:
     if not inside:
         raise gitops.GitOpsError(f"path escapes the repository: {path}")
     return target
+
+
+def _read_projects(at: str = "") -> dict[str, Any]:
+    """Hermes projects of this agent (id, name, resolved path, folders), read-only.
+
+    ``projects.db`` is opened read-only and never created; a missing, unreadable or
+    pre-``primary_path`` store answers no projects — the pane's picker always has the
+    focused chat's workspace to fall back on, so no store state may fail its mount.
+    ``at`` also asks which live project owns that directory, answered by Hermes core's own
+    rule (longest folder, linked git worktrees included) as ``active_id``.
+    """
+    from hermes_cli import projects_db as pdb
+    db_path = Path(pdb.projects_db_path())
+    empty = {"projects": [], "active_id": ""}
+    if not db_path.is_file():
+        return empty
+    try:
+        conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=2.0)
+    except sqlite3.Error as exc:
+        logger.debug("git-ops: projects store unreadable: %s", exc)
+        return empty
+    conn.row_factory = sqlite3.Row
+    active = ""
+    try:
+        cols = {row["name"] for row in conn.execute("PRAGMA table_info(projects)")}
+        if not {"id", "name"} <= cols:
+            return empty
+        primary = "primary_path" if "primary_path" in cols else "NULL AS primary_path"
+        where = " WHERE archived = 0" if "archived" in cols else ""
+        rows = conn.execute(
+            f"SELECT id, name, {primary} FROM projects{where} ORDER BY created_at ASC"
+        ).fetchall()
+        folders: dict[str, list[str]] = {}
+        if rows:
+            marks = ",".join("?" * len(rows))
+            try:
+                for row in conn.execute(
+                    f"SELECT project_id, path FROM project_folders WHERE project_id IN ({marks})"
+                    " ORDER BY is_primary DESC, added_at ASC", [r["id"] for r in rows]):
+                    folders.setdefault(row["project_id"], []).append(row["path"])
+            except sqlite3.Error as exc:
+                # Folders are the picker's detail rows; losing them must not lose the list.
+                logger.debug("git-ops: project folders unreadable: %s", exc)
+        if at and "archived" in cols:
+            try:
+                owner = pdb.project_for_path(conn, at)
+                active = owner.id if owner else ""
+            except sqlite3.Error as exc:
+                logger.debug("git-ops: project owner lookup failed: %s", exc)
+    except sqlite3.Error as exc:
+        logger.debug("git-ops: projects store unreadable: %s", exc)
+        return empty
+    finally:
+        conn.close()
+    out = []
+    for row in rows:
+        own = folders.get(row["id"], [])
+        # The pane acts on one directory per project: the primary path, else its first folder.
+        out.append({"id": row["id"], "name": row["name"],
+                    "path": row["primary_path"] or (own[0] if own else ""), "folders": own})
+    return {"projects": out, "active_id": active}
+
+
+@router.get("/projects")
+def projects(path: str = Query("", description="Resolve the project owning this directory")) -> dict[str, Any]:
+    """Hermes projects of this agent (name + folders) plus the one owning ``path``."""
+    return _envelope(_read_projects, path)
 
 
 @router.get("/repos")

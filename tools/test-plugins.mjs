@@ -1301,12 +1301,22 @@ async function gitopsPaneLoopChecks() {
   const host = { request: async () => { await sleep(1); return { cwd: sessionCwd } } }
   const cwdCache = { current: new Map() }
   const loadedFor = { current: '' }
+  // The picker's hand-picked project: one state the effect and the label both read.
+  let manualVal = null
+  const lastSession = { current: 's1' }
+  const setManual = (value) => {
+    if (value === manualVal) return
+    manualVal = value
+    dirty = true
+    if (!queued) { queued = true; queueMicrotask(flush) }
+  }
   const paneStatus = { set() {} }
   const useEffect = (cb, depsArr) => { registered = { cb, deps: depsArr } }
   const render = new Function(
     'cwd', 'sessionKey', 'sessionId', 'scan', 'base', 'repos', 'loadedFor', 'cwdCache', 'host',
     'setWorkspace', 'setStatus', 'setStatusError', 'setPicked', 'setRepos', 'setRepo', 'setDiff',
     'setMessage', '$paneStatus', 'useEffect', 'console',
+    'manual', 'lastSession', 'setManual',
     `${mount}\n;return null`)
 
   const renderOnce = () => {
@@ -1314,7 +1324,8 @@ async function gitopsPaneLoopChecks() {
     render(props.cwd, props.sessionKey, props.sessionId, scan, S.workspace || props.cwd, S.repos,
       loadedFor, cwdCache, host, setters.setWorkspace, setters.setStatus, setters.setStatusError,
       setters.setPicked, setters.setRepos, setters.setRepo, setters.setDiff, setters.setMessage,
-      paneStatus, useEffect, { warn() {} })
+      paneStatus, useEffect, { warn() {} },
+      manualVal, lastSession, setManual)
     if (!registered) return
     const next = registered.deps
     const changed = !prevDeps || next.length !== prevDeps.length
@@ -1353,6 +1364,24 @@ async function gitopsPaneLoopChecks() {
   check('the first mount scans once', afterMount === 1, `mount=${afterMount}`)
   check('a workspace switch scans ONCE, not twice', afterSwitch === 1, `switch=${afterSwitch}`)
   check('a session switch inside one workspace keeps the data', afterSame === 0, `same=${afterSame}`)
+
+  // 手选项目：选一个 Hermes 项目只扫它的目录；切对话即丢掉手选、跟随这次对话的 workspace。
+  const pickedPath = 'C:/proj/two'
+  manualVal = { id: 'p2', name: 'Two', path: pickedPath }
+  wake()
+  await settle()
+  const afterPick = scans - afterMount - afterSwitch - afterSame
+  const pickedTarget = S.workspace
+  sessionCwd = 'C:/ws/three'
+  props = { cwd: 'C:/ws/one', sessionKey: 's4', sessionId: 's4' }
+  wake()
+  await settle()
+  const afterSession = scans - afterMount - afterSwitch - afterSame - afterPick
+  check('a hand-picked project scans its path once', afterPick === 1 && pickedTarget === pickedPath,
+    `pick=${afterPick} target=${pickedTarget}`)
+  check('a conversation switch drops the pick and follows the chat workspace once',
+    afterSession === 1 && S.workspace === 'C:/ws/three' && manualVal === null,
+    `session=${afterSession} workspace=${S.workspace} manual=${JSON.stringify(manualVal)}`)
 
   // Poll gate: a hidden pane schedules nothing and asks git for nothing; a visible one runs its
   // first tick at once. The module's own scopedTimeout/statusSig are replaced by stubs.
@@ -2563,16 +2592,17 @@ function sidebarToolkitChecks() {
 
   // Live-turn latch: the pure event → latch logic the sweep's live hold rests on.
   const latchBlock = extract(source, ['const LIVE_ATTR =', 'function readUnit('])
-  const latchApi = latchBlock
-    ? new Function(
-        `${latchBlock}\nreturn { IDLE_CLOSE_MS, TURN_ACTIVITY_EVENTS, storedIdFromKey, applyTurnEvent, expireIdleTurns, nextIdleDeadline, storedTurnLive, turnLatch }`
-      )()
-    : null
+  const buildLatchApi = focused =>
+    new Function(
+      'host',
+      `${latchBlock}\nreturn { IDLE_CLOSE_MS, BUSY_SPARE_MS, TURN_ACTIVITY_EVENTS, CLOSE_EVENT_TYPES, storedIdFromKey, eventStoredId, eventRuntimeId, applyTurnEvent, expireIdleTurns, nextIdleDeadline, storedTurnLive, turnLatch }`
+    )({ state: { focusedSessionId: { get: () => focused } } })
+  const latchApi = latchBlock ? buildLatchApi('rt-focused') : null
 
   check('live-turn latch block extracted', Boolean(latchApi))
   if (latchApi) {
     const key = id => JSON.stringify(['', 'default', id])
-    const fresh = () => ({ live: new Map(), storedByRuntime: new Map() })
+    const fresh = () => ({ live: new Map(), storedByRuntime: new Map(), spared: new Map() })
 
     check(
       'row key parser reads the stored id out of data-session-key',
@@ -2685,11 +2715,13 @@ function sidebarToolkitChecks() {
       const latch = fresh()
 
       latch.storedByRuntime.set('rt-4', 'stored-4')
+      latch.live.set('rt-4', 1)
+
+      const busy = { focusedStored: '', focusedBusy: false, busyByRuntime: { 'rt-4': true } }
 
       check(
-        'core busy by session keeps a row live when the latch never opened',
-        latchApi.storedTurnLive('stored-4', latch, { focusedStored: '', focusedBusy: false, busyByRuntime: { 'rt-4': true } }) === true &&
-          latchApi.storedTurnLive('stored-4', latch, { focusedStored: '', focusedBusy: false, busyByRuntime: { 'rt-4': false } }) === false
+        'core busy by session paints only while the latch holds that runtime (never from core busy alone)',
+        latchApi.storedTurnLive('stored-4', latch, busy) === true && (latch.live.clear(), latchApi.storedTurnLive('stored-4', latch, busy) === false)
       )
       check(
         'core focused busy keeps the focused stored id live',
@@ -2703,7 +2735,130 @@ function sidebarToolkitChecks() {
         !latchApi.TURN_ACTIVITY_EVENTS.includes('session.reclaimed') &&
         !latchApi.TURN_ACTIVITY_EVENTS.includes('gateway.ready')
     )
+    check(
+      'frames that ride on or outlive a turn never open the latch (session.usage, status.update, tool.complete)',
+      !latchApi.TURN_ACTIVITY_EVENTS.includes('session.usage') &&
+        !latchApi.TURN_ACTIVITY_EVENTS.includes('status.update') &&
+        !latchApi.TURN_ACTIVITY_EVENTS.includes('tool.complete')
+    )
+    {
+      const latch = fresh()
+      let opened = false
+
+      for (const event of [
+        { type: 'status.update', session_id: 'rt-8', payload: { kind: 'goal', text: 'Goal achieved' } },
+        { type: 'status.update', session_id: 'rt-8', payload: { kind: 'loop', text: 'loop tick' } },
+        { type: 'status.update', session_id: 'rt-8', payload: { kind: 'process', text: 'job done' } },
+        { type: 'session.usage', session_id: 'rt-8', payload: { prompt_cache_warm_until: 0 } },
+        { type: 'tool.complete', session_id: 'rt-8' }
+      ]) {
+        opened = latchApi.applyTurnEvent(event, latch) || opened
+      }
+
+      check('post-turn / idle frames leave an unlatched runtime closed', opened === false && latch.live.size === 0)
+    }
+    {
+      const latch = fresh()
+
+      latchApi.applyTurnEvent({ type: 'message.start', session_id: 'rt-9' }, latch, 10)
+      latchApi.applyTurnEvent({ type: 'message.complete', session_id: 'rt-9' }, latch, 20)
+
+      const afterGoal = latchApi.applyTurnEvent(
+        { type: 'status.update', session_id: 'rt-9', payload: { kind: 'goal', text: 'Goal not met' } },
+        latch,
+        30
+      )
+      const afterUsage = latchApi.applyTurnEvent({ type: 'session.usage', session_id: 'rt-9', payload: {} }, latch, 40)
+
+      check(
+        'a finished turn stays finished across a post-turn goal verdict and a usage keep-alive',
+        !latch.live.has('rt-9') && afterGoal === false && afterUsage === false
+      )
+    }
+    {
+      const latch = fresh()
+
+      latchApi.applyTurnEvent({ type: 'message.start', session_id: 'rt-10' }, latch)
+
+      const changed = latchApi.applyTurnEvent(
+        { type: 'session.reclaimed', session_id: '', payload: { session_id: 'rt-10', stored_session_id: 'rt-10', reason: 'idle_timeout' } },
+        latch
+      )
+
+      check(
+        'the reclaimed broadcast (empty top-level session_id, id nested in the payload) closes the latch',
+        changed === true && !latch.live.has('rt-10')
+      )
+    }
+    {
+      const unscopedApi = buildLatchApi('rt-focus')
+      const latch = fresh()
+
+      unscopedApi.applyTurnEvent({ type: 'message.start' }, latch)
+
+      const opened = latch.live.has('rt-focus')
+      const closed = unscopedApi.applyTurnEvent({ type: 'message.complete' }, latch) === true && !latch.live.has('rt-focus')
+
+      check('an unscoped stream frame falls back to the focused runtime (open and close)', opened && closed)
+
+      const noneApi = buildLatchApi('')
+      const none = fresh()
+
+      noneApi.applyTurnEvent({ type: 'message.start' }, none)
+      noneApi.applyTurnEvent({ type: 'message.complete' }, none)
+
+      check('an unscoped frame with no focused runtime is dropped, not thrown on', none.live.size === 0)
+    }
+    {
+      const latch = fresh()
+
+      latchApi.applyTurnEvent({ type: 'approval.request', session_id: 'rt-11' }, latch)
+      const settled = latchApi.applyTurnEvent({ type: 'approval.settled', session_id: 'rt-11' }, latch)
+
+      latchApi.applyTurnEvent({ type: 'clarify.request', session_id: 'rt-12' }, latch)
+      const cancelled = latchApi.applyTurnEvent({ type: 'request.cancel', session_id: 'rt-12' }, latch)
+
+      latchApi.applyTurnEvent({ type: 'message.start', session_id: 'rt-13' }, latch)
+      const errored = latchApi.applyTurnEvent({ type: 'error', session_id: 'rt-13', payload: { message: 'boom' } }, latch)
+
+      check(
+        'a settled wait, a cancelled request and an error frame close the latch',
+        settled === true && cancelled === true && errored === true && latch.live.size === 0
+      )
+    }
+    {
+      const latch = fresh()
+      const start = 1_000_000
+      const busy = { focusedStored: '', focusedBusy: false, busyByRuntime: { 'rt-14': true } }
+
+      latchApi.applyTurnEvent({ type: 'tool.start', session_id: 'rt-14' }, latch, start)
+
+      let t = start
+      let closedAt = 0
+
+      for (let i = 0; i < 8; i += 1) {
+        t += latchApi.IDLE_CLOSE_MS + 1
+
+        if (latchApi.expireIdleTurns(latch, busy, t) === true && !closedAt) {
+          closedAt = i + 1
+        }
+      }
+
+      check(
+        'the busy spare is bounded by BUSY_SPARE_MS, then the latch closes even while core reports busy',
+        latchApi.BUSY_SPARE_MS === 3 * latchApi.IDLE_CLOSE_MS &&
+          closedAt === 4 &&
+          !latch.live.has('rt-14') &&
+          !latch.spared.has('rt-14')
+      )
+    }
   }
+  check(
+    'the latch reads the row attribute core actually stamps (data-working="true") and subscribes the close frames',
+    source.includes(`unit.querySelector('[data-working="true"]')`) &&
+      source.includes('group.querySelector(`[${LIVE_ATTR}="true"], [data-working="true"]`)') &&
+      source.includes('...CLOSE_EVENT_TYPES')
+  )
   check(
     'live mark CSS hides the idle dot and paints a spinning arc + label only on data-stk-live rows',
     css.includes(".portal-session-item[data-stk-live='true'] .portal-session-row [data-slot='session-status']::after") &&

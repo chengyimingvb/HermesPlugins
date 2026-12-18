@@ -67,6 +67,16 @@ const pokeCodingBar = () => {
 }
 
 const normPath = (p) => String(p || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+// The longest entry of `paths` that equals or is an ancestor of `at` (normPath-compared), '' if none.
+const longestPath = (paths, at) => {
+  const target = normPath(at)
+  let match = ''
+  for (const raw of paths) {
+    const path = normPath(raw)
+    if (path && (target === path || target.startsWith(path + '/')) && path.length > match.length) match = path
+  }
+  return match
+}
 
 // The backend hashes its own porcelain output into `sig`: the whole status in one short
 // string. Unchanged means the pane would draw exactly the same rows, so the state update
@@ -298,6 +308,12 @@ const MESSAGES = {
       emptyRepo: '(空仓库)'
     },
     git: { noRepo: '未找到仓库', clean: '工作区干净', noGit: '无 Git 仓库', unreadable: '无法读取仓库状态' },
+    project: {
+      pick: '选择项目',
+      follow: '跟随对话',
+      empty: '暂无项目',
+      title: '切换 Git 项目（切对话后自动跟随该对话的项目）'
+    },
     chip: {
       label: 'Git',
       open: '打开 Git 面板',
@@ -446,6 +462,12 @@ const MESSAGES = {
     },
     git: { noRepo: 'No repository found', clean: 'Working tree clean', noGit: 'No git repository',
            unreadable: 'Cannot read the repo status' },
+    project: {
+      pick: 'Pick a project',
+      follow: 'Follow the chat',
+      empty: 'No project yet',
+      title: 'Switch the Git project (a conversation switch follows that chat again)'
+    },
     chip: {
       label: 'Git',
       open: 'Open the Git pane',
@@ -1594,6 +1616,12 @@ function GitPane() {
   const storedSessionId = useValue(host.state.focusedStoredSessionId)
   const sessionKey = sessionId || storedSessionId || ''
   const cwdCache = useRef(new Map())
+  // 项目下拉：/projects 的项目表 + 后端判定的 `base` 所属项目（projectOwner）；
+  // manual 是手选项目 {id, name, path}（null = 跟随对话），切对话由 mount effect 清空。
+  const [projects, setProjects] = useState([])
+  const [projectOwner, setProjectOwner] = useState('')
+  const [manual, setManual] = useState(null)
+  const lastSession = useRef(sessionKey)
   const [repos, setRepos] = useState([])
   const [repo, setRepo] = useState('')
   const [status, setStatus] = useState(null)
@@ -1740,10 +1768,8 @@ function GitPane() {
         }
       }
       setRepos(found)
-      const lower = target.replace(/\\/g, '/').toLowerCase()
-      const owner = found
-        .filter((r) => r.path.toLowerCase() === lower || lower.startsWith(r.path.toLowerCase() + '/'))
-        .sort((a, b) => b.path.length - a.path.length)[0]
+      const ownerKey = longestPath(found.map((r) => r.path), target)
+      const owner = ownerKey ? found.find((r) => normPath(r.path) === ownerKey) : null
       const pick = owner || found.find((r) => r.kind === 'main') || found[0]
       setRepo(pick ? pick.path : '')
       if (pick) await refresh(pick.path, target, true)
@@ -1754,6 +1780,25 @@ function GitPane() {
     }
   }, [prefs.scanDepth, refresh])
 
+  // Hermes projects (name + folders) for the picker — read when the workspace moves and each
+  // time the menu opens, so a project created elsewhere appears without a pane reload. The
+  // workspace read also asks which live project owns it; the menu-open read skips that.
+  const loadProjects = useCallback(async (at) => {
+    try {
+      const data = await api(at ? `/projects?path=${enc(at)}` : '/projects')
+      setProjects(data.projects)
+      if (at !== undefined) setProjectOwner(data.active_id || '')
+    } catch (err) {
+      console.warn('[git-ops] projects', err.message)
+    }
+  }, [])
+  useEffect(() => { void loadProjects(base) }, [loadProjects, base])
+
+  // 手选项目只改本面板作用的目录，不动对话本身的 workspace（切对话的清空见 mount effect）。
+  const pickProject = useCallback((project) => {
+    setManual(project && project.path ? { id: project.id, name: project.name, path: project.path } : null)
+  }, [])
+
   // The workspace this pane has already loaded. A ref, not `repos.length`: switching workspace
   // clears `repos` and moves `base` in the same commit, so a guard on either re-ran this effect
   // for the tree it had just started scanning — a second /repos round plus its /status.
@@ -1761,8 +1806,17 @@ function GitPane() {
   useEffect(() => {
     let cancelled = false
     void (async () => {
+      // 切对话即放弃手选项目，重新跟随这次对话的 workspace（setManual 触发本 effect 再跑）。
+      if (lastSession.current !== sessionKey) {
+        lastSession.current = sessionKey
+        if (manual) {
+          setManual(null)
+          return
+        }
+      }
       let target = cwd
-      if (sessionKey) {
+      if (manual) target = manual.path
+      else if (sessionKey) {
         const cached = cwdCache.current.get(sessionKey)
         if (cached) target = cached
         else if (sessionId) {
@@ -1798,7 +1852,7 @@ function GitPane() {
       if (target) await scan(target)
     })()
     return () => { cancelled = true }
-  }, [cwd, sessionKey, sessionId, scan])
+  }, [cwd, sessionKey, sessionId, scan, manual])
 
   const loadFiles = useCallback(async (target) => {
     if (!target) return
@@ -2147,6 +2201,12 @@ function GitPane() {
     })
   }, [fileList, debTerm, debSuffix])
 
+  // 下拉显示的当前项目：手选优先；否则是后端按 Hermes 自己的归属规则判定的 projectOwner。
+  const activeProject = useMemo(() => {
+    if (manual) return projects.find((p) => p.id === manual.id) || manual
+    return projects.find((p) => p.id === projectOwner) || null
+  }, [manual, projects, projectOwner])
+
   return jsxs('div', {
     className: 'flex h-full flex-col gap-2 overflow-hidden p-3 text-sm',
     children: [
@@ -2224,6 +2284,15 @@ function GitPane() {
       }),
         // Hairline dividing the File module (search) from the Git module below.
         jsx('div', { className: 'h-px shrink-0', style: { background: 'var(--ui-stroke-secondary)' } }),
+      // 项目下拉：切到别的 Hermes 项目只改本面板作用的目录，不动对话；切对话后自动跟随。
+      jsx(ProjectMenu, {
+        projects,
+        active: activeProject,
+        onPick: pickProject,
+        onOpen: loadProjects,
+        disabled: Boolean(busy) || Boolean(pending),
+        t
+      }),
       jsx('div', {
         className: 'max-h-28 shrink-0 overflow-auto rounded border',
         style: { ...STROKE, background: 'var(--ui-bg-tertiary)' },
@@ -2416,6 +2485,64 @@ function GitPane() {
             ]
           })
         })
+      })
+    ]
+  })
+}
+
+// Pane-top project picker: the Hermes projects GET /projects returns (name + folders). Picking
+// one switches the directory this pane acts on without touching the chat's workspace; a
+// conversation switch drops the pick and follows that chat's project again (the mount effect).
+function ProjectMenu({ projects, active, onPick, onOpen, disabled, t }) {
+  const label = active ? active.name : t('project.pick')
+  return jsxs(DropdownMenu, {
+    onOpenChange: (next) => { if (next) void onOpen() },
+    children: [
+      jsx(DropdownMenuTrigger, {
+        asChild: true,
+        children: jsx(Button, {
+          size: 'sm', variant: 'secondary',
+          className: 'w-full min-w-0 justify-between',
+          disabled: Boolean(disabled),
+          title: active && active.path ? active.path : t('project.title'),
+          children: [
+            jsx(Codicon, { name: 'project', size: '0.75rem', className: 'shrink-0' }),
+            jsx('span', { className: 'min-w-0 flex-1 truncate text-left', children: label }),
+            jsx(Codicon, { name: 'chevron-down', size: '0.7rem', className: 'shrink-0' })
+          ]
+        })
+      }),
+      jsx(DropdownMenuContent, {
+        align: 'start',
+        className: 'min-w-44 max-h-72 overflow-auto',
+        children: [
+          jsxs(DropdownMenuItem, {
+            onSelect: () => onPick(null),
+            children: [
+              jsx('span', { className: 'flex-1 truncate', children: t('project.follow') }),
+              !active
+                ? jsx(Codicon, { name: 'check', size: '0.75rem', className: 'text-(--ui-text-tertiary)' })
+                : null
+            ]
+          }),
+          ...projects.map((p) => {
+            const on = Boolean(active && active.id === p.id)
+            return jsxs(DropdownMenuItem, {
+              disabled: !p.path,
+              onSelect: () => onPick(p),
+              title: p.path,
+              children: [
+                jsx('span', { className: 'min-w-0 flex-1 truncate', children: p.name }),
+                on
+                  ? jsx(Codicon, { name: 'check', size: '0.75rem', className: 'text-(--ui-text-tertiary)' })
+                  : null
+              ]
+            }, p.id)
+          }),
+          projects.length
+            ? null
+            : jsx(DropdownMenuItem, { disabled: true, children: t('project.empty') })
+        ]
       })
     ]
   })

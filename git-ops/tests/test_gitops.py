@@ -2037,7 +2037,7 @@ class GitOpsTests(unittest.TestCase):
         import json
         import re
         yaml_text = (PLUGIN_DIR / "plugin.yaml").read_text(encoding="utf-8")
-        version = re.findall(r"^version:\s*(\S+)\s*$", yaml_text, re.M)[0]
+        version = re.findall(r"""^version:\s*["']?([^"'\s#]+)""", yaml_text, re.M)[0]
         manifest = json.loads(
             (PLUGIN_DIR / "dashboard" / "manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["version"], version)
