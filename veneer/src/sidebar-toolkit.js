@@ -657,7 +657,7 @@ const PROJECT_ROW_SELECTOR = '.portal-project-row'
 const PROJECT_GROUP_SELECTOR = '[data-slot="portal-project-group"]'
 
 /** Chats nodes already on screen (no entrance tween on load or hot reload). */
-const knownProjectChats = new WeakSet()
+let knownProjectChats = new WeakSet()
 /** Last open state reported by each project row: key → `aria-expanded === true`. */
 const projectOpenStates = new Map()
 /** In-flight project tweens: `{ chats, animation }`, cancelled on dispose. */
@@ -1022,6 +1022,18 @@ function nextIdleDeadline(latch) {
  * NOT a source of its own — it can outlive its turn when the close frame was
  * lost, and painting off it kept an ended conversation 处理中 with no expiry
  * path; the latch (with its bounded busy spare) is the one clock.
+ *
+ * The focused busy claim only counts while core's focus has SETTLED: selecting
+ * another chat moves `focusedStoredSessionId` first and `focusedSessionId` (the
+ * runtime) only after the resume resolves, so for that gap `focusedStored` is
+ * the new chat while `focusedBusy` still describes the PREVIOUS, running one.
+ * The claim belongs to this stored id only when the focused runtime IS this
+ * session (its own id, or a runtime an event's `stored_session_id` mapped to it).
+ *
+ * The runtime↔stored mapping has ONE source: `eventStoredId` in applyTurnEvent
+ * (session.info carries `stored_session_id`). Learning it from the focused atom
+ * pair wrote the stale runtime onto the newly selected chat on every switch
+ * away from a running turn, and the latch then painted that idle row as live.
  */
 function storedTurnLive(storedId, latch, core) {
   if (!storedId || !latch) {
@@ -1029,7 +1041,15 @@ function storedTurnLive(storedId, latch, core) {
   }
 
   if (core && core.focusedStored === storedId && core.focusedBusy) {
-    return true
+    const runtime = core.focusedRuntime || ''
+
+    if (
+      !runtime ||
+      runtime === storedId ||
+      (latch.storedByRuntime && latch.storedByRuntime.get(runtime) === storedId)
+    ) {
+      return true
+    }
   }
 
   for (const runtime of latch.live.keys()) {
@@ -1041,26 +1061,13 @@ function storedTurnLive(storedId, latch, core) {
   return false
 }
 
-/** The focused runtime↔stored pair is a mapping source when no event carried one. */
-function rememberFocusedPair() {
-  const state = host && host.state
-  const read = atom => (atom && typeof atom.get === 'function' ? atom.get() : '')
-  const runtime = read(state && state.focusedSessionId)
-  const stored = read(state && state.focusedStoredSessionId)
-
-  if (runtime && stored && turnLatch.storedByRuntime.get(runtime) !== stored) {
-    turnLatch.storedByRuntime.set(runtime, stored)
-  }
-}
-
 function coreTurnSnapshot() {
-  rememberFocusedPair()
-
   const state = host && host.state
   const read = atom => (atom && typeof atom.get === 'function' ? atom.get() : undefined)
 
   return {
     focusedStored: String(read(state && state.focusedStoredSessionId) || ''),
+    focusedRuntime: String(read(state && state.focusedSessionId) || ''),
     focusedBusy: Boolean(read(state && state.busy)),
     busyByRuntime: read(state && state.busyBySession) || null
   }
@@ -1370,6 +1377,9 @@ function sweep() {
   expireIdleTurns(turnLatch, coreTurnSnapshot())
 
   const prefs = $prefs.get()
+  // Keyed by agent + project name; pruned to what the sidebar currently shows so a
+  // renamed/removed project does not leave its last aria-expanded entry forever.
+  const seenProjects = new Set()
 
   for (const sidebar of document.querySelectorAll('.portal-sidebar')) {
     const blocked = searchActive(sidebar)
@@ -1402,6 +1412,7 @@ function sweep() {
       const key = group ? groupKey(group) : ''
 
       if (key) {
+        seenProjects.add(key)
         projectOpenStates.set(key, row.getAttribute('aria-expanded') === 'true')
       }
     }
@@ -1409,6 +1420,12 @@ function sweep() {
     sweepLiveMarks(sidebar)
     sweepAgentArcs(sidebar, prefs)
     retargetClipAnimations(sidebar, prefs)
+  }
+
+  for (const key of [...projectOpenStates.keys()]) {
+    if (!seenProjects.has(key)) {
+      projectOpenStates.delete(key)
+    }
   }
 
   armIdleRecheck()
@@ -1609,7 +1626,10 @@ export default {
     const unsubscribe = $prefs.subscribe(() => sweep())
 
     const observer = new MutationObserver(records => {
-      const foreign = records.filter(record => isForeignRecord(record) && touchesSidebar(record))
+      // touchesSidebar first: a transcript mutation (streaming writes tens a second) is
+      // rejected by one ancestor check + a leaf guard, never reaching isForeignRecord's
+      // own closest walks and node-array spread. Both tests are pure, so the order is free.
+      const foreign = records.filter(record => touchesSidebar(record) && isForeignRecord(record))
 
       if (foreign.length === 0) {
         return
@@ -1879,6 +1899,9 @@ export default {
 
         projectMotions.clear()
         collapsingProjects = new WeakMap()
+        knownProjectChats = new WeakSet()
+        projectOpenStates.clear()
+        expandedProjects.clear()
 
         for (const box of document.querySelectorAll(MORE_SELECTOR)) {
           box.remove()
@@ -1907,7 +1930,12 @@ function touchesSidebar(record) {
       continue
     }
 
-    if (node.matches('.portal-sidebar') || (node.querySelector && node.querySelector('.portal-sidebar'))) {
+    if (node.matches('.portal-sidebar')) {
+      return true
+    }
+
+    // A leaf cannot contain the sidebar: only a subtree with children pays the query.
+    if (node.childElementCount !== 0 && node.querySelector('.portal-sidebar')) {
       return true
     }
   }

@@ -2729,6 +2729,76 @@ function sidebarToolkitChecks() {
           latchApi.storedTurnLive('stored-4', latch, { focusedStored: 'stored-4', focusedBusy: false, busyByRuntime: null }) === false
       )
     }
+    {
+      // Switching away from a RUNNING chat: core moves focusedStoredSessionId
+      // first and the runtime id only once the resume resolves, so one sweep
+      // sees the NEW chat as focused while focusedBusy still describes the OLD,
+      // running one. The old focused-pair heuristic wrote
+      // storedByRuntime[oldRuntime] = newChat and painted the idle row live
+      // until the old turn ended.
+      const latch = fresh()
+
+      latch.live.set('A', 1)
+
+      const running = { focusedStored: 'A', focusedRuntime: 'A', focusedBusy: true, busyByRuntime: { A: true, B: false } }
+
+      check('a running chat shows live on its own row', latchApi.storedTurnLive('A', latch, running) === true)
+
+      const gap = { focusedStored: 'B', focusedRuntime: 'A', focusedBusy: true, busyByRuntime: { A: true, B: false } }
+
+      check(
+        'the focus-switch gap does not light the newly selected idle chat',
+        latchApi.storedTurnLive('B', latch, gap) === false && latchApi.storedTurnLive('A', latch, gap) === true
+      )
+
+      const settled = { focusedStored: 'B', focusedRuntime: 'B', focusedBusy: false, busyByRuntime: { A: true, B: false } }
+
+      check(
+        'after the resume settles the idle chat stays dark while the old turn runs',
+        latchApi.storedTurnLive('B', latch, settled) === false && latchApi.storedTurnLive('A', latch, settled) === true
+      )
+
+      // The runtime id must not be mapped onto the stored id by the focused
+      // atom pair alone: the mapping comes only from an event's stored_session_id.
+      const pairState = { focused: 'A', stored: 'B', busy: true, busyByRuntime: { A: true, B: false } }
+      const pairApi = new Function(
+        'host',
+        `${latchBlock}\nreturn { coreTurnSnapshot, storedTurnLive, turnLatch }`
+      )({
+        state: {
+          focusedSessionId: { get: () => pairState.focused },
+          focusedStoredSessionId: { get: () => pairState.stored },
+          busy: { get: () => pairState.busy },
+          busyBySession: { get: () => pairState.busyByRuntime }
+        }
+      })
+
+      pairApi.turnLatch.live.set('A', 1)
+
+      const snapshot = pairApi.coreTurnSnapshot()
+
+      check(
+        'coreTurnSnapshot carries the focused runtime and the mismatched pair never writes storedByRuntime',
+        snapshot.focusedRuntime === 'A' &&
+          snapshot.focusedStored === 'B' &&
+          pairApi.turnLatch.storedByRuntime.size === 0 &&
+          pairApi.storedTurnLive('B', pairApi.turnLatch, snapshot) === false &&
+          pairApi.storedTurnLive('A', pairApi.turnLatch, snapshot) === true
+      )
+
+      pairApi.turnLatch.storedByRuntime.set('rt-9', 'stored-9')
+      pairApi.turnLatch.live.set('rt-9', 1)
+
+      check(
+        'an event-mapped runtime still lights its own stored row',
+        pairApi.storedTurnLive('stored-9', pairApi.turnLatch, {
+          focusedStored: 'stored-9',
+          focusedRuntime: 'rt-9',
+          focusedBusy: true,
+          busyByRuntime: { 'rt-9': true }
+        }) === true
+      )
+    }
     check(
       'activity events omit message.complete / session.reclaimed / gateway.ready (they are close signals)',
       !latchApi.TURN_ACTIVITY_EVENTS.includes('message.complete') &&
@@ -4266,6 +4336,30 @@ function veneerChecks() {
   scope.storage.set('prefs', { accentStrength: 7 })
   check('saving writes the namespaced veneer key, not the legacy key', storageData['layout.prefs']?.accentStrength === 7)
   check('the namespaced read wins over the legacy fallback afterwards', scope.storage.get('prefs', {}).accentStrength === 7)
+
+  // Cleanup bookkeeping: a fired timeout must drop its entry off the module list, or
+  // streaming's ~6 timers/s grew one array of dead closures for the whole session.
+  const pendingTimers = new Map()
+  let timerSeq = 0
+  const timerCtx = {
+    storage: ctx.storage,
+    onDispose: () => {},
+    setTimeout: (fn) => {
+      const id = ++timerSeq
+      pendingTimers.set(id, fn)
+      return () => { pendingTimers.delete(id) }
+    }
+  }
+  const timerOffs = []
+  const timerScope = makeScope(timerCtx, 'layout', 'bubble-layout', timerOffs)
+  timerScope.setTimeout(() => {}, 10)
+  check('a pending timeout is tracked on the module list', timerOffs.length === 1, String(timerOffs.length))
+  pendingTimers.get(1)()
+  check('a fired timeout leaves no dead cleanup behind', timerOffs.length === 0, String(timerOffs.length))
+  timerScope.setTimeout(() => {}, 10)
+  const cancel = timerScope.setTimeout(() => {}, 10)
+  cancel()
+  check('a cancelled timeout drops its own entry too', timerOffs.length === 1, String(timerOffs.length))
   delete globalThis.window
 }
 

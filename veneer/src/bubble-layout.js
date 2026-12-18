@@ -450,7 +450,8 @@ function stampNewest(root, previous, animate) {
  */
 const carriesGroup = node =>
   node.nodeType === 1 &&
-  (node.getAttribute('data-slot') === 'aui_message-group' || Boolean(node.querySelector(GROUP_SLOT)))
+  (node.getAttribute('data-slot') === 'aui_message-group' ||
+    (node.childElementCount !== 0 && Boolean(node.querySelector(GROUP_SLOT))))
 
 /** Drop the stamp from a node or any descendant leaving the document. */
 function stripStampsIn(node) {
@@ -460,6 +461,10 @@ function stripStampsIn(node) {
 
   if (node.getAttribute(NEWEST_ATTR) !== null) {
     node.removeAttribute(NEWEST_ATTR)
+  }
+
+  if (node.childElementCount === 0) {
+    return
   }
 
   for (const el of node.querySelectorAll(`[${NEWEST_ATTR}]`)) {

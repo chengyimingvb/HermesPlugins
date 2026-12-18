@@ -505,6 +505,7 @@ export default {
     let line = null
     let tickArmed = false
     let repaintPending = false
+    let lastFoldSweep = 0
     let turnStartedAt = 0
 
     if (typeof document !== 'undefined') {
@@ -799,6 +800,27 @@ export default {
         return false
       })
 
+    /** Did this batch add or remove an ELEMENT? Streaming token deltas only swap text
+     *  nodes (nodeType 3), which never move the anchor: repainting for those ran a whole
+     *  layout pass 5×/s exactly while the stream was rendering. A structural mutation
+     *  (a new paragraph, tool row, content block) still schedules the debounced repaint. */
+    const structuresChanged = records =>
+      records.some(record => {
+        for (const node of record.addedNodes) {
+          if (node.nodeType === 1) {
+            return true
+          }
+        }
+
+        for (const node of record.removedNodes) {
+          if (node.nodeType === 1) {
+            return true
+          }
+        }
+
+        return false
+      })
+
     const paneStates = new Map()
 
     const anyPaneLive = () => $turn.get() || paneStates.size > 0
@@ -1012,7 +1034,14 @@ export default {
         return
       }
 
-      collapseOpenWorkFolds()
+      // A stored-open fold only needs closing after a turn settles or a transcript
+      // renders; the whole-document query was paid on every 200ms repaint of a stream.
+      const at = Date.now()
+
+      if (at - lastFoldSweep >= 1000) {
+        lastFoldSweep = at
+        collapseOpenWorkFolds()
+      }
 
       const focusThread = focusedThread()
 
@@ -1116,7 +1145,9 @@ export default {
               return
             }
 
-            scheduleRepaint()
+            if (structuresChanged(records)) {
+              scheduleRepaint()
+            }
           })
         : null
 

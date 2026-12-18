@@ -496,6 +496,51 @@ def test_enable_python_home_override():
                 sys.modules[name] = module
 
 
+def test_atomic_swap_stale_symlinks_and_device_names():
+    print("\n[atomic swap / symlink skip / device names]")
+    base, root, active, src, _ = sandbox()
+    try:
+        add_plugin(src, "zeta", desktop=True, python=True)
+        write(root / "desktop-plugins" / "zeta" / "stale.js", "OLD\n")
+        write(active / "plugins" / "zeta" / "stale.py", "OLD\n")
+        outside = base / "outside-secret.txt"
+        write(outside, "TOPSECRET\n")
+        link = src / "zeta" / "desktop" / "leak.js"
+        linked = False
+        try:
+            os.symlink(outside, link)
+            linked = True
+        except (OSError, NotImplementedError):
+            pass
+        original = with_homes(root, active, lambda names: {"enabled": list(names), "failed": [], "gateway_reloaded": False})
+        try:
+            res = api.import_directory({"directory": str(src)})
+        finally:
+            restore(*original)
+        check("route ok envelope", res.get("ok") is True, str(res))
+        check("stale desktop file removed by the swap", not (root / "desktop-plugins" / "zeta" / "stale.js").exists())
+        check("stale python file removed by the swap", not (active / "plugins" / "zeta" / "stale.py").exists())
+        check("new desktop file in place", (root / "desktop-plugins" / "zeta" / "plugin.js").is_file())
+        if linked:
+            check("symlinked source file is not copied", not (root / "desktop-plugins" / "zeta" / "leak.js").exists())
+            blobs = "".join(p.read_text(encoding="utf-8", errors="replace")
+                            for p in (root / "desktop-plugins" / "zeta").rglob("*") if p.is_file())
+            check("symlink bytes never reach the target tree", "TOPSECRET" not in blobs)
+        leftovers = [p.name for parent in (root / "desktop-plugins", active / "plugins")
+                     for p in parent.iterdir() if ".staging-" in p.name or ".backup-" in p.name]
+        check("no staging/backup directories left behind", leftovers == [], str(leftovers))
+        rejected = []
+        for bad in ("CON.txt", "nul.log", "aux", "prn.1", "com1.txt", "tail."):
+            try:
+                api._valid_name(bad)
+            except ValueError:
+                rejected.append(bad)
+        check("Windows device names (any extension) and trailing dots are rejected",
+              rejected == ["CON.txt", "nul.log", "aux", "prn.1", "com1.txt", "tail."], str(rejected))
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
 def main() -> int:
     test_both_halves_and_overwrite()
     test_js_only_plugin()
@@ -509,6 +554,7 @@ def main() -> int:
     test_multi_profile_import_targets_checked_only()
     test_profile_argument_validation()
     test_enable_python_home_override()
+    test_atomic_swap_stale_symlinks_and_device_names()
     print(f"\n{'FAILED: ' + str(failures) if failures else 'ALL PASS'}")
     return 1 if failures else 0
 

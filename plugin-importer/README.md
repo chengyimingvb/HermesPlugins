@@ -45,5 +45,5 @@ hermes plugins validate ./plugin-importer
 
 - 桌面半边是全局的（所有 profile 共用 `desktop-plugins`），profile 多选只管 Python 半边。
 - 只识别 `plugin.yaml` 原生清单；Agent Plugins 的 `plugin.json` 便携包不在范围内。
-- 不删除目标里多出来的旧文件（只覆盖同名文件）。
+- 目标目录整目录原子替换（先在同级暂存目录复制，再两次改名换入）：源里已删除的文件不会残留；同名覆盖。复制失败时旧目录保持原样。不跟随符号链接，链接文件会被跳过。
 - Python 半边首次加载到运行中的网关依赖网关响应重载；若未响应，结果会提示重启网关后生效。

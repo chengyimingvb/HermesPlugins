@@ -418,6 +418,7 @@ const MESSAGES = {
       clear: '清空',
       clearTip: '清空操作日志',
       steps: (n) => `${n} 步`,
+      showAll: (n) => `显示全部 ${n} 步`,
       submodules: (total, branch, attention) => `子模块 ${total} 个`
         + (branch ? `，跳过 ${branch} 个（在分支上）` : '')
         + (attention ? `，待处理 ${attention} 个` : ''),
@@ -570,6 +571,7 @@ const MESSAGES = {
       clear: 'Clear',
       clearTip: 'Clear the operation log',
       steps: (n) => `${n} step(s)`,
+      showAll: (n) => `Show all ${n} step(s)`,
       submodules: (total, branch, attention) => `${total} submodule(s)`
         + (branch ? `, ${branch} left on a branch` : '')
         + (attention ? `, ${attention} need attention` : ''),
@@ -1187,7 +1189,19 @@ function LogStep({ step, top }) {
 // One mutation: its verdict line, the submodule summary when the backend sent one, then
 // each git call. The repo is the work tree the call acted on — a commit steps into a
 // submodule, so one action can produce groups for two repos.
+// A group can carry up to TRACE_LIMIT (200) steps: a batch pull runs hundreds of git
+// commands, and rendering all of them on every log append janked the drawer. The newest
+// LOG_STEP_CAP rows paint first; the full list is one click away.
+const LOG_STEP_CAP = 40
+
 function LogGroup({ group, label, stepsText }) {
+  const t = usePluginI18n(ID)
+  const [allSteps, setAllSteps] = useState(false)
+  // One junk entry from a future backend must not blank the whole pane: coerce it to a
+  // command-shaped row instead of reading `.cmd` off a string.
+  const steps = group.steps.map((step) => (step && typeof step === 'object' ? step : { cmd: String(step) }))
+  const hidden = allSteps ? 0 : Math.max(0, steps.length - LOG_STEP_CAP)
+  const shown = hidden ? steps.slice(hidden) : steps
   return jsxs('div', { className: 'pb-1', children: [
     jsxs('div', { className: 'flex items-center gap-2 px-1 py-0.5 text-xs', children: [
       jsx('span', { className: 'shrink-0 font-medium', children: label }),
@@ -1203,11 +1217,16 @@ function LogGroup({ group, label, stepsText }) {
       ? jsx('div', { className: 'px-1 text-xs', style: { color: 'var(--ui-red)' }, children: group.error })
       : null,
     group.note ? jsx('div', { className: 'px-1 text-xs', style: MUTED, children: group.note }) : null,
-    // One junk entry from a future backend must not blank the whole pane: coerce it to a
-    // command-shaped row instead of reading `.cmd` off a string.
-    ...group.steps
-      .map((step) => (step && typeof step === 'object' ? step : { cmd: String(step) }))
-      .map((step, i) => jsx(LogStep, { step, top: i > 0 }, `${group.id}:${i}`))
+    hidden
+      ? jsx('button', {
+          type: 'button',
+          onClick: () => setAllSteps(true),
+          className: 'px-1 py-0.5 text-xs hover:bg-(--ui-row-hover-background)',
+          style: MUTED,
+          children: t('log.showAll', steps.length)
+        })
+      : null,
+    ...shown.map((step, i) => jsx(LogStep, { step, top: hidden ? true : i > 0 }, `${group.id}:${hidden + i}`))
   ]})
 }
 

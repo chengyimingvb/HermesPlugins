@@ -26,6 +26,7 @@ import logging
 import os
 import re
 import shutil
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -35,7 +36,7 @@ router = APIRouter()
 logger = logging.getLogger(__name__)
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
-_WINDOWS_DEVICE = re.compile(r"^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|CLOCK\$|COM[0-9¹²³]|LPT[0-9¹²³])$", re.IGNORECASE)
+_WINDOWS_DEVICE = re.compile(r"^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|CLOCK\$|COM[0-9¹²³]|LPT[0-9¹²³])(?:\..*)?$", re.IGNORECASE)
 _SKIP_DIRS = frozenset({"tests", "__pycache__", "node_modules", ".git", ".venv", ".mypy_cache", ".pytest_cache"})
 _MARKER = ".hermes-package.json"
 
@@ -114,7 +115,8 @@ def _pop_home(token) -> None:
 
 def _valid_name(raw: object) -> str:
     name = str(raw or "").strip()
-    if not name or not _NAME_RE.fullmatch(name) or name.upper() in ("CON", "PRN", "AUX", "NUL") or _WINDOWS_DEVICE.match(name):
+    if (not name or not _NAME_RE.fullmatch(name) or name.endswith(".")
+            or name.upper() in ("CON", "PRN", "AUX", "NUL") or _WINDOWS_DEVICE.match(name)):
         raise ValueError(f"无效的插件名: {raw!r}")
     return name
 
@@ -139,34 +141,89 @@ def _within(path: Path, top: Path) -> bool:
         return False
 
 
-def _copy_files(src: Path, dst: Path, *, skip: frozenset[str] = frozenset()) -> list[str]:
-    """把 ``src`` 目录下的文件复制到 ``dst``，同名覆盖；返回实际改写的相对路径。"""
-    written: list[str] = []
-    for dirpath, dirnames, filenames in os.walk(src):
-        dirnames[:] = sorted(d for d in dirnames if d not in skip)
+def _collect_files(src: Path, skip: frozenset[str]) -> list[tuple[str, Path]]:
+    """Relative posix path + absolute path for every regular file under ``src``.
+
+    Symlinks are never followed: an imported directory is untrusted input, and a link
+    pointing outside it would otherwise carry that file's bytes into the target.
+    """
+    found: list[tuple[str, Path]] = []
+    for dirpath, dirnames, filenames in os.walk(src, followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames
+                             if d not in skip and not (Path(dirpath) / d).is_symlink())
         base = Path(dirpath)
         rel = base.relative_to(src)
-        (dst / rel).mkdir(parents=True, exist_ok=True)
         for fname in sorted(filenames):
             source = base / fname
+            if source.is_symlink():
+                logger.warning("skip symlink %s", source)
+                continue
             if not source.is_file():
                 continue
-            target = dst / rel / fname
-            try:
-                data = source.read_bytes()
-            except OSError as exc:
-                logger.warning("skip unreadable %s: %s", source, exc)
-                continue
-            if target.is_file():
-                try:
-                    if target.read_bytes() == data:
-                        continue
-                except OSError:
-                    pass
+            found.append(((rel / fname).as_posix(), source))
+    return found
+
+
+def _sync_dir(src: Path, dst: Path, *, skip: frozenset[str] = frozenset(),
+              preserve: tuple[str, ...] = ()) -> list[str]:
+    """Make ``dst`` the exact contents of ``src`` with a staged swap; return the changed paths.
+
+    The old loop copied file over file in place: the desktop half sits under the app's
+    fs-watch, so a reload could fire while half the files were still the previous version,
+    and a mid-copy exception left a mangled plugin with no way back. Everything is copied
+    into a sibling staging directory first and swapped in with two renames; the previous
+    directory is removed only after the new one is in place. ``preserve`` names files that
+    live only in the destination (the package marker) and are carried across the swap.
+    A destination already equal to the source (same file set, same bytes) is not touched,
+    so a repeated import over the same directory triggers no reload at all.
+    """
+    files = _collect_files(src, skip)
+    wanted = {rel for rel, _ in files}
+    changed: list[str] = []
+    for rel, source in files:
+        target = dst / rel
+        try:
+            # A size mismatch is already a change; only equal-size files pay the read.
+            same = (target.is_file() and target.stat().st_size == source.stat().st_size
+                    and target.read_bytes() == source.read_bytes())
+        except OSError:
+            same = False
+        if not same:
+            changed.append(rel)
+    stale: list[str] = []
+    if dst.is_dir():
+        stale = sorted(p.relative_to(dst).as_posix() for p in dst.rglob("*")
+                       if p.is_file() and p.relative_to(dst).as_posix() not in wanted
+                       and p.relative_to(dst).as_posix() not in preserve)
+    if not changed and not stale:
+        return []
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    stage = Path(tempfile.mkdtemp(prefix=f".{dst.name}.staging-", dir=str(dst.parent)))
+    backup = stage.with_name(stage.name.replace(".staging-", ".backup-"))
+    shutil.rmtree(backup, ignore_errors=True)
+    try:
+        for rel, source in files:
+            target = stage / rel
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, target)
-            written.append((rel / fname).as_posix())
-    return written
+        for name in preserve:
+            kept = dst / name
+            if kept.is_file() and not (stage / name).exists():
+                shutil.copyfile(kept, stage / name)
+        existed = dst.exists()
+        if existed:
+            os.rename(dst, backup)
+        try:
+            os.rename(stage, dst)
+        except OSError:
+            if existed and not dst.exists():
+                os.rename(backup, dst)
+            raise
+    except BaseException:
+        shutil.rmtree(stage, ignore_errors=True)
+        raise
+    shutil.rmtree(backup, ignore_errors=True)
+    return changed + stale
 
 
 def _package_desktop_target(marker: Path, name: str, root: Path) -> Path | None:
@@ -212,7 +269,7 @@ def _import_one(src: Path, name: str, active: Path, root: Path, desktop_root: Pa
     if has_desktop:
         target = desktop_root / name
         existed = target.is_dir()
-        copied = _copy_files(src / "desktop", target)
+        copied = _sync_dir(src / "desktop", target, preserve=(_MARKER,))
         desktop_info: dict[str, Any] = {
             "copied": bool(copied),
             "existed": existed,
@@ -223,7 +280,7 @@ def _import_one(src: Path, name: str, active: Path, root: Path, desktop_root: Pa
         if marker.is_file():
             pkg_desktop = _package_desktop_target(marker, name, root)
             if pkg_desktop is not None and pkg_desktop.resolve() != (src / "desktop").resolve():
-                synced = _copy_files(src / "desktop", pkg_desktop)
+                synced = _sync_dir(src / "desktop", pkg_desktop)
                 if synced:
                     desktop_info["packageSynced"] = len(synced)
         item["desktop"] = desktop_info
@@ -241,7 +298,7 @@ def _import_one(src: Path, name: str, active: Path, root: Path, desktop_root: Pa
                 report.append({"name": label, "target": str(t), "copied": False, "files": 0,
                                "existed": existed, "inPlace": True})
                 continue
-            copied = len(_copy_files(src, t, skip=_SKIP_DIRS))
+            copied = len(_sync_dir(src, t, skip=_SKIP_DIRS))
             copied_total += copied
             report.append({"name": label, "target": str(t), "copied": copied > 0, "files": copied,
                            "existed": existed, "inPlace": False})

@@ -266,12 +266,56 @@ function readLegacyPrefs(pluginId, key) {
 }
 
 function createModuleScope(ctx, ns, legacyId, offs) {
+  // Every cleanup is tracked so disabling one module disposes exactly its own resources.
+  // The returned canceller un-registers itself too, and a one-shot timer drops its cleanup
+  // the moment it fires: streaming arms ~6 timers a second (1s tick + 200ms repaints), and
+  // a list that only ever grows is ~20k dead closures per hour of streaming.
   const remember = off => {
-    if (typeof off === 'function') {
-      offs.push(off)
+    if (typeof off !== 'function') {
+      return off
     }
 
-    return off
+    const forget = () => {
+      const at = offs.indexOf(off)
+
+      if (at !== -1) {
+        offs.splice(at, 1)
+      }
+    }
+
+    offs.push(off)
+
+    return () => {
+      forget()
+      off()
+    }
+  }
+
+  const timer = schedule => (fn, ms) => {
+    let off = null
+    const forget = () => {
+      const at = off === null ? -1 : offs.indexOf(off)
+
+      if (at !== -1) {
+        offs.splice(at, 1)
+      }
+    }
+
+    off = schedule(() => {
+      forget()
+      fn()
+    }, ms)
+
+    if (typeof off !== 'function') {
+      return off
+    }
+
+    offs.push(off)
+
+    return () => {
+      forget()
+      off()
+    }
   }
 
   const storage = {
@@ -317,7 +361,7 @@ function createModuleScope(ctx, ns, legacyId, offs) {
       }
 
       if (prop === 'setTimeout') {
-        return (fn, ms) => remember(target.setTimeout(fn, ms))
+        return timer((fn, ms) => target.setTimeout(fn, ms))
       }
 
       if (prop === 'setInterval') {
@@ -389,13 +433,17 @@ export default {
 
       active.delete(ns)
 
-      for (const off of offs.reverse()) {
+      // Snapshot: a canceller un-registers itself from `offs` when called, so iterating
+      // the live array would skip every other cleanup.
+      for (const off of [...offs].reverse()) {
         try {
           off()
         } catch (error) {
           // best-effort teardown
         }
       }
+
+      offs.length = 0
     }
 
     const startModule = ns => {
@@ -412,7 +460,7 @@ export default {
       } catch (error) {
         console.warn(`[veneer] ${ns} failed to start`, error instanceof Error ? error.message : error)
 
-        for (const off of offs.reverse()) {
+        for (const off of [...offs].reverse()) {
           try {
             off()
           } catch {
@@ -887,7 +935,8 @@ function stampNewest(root, previous, animate) {
  */
 const carriesGroup = node =>
   node.nodeType === 1 &&
-  (node.getAttribute('data-slot') === 'aui_message-group' || Boolean(node.querySelector(GROUP_SLOT)))
+  (node.getAttribute('data-slot') === 'aui_message-group' ||
+    (node.childElementCount !== 0 && Boolean(node.querySelector(GROUP_SLOT))))
 
 /** Drop the stamp from a node or any descendant leaving the document. */
 function stripStampsIn(node) {
@@ -897,6 +946,10 @@ function stripStampsIn(node) {
 
   if (node.getAttribute(NEWEST_ATTR) !== null) {
     node.removeAttribute(NEWEST_ATTR)
+  }
+
+  if (node.childElementCount === 0) {
+    return
   }
 
   for (const el of node.querySelectorAll(`[${NEWEST_ATTR}]`)) {
@@ -1666,6 +1719,7 @@ return {
     let line = null
     let tickArmed = false
     let repaintPending = false
+    let lastFoldSweep = 0
     let turnStartedAt = 0
 
     if (typeof document !== 'undefined') {
@@ -1960,6 +2014,27 @@ return {
         return false
       })
 
+    /** Did this batch add or remove an ELEMENT? Streaming token deltas only swap text
+     *  nodes (nodeType 3), which never move the anchor: repainting for those ran a whole
+     *  layout pass 5×/s exactly while the stream was rendering. A structural mutation
+     *  (a new paragraph, tool row, content block) still schedules the debounced repaint. */
+    const structuresChanged = records =>
+      records.some(record => {
+        for (const node of record.addedNodes) {
+          if (node.nodeType === 1) {
+            return true
+          }
+        }
+
+        for (const node of record.removedNodes) {
+          if (node.nodeType === 1) {
+            return true
+          }
+        }
+
+        return false
+      })
+
     const paneStates = new Map()
 
     const anyPaneLive = () => $turn.get() || paneStates.size > 0
@@ -2173,7 +2248,14 @@ return {
         return
       }
 
-      collapseOpenWorkFolds()
+      // A stored-open fold only needs closing after a turn settles or a transcript
+      // renders; the whole-document query was paid on every 200ms repaint of a stream.
+      const at = Date.now()
+
+      if (at - lastFoldSweep >= 1000) {
+        lastFoldSweep = at
+        collapseOpenWorkFolds()
+      }
 
       const focusThread = focusedThread()
 
@@ -2277,7 +2359,9 @@ return {
               return
             }
 
-            scheduleRepaint()
+            if (structuresChanged(records)) {
+              scheduleRepaint()
+            }
           })
         : null
 
@@ -3367,7 +3451,7 @@ const PROJECT_ROW_SELECTOR = '.portal-project-row'
 const PROJECT_GROUP_SELECTOR = '[data-slot="portal-project-group"]'
 
 /** Chats nodes already on screen (no entrance tween on load or hot reload). */
-const knownProjectChats = new WeakSet()
+let knownProjectChats = new WeakSet()
 /** Last open state reported by each project row: key → `aria-expanded === true`. */
 const projectOpenStates = new Map()
 /** In-flight project tweens: `{ chats, animation }`, cancelled on dispose. */
@@ -3732,6 +3816,18 @@ function nextIdleDeadline(latch) {
  * NOT a source of its own — it can outlive its turn when the close frame was
  * lost, and painting off it kept an ended conversation 处理中 with no expiry
  * path; the latch (with its bounded busy spare) is the one clock.
+ *
+ * The focused busy claim only counts while core's focus has SETTLED: selecting
+ * another chat moves `focusedStoredSessionId` first and `focusedSessionId` (the
+ * runtime) only after the resume resolves, so for that gap `focusedStored` is
+ * the new chat while `focusedBusy` still describes the PREVIOUS, running one.
+ * The claim belongs to this stored id only when the focused runtime IS this
+ * session (its own id, or a runtime an event's `stored_session_id` mapped to it).
+ *
+ * The runtime↔stored mapping has ONE source: `eventStoredId` in applyTurnEvent
+ * (session.info carries `stored_session_id`). Learning it from the focused atom
+ * pair wrote the stale runtime onto the newly selected chat on every switch
+ * away from a running turn, and the latch then painted that idle row as live.
  */
 function storedTurnLive(storedId, latch, core) {
   if (!storedId || !latch) {
@@ -3739,7 +3835,15 @@ function storedTurnLive(storedId, latch, core) {
   }
 
   if (core && core.focusedStored === storedId && core.focusedBusy) {
-    return true
+    const runtime = core.focusedRuntime || ''
+
+    if (
+      !runtime ||
+      runtime === storedId ||
+      (latch.storedByRuntime && latch.storedByRuntime.get(runtime) === storedId)
+    ) {
+      return true
+    }
   }
 
   for (const runtime of latch.live.keys()) {
@@ -3751,26 +3855,13 @@ function storedTurnLive(storedId, latch, core) {
   return false
 }
 
-/** The focused runtime↔stored pair is a mapping source when no event carried one. */
-function rememberFocusedPair() {
-  const state = host && host.state
-  const read = atom => (atom && typeof atom.get === 'function' ? atom.get() : '')
-  const runtime = read(state && state.focusedSessionId)
-  const stored = read(state && state.focusedStoredSessionId)
-
-  if (runtime && stored && turnLatch.storedByRuntime.get(runtime) !== stored) {
-    turnLatch.storedByRuntime.set(runtime, stored)
-  }
-}
-
 function coreTurnSnapshot() {
-  rememberFocusedPair()
-
   const state = host && host.state
   const read = atom => (atom && typeof atom.get === 'function' ? atom.get() : undefined)
 
   return {
     focusedStored: String(read(state && state.focusedStoredSessionId) || ''),
+    focusedRuntime: String(read(state && state.focusedSessionId) || ''),
     focusedBusy: Boolean(read(state && state.busy)),
     busyByRuntime: read(state && state.busyBySession) || null
   }
@@ -4080,6 +4171,9 @@ function sweep() {
   expireIdleTurns(turnLatch, coreTurnSnapshot())
 
   const prefs = $prefs.get()
+  // Keyed by agent + project name; pruned to what the sidebar currently shows so a
+  // renamed/removed project does not leave its last aria-expanded entry forever.
+  const seenProjects = new Set()
 
   for (const sidebar of document.querySelectorAll('.portal-sidebar')) {
     const blocked = searchActive(sidebar)
@@ -4112,6 +4206,7 @@ function sweep() {
       const key = group ? groupKey(group) : ''
 
       if (key) {
+        seenProjects.add(key)
         projectOpenStates.set(key, row.getAttribute('aria-expanded') === 'true')
       }
     }
@@ -4119,6 +4214,12 @@ function sweep() {
     sweepLiveMarks(sidebar)
     sweepAgentArcs(sidebar, prefs)
     retargetClipAnimations(sidebar, prefs)
+  }
+
+  for (const key of [...projectOpenStates.keys()]) {
+    if (!seenProjects.has(key)) {
+      projectOpenStates.delete(key)
+    }
   }
 
   armIdleRecheck()
@@ -4319,7 +4420,10 @@ return {
     const unsubscribe = $prefs.subscribe(() => sweep())
 
     const observer = new MutationObserver(records => {
-      const foreign = records.filter(record => isForeignRecord(record) && touchesSidebar(record))
+      // touchesSidebar first: a transcript mutation (streaming writes tens a second) is
+      // rejected by one ancestor check + a leaf guard, never reaching isForeignRecord's
+      // own closest walks and node-array spread. Both tests are pure, so the order is free.
+      const foreign = records.filter(record => touchesSidebar(record) && isForeignRecord(record))
 
       if (foreign.length === 0) {
         return
@@ -4589,6 +4693,9 @@ return {
 
         projectMotions.clear()
         collapsingProjects = new WeakMap()
+        knownProjectChats = new WeakSet()
+        projectOpenStates.clear()
+        expandedProjects.clear()
 
         for (const box of document.querySelectorAll(MORE_SELECTOR)) {
           box.remove()
@@ -4617,7 +4724,12 @@ function touchesSidebar(record) {
       continue
     }
 
-    if (node.matches('.portal-sidebar') || (node.querySelector && node.querySelector('.portal-sidebar'))) {
+    if (node.matches('.portal-sidebar')) {
+      return true
+    }
+
+    // A leaf cannot contain the sidebar: only a subtree with children pays the query.
+    if (node.childElementCount !== 0 && node.querySelector('.portal-sidebar')) {
       return true
     }
   }

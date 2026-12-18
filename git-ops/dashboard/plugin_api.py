@@ -14,6 +14,7 @@ import logging
 import os
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -46,9 +47,21 @@ def _load_module(name: str, path: Path):
         if cached and cached[0] == stamp:
             return cached[1]
         spec = importlib.util.spec_from_file_location(name, path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"cannot load {name} from {path}")
         module = importlib.util.module_from_spec(spec)
+        previous = sys.modules.get(name)
         sys.modules[name] = module
-        spec.loader.exec_module(module)
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            # A half-executed module must not stay installed under the name (later calls
+            # would `sys.modules[name]` hit a husk whose classes and globals are missing).
+            if previous is not None:
+                sys.modules[name] = previous
+            else:
+                sys.modules.pop(name, None)
+            raise
         _MODULE_CACHE[key] = (stamp, module)
         return module
 
@@ -82,9 +95,11 @@ def _envelope(fn, *args, _core=None, **kwargs) -> dict[str, Any]:
     try:
         return {"ok": True, "data": fn(*args, **kwargs)}
     except core.GitOpsError as exc:
-        return {"ok": False, "error": str(exc)}
+        # The redactor is the one choke point for every string leaving the process: a
+        # business error can still quote git's stderr (a credentialed remote URL).
+        return {"ok": False, "error": core._redact(str(exc))[0]}
     except Exception as exc:  # noqa: BLE001 - the UI shows whatever went wrong
-        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        return {"ok": False, "error": core._redact(f"{type(exc).__name__}: {exc}")[0]}
 
 
 def _announce(kind: str, data: Any) -> None:
@@ -135,18 +150,27 @@ def _base(cwd: str | None) -> str:
     return cwd or os.getcwd()
 
 
+def _within(top: str, target: str) -> bool:
+    """Lexical containment of two already-normalised paths; ValueError = different drives."""
+    try:
+        return (os.path.commonpath([os.path.normcase(os.path.normpath(top)),
+                                    os.path.normcase(os.path.normpath(target))])
+                == os.path.normcase(os.path.normpath(top)))
+    except ValueError:
+        return False
+
+
 def _inside(top: str, path: str) -> str:
-    """An absolute target inside ``top``, or a GitOpsError — one guard for every route."""
+    """An absolute target inside ``top``, or a GitOpsError — one guard for every route.
+
+    The lexical check alone let a symlinked directory inside the repo escape it: ``top``
+    and the target are compared again after ``realpath`` (git itself refuses pathspecs
+    through a symlink; the /open door reaches the OS without git, so it needs this one).
+    """
     if not path:
         raise gitops.GitOpsError("path is required")
     target = os.path.normpath(os.path.join(top, path))
-    try:
-        inside = (os.path.commonpath([os.path.normcase(top), os.path.normcase(target)])
-                  == os.path.normcase(top))
-    except ValueError:
-        # commonpath refuses to compare paths on different drives (a C:\ path aimed at a
-        # repo living on D:) — an escape like any other, never a crash.
-        inside = False
+    inside = _within(top, target) and _within(os.path.realpath(top), os.path.realpath(target))
     if not inside:
         raise gitops.GitOpsError(f"path escapes the repository: {path}")
     return target
@@ -156,6 +180,12 @@ def _inside(top: str, path: str) -> str:
 # project nodes, so previews stay off (preview_limit=0) while the session window stays at the
 # sidebar's size: a smaller window would drop an older auto project the sidebar still lists.
 _PROJECT_TREE_SESSION_LIMIT = 2000
+# The builder opens every profile's projects.db and folds up to that many sessions per profile;
+# the picker asks again on every menu open, so one answer is reused for a short window. The
+# cached entries are keyed by the builder callable itself: a reloaded/patched core builder misses.
+_PROJECT_TREE_TTL = 5.0
+_project_tree_lock = threading.Lock()
+_project_tree: dict[str, Any] = {"builder": None, "at": 0.0, "value": []}
 
 
 def _sidebar_projects() -> list[dict[str, Any]]:
@@ -169,12 +199,20 @@ def _sidebar_projects() -> list[dict[str, Any]]:
     behaviour: it opens each profile's ``projects.db`` through Hermes' store opener, so a missing
     or older store is created / migrated exactly as the sidebar's own refresh does. A private
     core API on purpose (no public one exists); the caller falls back to an empty list when it
-    moves or fails, and the pane still has the focused chat's workspace.
+    moves or fails, and the pane still has the focused chat's workspace. The answer is reused for
+    ``_PROJECT_TREE_TTL`` so opening the picker does not re-read every profile's database.
     """
     from hermes_cli.web_routers.profiles import get_profiles_projects_tree
+    now = time.monotonic()
+    with _project_tree_lock:
+        if _project_tree["builder"] is get_profiles_projects_tree and now - _project_tree["at"] < _PROJECT_TREE_TTL:
+            return _project_tree["value"]
     payload = get_profiles_projects_tree(preview_limit=0, session_limit=_PROJECT_TREE_SESSION_LIMIT)
     projects = payload.get("projects") if isinstance(payload, dict) else None
-    return projects if isinstance(projects, list) else []
+    value = projects if isinstance(projects, list) else []
+    with _project_tree_lock:
+        _project_tree.update({"builder": get_profiles_projects_tree, "at": now, "value": value})
+    return value
 
 
 def _owner_prefix(at: str, folders: list[tuple[str, str]]) -> str:

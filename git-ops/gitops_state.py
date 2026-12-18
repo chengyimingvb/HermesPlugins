@@ -23,11 +23,14 @@ LOCKS_GUARD = threading.Lock()
 # Absolute path -> toplevel cache. Keyed by normcase so drive-letter case drift folds back
 # to one spelling; a live .git check keeps a re-created repo from serving a stale answer.
 # Bounded by gitops._TOPLEVEL_CACHE_MAX: a long-lived gateway asks about every repo it ever
-# sees, one key each.
+# sees, one key each. Guarded: resolve_repo() probes through a thread pool and used to
+# pop the eviction victim outside any lock (check-then-act → KeyError on a full table).
 TOPLEVEL_CACHE: dict[str, str] = {}
+TOPLEVEL_GUARD = threading.Lock()
 
-# (roots, depth) -> (monotonic stamp, hits). Bounded by the shape of a session: a handful
-# of roots, one depth each. See gitops.SCAN_CACHE_TTL for why this exists at all.
+# (roots, depth) -> (monotonic stamp, hits). Bounded by gitops.SCAN_CACHE_MAX: the key
+# carries caller-supplied roots, so an unbounded table is a memory leak a REST caller
+# can grow. Entries expire after SCAN_CACHE_TTL and are pruned on insert.
 SCAN_CACHE: dict[tuple, tuple[float, list[str]]] = {}
 SCAN_GUARD = threading.Lock()
 

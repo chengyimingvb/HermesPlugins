@@ -246,12 +246,56 @@ function readLegacyPrefs(pluginId, key) {
 }
 
 function createModuleScope(ctx, ns, legacyId, offs) {
+  // Every cleanup is tracked so disabling one module disposes exactly its own resources.
+  // The returned canceller un-registers itself too, and a one-shot timer drops its cleanup
+  // the moment it fires: streaming arms ~6 timers a second (1s tick + 200ms repaints), and
+  // a list that only ever grows is ~20k dead closures per hour of streaming.
   const remember = off => {
-    if (typeof off === 'function') {
-      offs.push(off)
+    if (typeof off !== 'function') {
+      return off
     }
 
-    return off
+    const forget = () => {
+      const at = offs.indexOf(off)
+
+      if (at !== -1) {
+        offs.splice(at, 1)
+      }
+    }
+
+    offs.push(off)
+
+    return () => {
+      forget()
+      off()
+    }
+  }
+
+  const timer = schedule => (fn, ms) => {
+    let off = null
+    const forget = () => {
+      const at = off === null ? -1 : offs.indexOf(off)
+
+      if (at !== -1) {
+        offs.splice(at, 1)
+      }
+    }
+
+    off = schedule(() => {
+      forget()
+      fn()
+    }, ms)
+
+    if (typeof off !== 'function') {
+      return off
+    }
+
+    offs.push(off)
+
+    return () => {
+      forget()
+      off()
+    }
   }
 
   const storage = {
@@ -297,7 +341,7 @@ function createModuleScope(ctx, ns, legacyId, offs) {
       }
 
       if (prop === 'setTimeout') {
-        return (fn, ms) => remember(target.setTimeout(fn, ms))
+        return timer((fn, ms) => target.setTimeout(fn, ms))
       }
 
       if (prop === 'setInterval') {
@@ -369,13 +413,17 @@ export default {
 
       active.delete(ns)
 
-      for (const off of offs.reverse()) {
+      // Snapshot: a canceller un-registers itself from `offs` when called, so iterating
+      // the live array would skip every other cleanup.
+      for (const off of [...offs].reverse()) {
         try {
           off()
         } catch (error) {
           // best-effort teardown
         }
       }
+
+      offs.length = 0
     }
 
     const startModule = ns => {
@@ -392,7 +440,7 @@ export default {
       } catch (error) {
         console.warn(`[veneer] ${ns} failed to start`, error instanceof Error ? error.message : error)
 
-        for (const off of offs.reverse()) {
+        for (const off of [...offs].reverse()) {
           try {
             off()
           } catch {

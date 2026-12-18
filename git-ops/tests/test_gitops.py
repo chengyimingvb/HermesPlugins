@@ -1287,6 +1287,59 @@ class GitOpsTests(unittest.TestCase):
                      '{"url":"http://localhost:3000","email":"me@x.com"}']:
             self.assertEqual(gitops._redact(text), (text, 0), text)
 
+    def test_redaction_covers_pem_headers_and_connection_strings(self):
+        """补上的形态：PEM 私钥、Authorization 头、复合键赋值、连接串短口令；代码引用不动。"""
+        shapes = {
+            "pem": "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAx\n-----END RSA PRIVATE KEY-----",
+            "pem-cut": "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmU",
+            "bearer": "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.abc.def",
+            "aws": 'aws_secret_access_key = "wJalrXUtnFEMI/K7MDENG"',
+            "dsn": "Server=db;Password=S3cretPass!;User=admin",
+        }
+        leaked = {"pem": "MIIEowIBAAKCAQEAx", "pem-cut": "b3BlbnNzaC1rZXktdjE",
+                  "bearer": "eyJhbGciOiJIUzI1NiJ9", "aws": "wJalrXUtnFEMI", "dsn": "S3cretPass!"}
+        for name, text in shapes.items():
+            out, hits = gitops._redact(text)
+            self.assertTrue(hits, name)
+            self.assertNotIn(leaked[name], out, name)
+        for text in ["const token = getToken()", 'password: ""', "tokens: Map<string, number>"]:
+            self.assertEqual(gitops._redact(text), (text, 0), text)
+
+    def test_envelope_and_failure_redact_an_error_quoting_git(self):
+        """git 报错原文里的凭据 URL 不能从工具 envelope 或 _failure 漏出去。"""
+        raw = "fatal: unable to access 'https://deploy:supersecret1234@127.0.0.1/x.git/'"
+        answer = json.loads(gitops.envelope(
+            lambda: (_ for _ in ()).throw(gitops.GitOpsError(raw))))
+        self.assertFalse(answer["ok"])
+        self.assertNotIn("supersecret1234", answer["error"])
+        proc = subprocess.CompletedProcess(["git", "fetch"], 128, "", raw)
+        self.assertNotIn("supersecret1234", gitops._failure(proc, "git fetch failed"))
+
+    def test_scan_cache_is_bounded(self):
+        """roots 是调用方可控的键：扫描缓存必须在 SCAN_CACHE_MAX 封顶。"""
+        gitops._SCAN_CACHE.clear()
+        try:
+            for index in range(gitops.SCAN_CACHE_MAX + 6):
+                gitops._scan_cached([f"/nonexistent-gitops-probe/{index}"], 6)
+            self.assertLessEqual(len(gitops._SCAN_CACHE), gitops.SCAN_CACHE_MAX)
+        finally:
+            gitops._SCAN_CACHE.clear()
+
+    def test_scope_helpers_match_in_scope(self):
+        """索引版包含判断必须与 _in_scope 对每个输入给出同一答案。"""
+        known_paths = ["subs/lib", "subs/lib/a.txt", "a.txt", "dir/x"]
+        for paths in (["subs/lib", "a.txt"], ["subs/lib/"], ["dir/x", "dir/y"], []):
+            scope = gitops._scope_index(paths)
+            for probe in ("subs/lib", "subs/lib/", "subs/lib/a.txt", "subs/libx",
+                          "a.txt", "dir", "dir/x", "dir/y/z", ""):
+                self.assertEqual(gitops._in_any_scope(probe, scope),
+                                 gitops._in_scope(probe, paths), (paths, probe))
+        known = gitops._known_index(known_paths)
+        for probe in ("subs/lib", "subs/lib/", "subs/lib/a.txt", "subs/libx", "a.txt",
+                      "dir", "dir/x", "dir/x/y", ""):
+            expected = any(gitops._in_scope(k, [probe]) for k in known_paths)
+            self.assertEqual(gitops._known_covers(known, probe), expected, probe)
+
     def test_pull_keeps_submodule_on_its_branch(self):
         """父仓库 pull 不能把在分支上的子模块 reset 到 gitlink：那会 detach 并藏掉它的提交。"""
         consumer = self.fx._clone(self.fx.origin, "consumer-branch")

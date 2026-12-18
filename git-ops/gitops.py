@@ -9,6 +9,7 @@ probes repositories through a thread pool (DgitWork, 48 repos: 19.2s -> ~1s of g
 
 from __future__ import annotations
 
+import bisect
 import contextlib
 import hashlib
 import importlib.util
@@ -40,6 +41,8 @@ GIT_TIMEOUT = {"status": 30, "commit": 120, "push": 300, "pull": 300, "scan": 12
 REST_BUDGET = 300.0
 MAX_SCAN_DEPTH = 8
 SCAN_WORKERS = 16
+PULL_WORKERS = 8
+SCAN_CACHE_MAX = 32
 # A short-name resolve walks the whole session cwd (4.6s on a 56-repo tree, measured) on
 # EVERY tool call, and the caller names its repo the same way each time. One short memo
 # makes a burst of status/diff/commit calls pay for a single walk; a work tree created
@@ -74,6 +77,16 @@ SECRET_PATTERNS = (
     # "ssh://git@host" is a username, not a secret — masking it would make an ordinary
     # remote unreadable, so this one demands 16+ characters.
     re.compile(r"(?i)(?<![\w.-])([a-z][a-z0-9+.\-]{0,15}://)[^/\s@:]{16,512}@"),
+    # PEM private-key blocks. A complete block is one credential; a block cut by the
+    # trace/diff budget has no END line, so the header plus its base64 lines is the
+    # second pattern (both bounded — a key file is a few KB, never a whole document).
+    re.compile(r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----[\s\S]{0,8192}?-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----"),
+    re.compile(r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----(?:\r?\n[A-Za-z0-9+/=]{16,})*"),
+)
+# A credential HEADER: the scheme survives so the line still reads, the value is masked.
+# The value class is bounded on both ends and the prefix demands the "authorization" word.
+SECRET_HEADERS = re.compile(
+    r"(?i)\b(authorization\s*:\s*(?:bearer|basic|token)\s+)[A-Za-z0-9._~+/=\-]{8,}"
 )
 # An assignment whose RIGHT side looks like a credential VALUE: a quoted literal or a long
 # opaque token. The key and the '=' stay, so `const token = getToken()` survives — the old
@@ -81,9 +94,18 @@ SECRET_PATTERNS = (
 # The key prefix is bounded: an unbounded `[a-z0-9_.-]*` rescanned the rest of the line from
 # every '.' and '-' boundary, i.e. 48 KB of "aa.bb-" cost 43 s of backtracking.
 SECRET_ASSIGNMENT = re.compile(
-    r"(?i)(\b[a-z0-9_.-]{0,32}(?:password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?token|refresh[_-]?token|token)"
-    r"\b\s*[=:]\s*)"
+    r"(?i)(\b[a-z0-9_.-]{0,32}(?:password|passwd|secret|api[_-]?key|access[_-]?key|private[_-]?key|credential|token)"
+    r"[a-z0-9_.-]{0,24}\b\s*[=:]\s*)"
     r"(\"[^\"]{4,}\"|'[^']{4,}'|[A-Za-z0-9+/_\-]{16,})")
+# The value class above needs quotes or 16+ opaque chars, which misses a connection
+# string's short punctuation-bearing value (`Password=S3cretPass!;User=…`). This rule
+# takes such a value only when it runs to the ";" / end of line, so a code expression
+# (`token = getToken()`) still stops at "(" and survives the redactor.
+SECRET_INLINE = re.compile(
+    r"(?i)(\b[a-z0-9_.-]{0,32}(?:password|passwd|secret|api[_-]?key|access[_-]?key|private[_-]?key|credential|token)"
+    r"[a-z0-9_.-]{0,24}\s*[=:]\s*)"
+    r"([^\s;'\"&()<>{},*]{4,})(?=\s*(?:;|\r|\n|$))"
+)
 # ── shared state ─────────────────────────────────────────────────────────
 # Locks, caches and the trace live in gitops_state.py, executed once per process: this file
 # is loaded twice in one gateway (plugin package + dashboard/plugin_api.py, which re-executes
@@ -116,6 +138,7 @@ _REPO_LOCKS: dict[str, threading.Lock] = _SHARED.REPO_LOCKS
 _LOCKS_GUARD = _SHARED.LOCKS_GUARD
 _TOPLEVEL_CACHE: dict[str, str] = _SHARED.TOPLEVEL_CACHE
 _TOPLEVEL_CACHE_MAX = 256
+_TOPLEVEL_GUARD = _SHARED.TOPLEVEL_GUARD
 _SCAN_CACHE: dict[tuple, tuple[float, list[str]]] = _SHARED.SCAN_CACHE
 _SCAN_GUARD = _SHARED.SCAN_GUARD
 _TRACE = _SHARED.TRACE
@@ -276,6 +299,38 @@ def _clip_timeout(args: list, cwd: Optional[str], started: float,
     return timeout, False
 
 
+def _check_deadline(what: str) -> None:
+    """Raise once this thread's REST budget is spent — for work between git calls.
+
+    ``_clip_timeout`` only guards a spawn; a directory walk or a batch loop that never
+    reaches ``_run`` used to outlive the budget (a ``roots=C:\\`` scan walked for minutes
+    after the 300s REST deadline had passed, and the client had long given up at 330s).
+    """
+    scope = getattr(_DEADLINE, "scope", None)
+    if isinstance(scope, dict) and scope["at"] - time.monotonic() <= 0.05:
+        raise GitOpsError(
+            f"{scope['label']} ran out of its {scope['total']:.0f}s budget during {what} — "
+            "retry to continue where it stopped")
+
+
+def _with_scope(scope: Any, fn):
+    """Wrap ``fn(item)`` for a pool thread, which would otherwise lose the caller's budget.
+
+    ``_DEADLINE`` is thread-local, so the scan/resolve pools ran every git call unclipped
+    even inside a REST budget. The worker mirrors the caller's scope dict (read-only) for
+    the length of one task.
+    """
+    def run(item):
+        if isinstance(scope, dict):
+            _DEADLINE.scope = scope
+        try:
+            return fn(item)
+        finally:
+            if isinstance(scope, dict):
+                _DEADLINE.scope = None
+    return run
+
+
 def _trace_text(raw: str) -> str:
     """Bound, redact, then clip.
 
@@ -308,6 +363,22 @@ def _as_text(value: Any) -> str:
     return value or ""
 
 
+def _append_entry(entries: list, entry: dict) -> None:
+    """Append one trace entry, dropping the OLDEST past TRACE_LIMIT (a leading marker counts).
+
+    Shared by ``_record`` and ``pull_many``'s worker-merge so a pooled batch's entries
+    respect the same bound as commands run in the calling thread.
+    """
+    marked = 1 if entries and entries[0].get("truncated") else 0
+    if len(entries) - marked >= TRACE_LIMIT:
+        del entries[marked]
+        if marked:
+            entries[0]["truncated"] += 1
+        else:
+            entries.insert(0, {"cmd": "…", "truncated": 1})
+    entries.append(entry)
+
+
 def _record(args: list, cwd: Optional[str], started: float,
             proc: Optional[subprocess.CompletedProcess] = None, error: str = "") -> None:
     """Append one invocation to this thread's open trace; a no-op outside ``traced()``.
@@ -322,13 +393,6 @@ def _record(args: list, cwd: Optional[str], started: float,
     entries = getattr(_TRACE, "entries", None)
     if entries is None:
         return
-    marked = 1 if entries and entries[0].get("truncated") else 0
-    if len(entries) - marked >= TRACE_LIMIT:
-        del entries[marked]
-        if marked:
-            entries[0]["truncated"] += 1
-        else:
-            entries.insert(0, {"cmd": "…", "truncated": 1})
     # argv is user config too: a URL-valued `branch.<name>.pushRemote` lands here verbatim as
     # `git push -u https://user:token@host main`, so the command line is redacted like output.
     command, _ = _redact("git " + " ".join(str(a) for a in args))
@@ -350,7 +414,7 @@ def _record(args: list, cwd: Optional[str], started: float,
             entry["err"] = stderr
     if error:
         entry["error"] = error
-    entries.append(entry)
+    _append_entry(entries, entry)
 
 
 def _abandon(proc: subprocess.Popen) -> None:
@@ -408,10 +472,16 @@ def _run(args: list, cwd: Optional[str] = None, timeout: int = 60) -> subprocess
     return done
 
 
+def _failure(proc: subprocess.CompletedProcess, fallback: str) -> str:
+    """git's own refusal, redacted: a failed fetch/push prints credentialed remote URLs."""
+    text = (proc.stderr or proc.stdout or "").strip()
+    return _redact(text)[0] if text else fallback
+
+
 def _ok(repo: str, *args, timeout: int = 60) -> str:
     proc = _run(list(args), cwd=repo, timeout=timeout)
     if proc.returncode != 0:
-        raise GitOpsError((proc.stderr or proc.stdout or "").strip() or f"git {args[0]} failed")
+        raise GitOpsError(_failure(proc, f"git {args[0]} failed"))
     return proc.stdout
 
 
@@ -436,7 +506,8 @@ def _work_tree_root(path: str) -> str:
 
 def toplevel(path: str) -> str:
     key = os.path.normcase(os.path.normpath(path))
-    cached = _TOPLEVEL_CACHE.get(key)
+    with _TOPLEVEL_GUARD:
+        cached = _TOPLEVEL_CACHE.get(key)
     if cached and (os.path.isdir(os.path.join(cached, ".git"))
                    or os.path.isfile(os.path.join(cached, ".git"))):
         return cached
@@ -448,9 +519,10 @@ def toplevel(path: str) -> str:
         if proc.returncode != 0:
             raise GitOpsError(f"not a git work tree: {path}")
         top = proc.stdout.strip().replace("\\", "/")
-    if len(_TOPLEVEL_CACHE) >= _TOPLEVEL_CACHE_MAX:
-        _TOPLEVEL_CACHE.pop(next(iter(_TOPLEVEL_CACHE)))  # dicts keep insertion order
-    _TOPLEVEL_CACHE[key] = top
+    with _TOPLEVEL_GUARD:
+        if len(_TOPLEVEL_CACHE) >= _TOPLEVEL_CACHE_MAX and key not in _TOPLEVEL_CACHE:
+            _TOPLEVEL_CACHE.pop(next(iter(_TOPLEVEL_CACHE)))  # dicts keep insertion order
+        _TOPLEVEL_CACHE[key] = top
     return top
 
 
@@ -485,6 +557,9 @@ def _scan_roots(roots: Iterable[str], depth: int = 6) -> list[str]:
             continue
         base_depth = root.rstrip("/\\").count(os.sep)
         for dirpath, dirnames, filenames in os.walk(root, topdown=True):
+            # A budgeted caller (the REST door) must not watch a huge tree crawl past its
+            # deadline between git spawns — the walk checks the same deadline per directory.
+            _check_deadline("the repository scan")
             # The repo check runs BEFORE the depth prune: a work tree sitting exactly `depth`
             # levels below the root is in range, and used to be pruned before it was seen.
             if ".git" in dirnames or ".git" in filenames:
@@ -502,15 +577,26 @@ def _scan_cached(roots: list[str], depth: int) -> list[str]:
     The walk is the expensive half of a short-name resolve (4.6s on a 56-repo tree) and a
     caller repeating one repo name asks the same question every call. Staleness is bounded
     by the TTL, and a moved/deleted work tree still fails on its own ``toplevel`` check.
+    The table is bounded (SCAN_CACHE_MAX): the key carries caller-supplied roots, so an
+    unpruned table was memory a REST caller could grow one ``roots=…`` at a time.
     """
     key = (tuple(roots), depth)
+    now = time.monotonic()
     with _SCAN_GUARD:
         hit = _SCAN_CACHE.get(key)
-        if hit and (time.monotonic() - hit[0]) < SCAN_CACHE_TTL:
+        if hit and (now - hit[0]) < SCAN_CACHE_TTL:
             return hit[1]
     found = _scan_roots(roots, depth)
+    now = time.monotonic()
     with _SCAN_GUARD:
-        _SCAN_CACHE[key] = (time.monotonic(), found)
+        _SCAN_CACHE[key] = (now, found)
+        for stale in [k for k, (stamp, _) in _SCAN_CACHE.items()
+                      if k != key and now - stamp >= SCAN_CACHE_TTL]:
+            _SCAN_CACHE.pop(stale, None)
+        while len(_SCAN_CACHE) > SCAN_CACHE_MAX:
+            oldest = min((k for k in _SCAN_CACHE if k != key),
+                         key=lambda k: _SCAN_CACHE[k][0])
+            _SCAN_CACHE.pop(oldest, None)
     return found
 
 
@@ -575,11 +661,12 @@ def scan(roots: Optional[list[str]], depth: int = 6, submodules: bool = True,
         except GitOpsError:
             continue
     ordered = sorted(tops.values())
+    scope = getattr(_DEADLINE, "scope", None)
     if len(ordered) <= 1:
         probed = [_probe(t) for t in ordered]
     else:
         with ThreadPoolExecutor(max_workers=max(1, min(workers, len(ordered)))) as pool:
-            probed = list(pool.map(_probe, ordered))
+            probed = list(pool.map(_with_scope(scope, _probe), ordered))
     items = [item for item in probed
              if item and (submodules or item["kind"] != "submodule")]
     return {"roots": roots, "count": len(items), "repos": items}
@@ -598,8 +685,9 @@ def resolve_repo(repo: Optional[str], cwd: str) -> str:
     if len(matches) <= 1:
         tops = sorted({toplevel(m) for m in matches})
     else:
+        scope = getattr(_DEADLINE, "scope", None)
         with ThreadPoolExecutor(max_workers=min(SCAN_WORKERS, len(matches))) as pool:
-            tops = sorted(set(pool.map(toplevel, matches)))
+            tops = sorted(set(pool.map(_with_scope(scope, toplevel), matches)))
     if not tops:
         raise GitOpsError(f"repo not found: {repo} (tried path under {cwd} and a scan of it)")
     if len(tops) > 1:
@@ -623,7 +711,21 @@ def _repo_lock(top: str):
     key = os.path.normcase(os.path.normpath(top))
     with _LOCKS_GUARD:
         lock = _REPO_LOCKS.setdefault(key, threading.Lock())
-    if not lock.acquire(timeout=LOCK_WAIT):
+    # A budgeted REST call must answer inside its budget: an unbudgeted 300s lock wait on
+    # top of a 300s REST budget is 600s, well past the pane's 330s client timeout.
+    wait = LOCK_WAIT
+    scope = getattr(_DEADLINE, "scope", None)
+    clipped = False
+    if isinstance(scope, dict):
+        left = scope["at"] - time.monotonic()
+        if left < wait:
+            wait = max(0.05, left)
+            clipped = True
+    if not lock.acquire(timeout=wait):
+        if clipped and isinstance(scope, dict):
+            raise GitOpsError(
+                f"{scope['label']} ran out of its {scope['total']:.0f}s budget waiting for the "
+                f"repo lock on {top} — another git operation still holds it; retry shortly")
         raise GitOpsError(f"another git operation is still running on {top} after {LOCK_WAIT}s")
     try:
         yield
@@ -652,7 +754,7 @@ def _porcelain(top: str, untracked: bool = True) -> dict:
             "-uall" if untracked else "-uno"]  # -uno: branch header only (push/pull)
     proc = _run(args, cwd=top, timeout=GIT_TIMEOUT["status"])
     if proc.returncode != 0:
-        raise GitOpsError(proc.stderr.strip() or "git status failed")
+        raise GitOpsError(_failure(proc, "git status failed"))
     out = {"sig": "", "oid": "", "branch": "", "upstream": "", "ahead": None,
            "behind": None, "files": []}
     tokens = proc.stdout.split("\0")
@@ -848,8 +950,7 @@ def git_operation(repo: str, action: str, cwd: str) -> dict:
                     + " — resolve and stage them, then continue, or abort")
         proc = _run(_operation_args(kind, action), cwd=top, timeout=GIT_TIMEOUT["pull"])
         if proc.returncode != 0:
-            text = ((proc.stderr or proc.stdout or "").strip()
-                    or f"git {kind} --{action} failed")
+            text = _failure(proc, f"git {kind} --{action} failed")
             if operation(top):  # another conflict: the operation survives the attempt
                 text += f" — the {kind} is still in progress; resolve it or abort"
             raise GitOpsError(text)
@@ -900,7 +1001,7 @@ def _branch_list(top: str) -> dict:
     proc = _run(["for-each-ref", f"--format={BRANCH_FORMAT}", "refs/heads"],
                 cwd=top, timeout=GIT_TIMEOUT["status"])
     if proc.returncode != 0:
-        raise GitOpsError(proc.stderr.strip() or "git for-each-ref failed")
+        raise GitOpsError(_failure(proc, "git for-each-ref failed"))
     rows: list[dict] = []
     current = ""
     # `split("\n")`, never `splitlines()`: Python ALSO breaks a line at U+0085/U+2028/U+2029, and
@@ -963,8 +1064,7 @@ def switch_branch(repo: str, branch: str, cwd: str) -> dict:
                               "existing branches")
         proc = _run(["switch", "--", name], cwd=top, timeout=GIT_TIMEOUT["pull"])
         if proc.returncode != 0:
-            raise GitOpsError((proc.stderr or proc.stdout or "").strip()
-                              or f"git switch {name} failed")
+            raise GitOpsError(_failure(proc, f"git switch {name} failed"))
         after = _porcelain(top, untracked=False)
         return {"path": top, "branch": after["branch"] or "DETACHED", "previous": listing["current"],
                 "head": (after["oid"] or "")[:7], "dirty": len(after["files"])}
@@ -985,7 +1085,7 @@ def _remote_branch_list(top: str) -> dict:
     proc = _run(["for-each-ref", f"--format={REMOTE_REF_FORMAT}", "refs/remotes"],
                 cwd=top, timeout=GIT_TIMEOUT["status"])
     if proc.returncode != 0:
-        raise GitOpsError(proc.stderr.strip() or "git for-each-ref failed")
+        raise GitOpsError(_failure(proc, "git for-each-ref failed"))
     remotes = sorted(
         (r for r in _run(["remote"], cwd=top, timeout=GIT_TIMEOUT["status"]).stdout.split() if r),
         key=len, reverse=True)
@@ -1045,8 +1145,7 @@ def switch_remote_branch(repo: str, remote_branch: str, cwd: str) -> dict:
                 else ["switch", "-c", local, "--track", name])
         proc = _run(args, cwd=top, timeout=GIT_TIMEOUT["pull"])
         if proc.returncode != 0:
-            raise GitOpsError((proc.stderr or proc.stdout or "").strip()
-                              or f"git switch {name} failed")
+            raise GitOpsError(_failure(proc, f"git switch {name} failed"))
         after = _porcelain(top, untracked=False)
         return {"path": top, "branch": after["branch"] or "DETACHED",
                 "previous": local_listing["current"], "remote": name,
@@ -1148,10 +1247,10 @@ def check_paths(top: str, paths: list[str], files: Optional[list[dict]] = None) 
     """Every selected path must exist on disk or be named by status — directly, or as the
     directory a deleted file used to live in (``deep`` for a removed ``deep/a.txt``)."""
     _guard_paths(paths)
-    known = _known_paths(top, files)
+    known = _known_index(_known_paths(top, files))
     missing = [p for p in paths
                if not os.path.exists(os.path.join(top, p))
-               and not any(_in_scope(k, [p]) for k in known)]
+               and not _known_covers(known, p)]
     if missing:
         raise GitOpsError(f"path not present in work tree: {', '.join(missing)}")
 
@@ -1168,6 +1267,48 @@ def _in_scope(path: str, paths: list[str]) -> bool:
                for p in paths if p)
 
 
+def _scope_index(paths: Iterable[str]) -> tuple[set[str], tuple[str, ...]]:
+    """Pre-compile a selection once for repeated "is this path in scope?" tests.
+
+    The hot loops used to nest ``_in_scope(c, [p])`` inside ``for p in paths`` (P×N string
+    scans: 20k dirty files × 1k selected = 2×10⁷ startswith). An exact set plus a
+    precompiled prefix tuple keeps the same answer with one hash lookup and a C-level
+    ``str.startswith(tuple)``.
+    """
+    exact = {p.rstrip("/") for p in paths if p}
+    return exact, tuple(sorted({p + "/" for p in exact}, key=len))
+
+
+def _in_any_scope(path: str, index: tuple[set[str], tuple[str, ...]]) -> bool:
+    """``_in_scope(path, paths)`` against a selection compiled by ``_scope_index``."""
+    candidate = path.rstrip("/") if path else path
+    exact, prefixes = index
+    return candidate in exact or candidate.startswith(prefixes)
+
+
+def _known_index(paths: Iterable[str]) -> tuple[list[str], set[str]]:
+    """Sorted spellings for the inverse question: does any listed path cover ``p``?"""
+    values = sorted({p.rstrip("/") for p in paths if p})
+    return values, set(values)
+
+
+def _known_covers(index: tuple[list[str], set[str]], path: str) -> bool:
+    """True when some path in ``index`` equals ``path`` or lives under it — O(log N).
+
+    ``any(_in_scope(k, [p]) for k in known)`` asked the same question with one full pass
+    over ``known`` per selected path; a binary search for the ``p + '/'`` range answers it
+    without the N factor.
+    """
+    values, exact = index
+    base = path.rstrip("/") if path else path
+    if not base:
+        return False
+    if base in exact:
+        return True
+    at = bisect.bisect_left(values, base + "/")
+    return at < len(values) and values[at].startswith(base + "/")
+
+
 def _restore(top: str, args: list[str], paths: list[str], strict: bool = False) -> None:
     """Run ``git restore <args> -- <paths>`` in bounded batches.
 
@@ -1180,7 +1321,7 @@ def _restore(top: str, args: list[str], paths: list[str], strict: bool = False) 
         proc = _run([*args, "--", *paths[start:start + RESTORE_BATCH]], cwd=top,
                     timeout=GIT_TIMEOUT["commit"])
         if strict and proc.returncode != 0:
-            raise GitOpsError((proc.stderr or proc.stdout or "").strip() or "git restore failed")
+            raise GitOpsError(_failure(proc, "git restore failed"))
 
 
 def _staged_paths(top: str) -> list[str]:
@@ -1205,12 +1346,14 @@ def _stage_gaps(top: str, paths: list[str], files: list[dict]) -> tuple[list[str
     # `ls-files` matches a path and everything under it, so it answers both "an unstaged
     # deletion" (the blob is still indexed) and "a deleted directory" (its files are).
     indexed = {p for p in _run(["ls-files", "-z", "--", *missing], cwd=top).stdout.split("\0") if p}
-    gone = {p for p in missing if any(_in_scope(entry, [p]) for entry in indexed)}
+    indexed_index = _known_index(indexed)
+    gone = {p for p in missing if _known_covers(indexed_index, p)}
     known = {p for entry in files for p in (entry["path"], entry.get("from", "")) if p}
+    known_index = _known_index(known)
     # Scope, not exact membership: a selected directory whose files all carry a staged
     # deletion is named by no status entry of its own (`d` vs `d/a.txt`).
     unknown = [p for p in missing
-               if p not in gone and not any(_in_scope(entry, [p]) for entry in known)]
+               if p not in gone and not _known_covers(known_index, p)]
     if unknown:
         raise GitOpsError(f"path not present in work tree: {', '.join(unknown)}")
     return missing, gone
@@ -1236,9 +1379,10 @@ def _refuse_index_extras(top: str, paths: list[str], files: list[dict],
                          staged: Optional[list[str]] = None) -> None:
     """Refuse when the index holds a change outside ``paths`` — never fold it into this commit."""
     renamed = {entry["from"]: entry["path"] for entry in files if entry.get("from")}
+    scope = _scope_index(paths)
     extras = sorted(p for p in (staged if staged is not None else _staged_paths(top))
-                    if not _in_scope(p, paths)
-                    and not (p in renamed and _in_scope(renamed[p], paths)))
+                    if not _in_any_scope(p, scope)
+                    and not (p in renamed and _in_any_scope(renamed[p], scope)))
     if extras:
         raise GitOpsError(
             "index already holds changes outside the selected paths: "
@@ -1283,6 +1427,7 @@ def _stage(top: str, paths: list[str], files: Optional[list[dict]] = None) -> li
     still dirty here is named in the "nothing staged" error instead of failing silently.
     """
     _guard_paths(paths)
+    scope = _scope_index(paths)
     files = _dirty(top) if files is None else files
     missing, gone = _stage_gaps(top, paths, files)
     # The index must not already hold a change outside the selection, and that refusal has to
@@ -1302,11 +1447,12 @@ def _stage(top: str, paths: list[str], files: Optional[list[dict]] = None) -> li
                 raise
             raise refusal from err
     staged = _staged_paths(top)
+    staged_index = _scope_index(staged)
     if not staged:
         dirty_subs = sorted({entry["path"] for entry in files
                              if entry.get("submodule")
-                             and _in_scope(entry["path"], paths)
-                             and not _in_scope(entry["path"], staged)})
+                             and _in_any_scope(entry["path"], scope)
+                             and not _in_any_scope(entry["path"], staged_index)})
         if dirty_subs:
             raise GitOpsError(
                 "nothing staged in the parent: the selected change lives inside submodule "
@@ -1321,8 +1467,8 @@ def _stage(top: str, paths: list[str], files: Optional[list[dict]] = None) -> li
     # out: a moved submodule commit is in ``staged`` above, its dirty work tree is refused
     # before any write by ``_submodule_plan`` — neither is a change this index lost.
     carrying = {entry["path"] for entry in files if not entry.get("submodule")}
-    unstaged = sorted({c for p in paths for c in carrying
-                       if _in_scope(c, [p]) and not _in_scope(c, staged)})
+    unstaged = sorted(c for c in carrying
+                      if _in_any_scope(c, scope) and not _in_any_scope(c, staged_index))
     if unstaged:
         raise GitOpsError(
             "selected paths carry a change the index does not hold: "
@@ -1347,9 +1493,7 @@ def _preflight(top: str, paths: list[str], files: list[dict]) -> None:
         return
     proc = _run(["add", "--dry-run", "--", *addable], cwd=top, timeout=GIT_TIMEOUT["commit"])
     if proc.returncode != 0:
-        raise _add_refusal(top, addable,
-                           GitOpsError((proc.stderr or proc.stdout or "").strip()
-                                       or "git add failed"))
+        raise _add_refusal(top, addable, GitOpsError(_failure(proc, "git add failed")))
 
 
 def _gitlink_header(paths: list[str]) -> str:
@@ -1378,8 +1522,9 @@ def _submodule_plan(top: str, paths: list[str], files: list[dict]) -> list[tuple
     nothing staged there can fall outside the selection the inner commit makes.
     """
     plan: list[tuple[str, str, list[str]]] = []
+    scope = _scope_index(paths)
     for entry in files:
-        if not entry.get("submodule") or not _in_scope(entry["path"], paths):
+        if not entry.get("submodule") or not _in_any_scope(entry["path"], scope):
             continue
         path, sub = entry["path"], os.path.join(top, entry["path"])
         if not os.path.isdir(sub):
@@ -1539,7 +1684,11 @@ def _redact(text: str) -> tuple[str, int]:
     for pattern in SECRET_PATTERNS:
         text, n = pattern.subn("***REDACTED***", text)
         hits += n
+    text, n = SECRET_HEADERS.subn(lambda m: m.group(1) + "***REDACTED***", text)
+    hits += n
     text, n = SECRET_ASSIGNMENT.subn(lambda m: m.group(1) + "***REDACTED***", text)
+    hits += n
+    text, n = SECRET_INLINE.subn(lambda m: m.group(1) + "***REDACTED***", text)
     return text, hits + n
 
 
@@ -1555,6 +1704,7 @@ def _diff(repo: str, paths: list[str],
     spend — answer a question that was just answered. Without it the names come from git.
     """
     scope = ["--", *paths] if paths else []
+    pick = _scope_index(paths)
     chunks = []
     for base in (["diff", "--cached"], ["diff"]):
         chunk = _run(base + scope, cwd=repo, timeout=60).stdout
@@ -1568,13 +1718,13 @@ def _diff(repo: str, paths: list[str],
             named += [p for p in names.split("\0") if p]
         untracked = [p for p in _run(["ls-files", "--others", "--exclude-standard", "-z"],
                                      cwd=repo).stdout.split("\0")
-                     if p and (not paths or _in_scope(p, paths))]
+                     if p and (not paths or _in_any_scope(p, pick))]
     else:
         named = [p for entry in files if entry["code"] != "!!"
                  for p in (entry["path"], entry.get("from", ""))
-                 if p and (not paths or _in_scope(p, paths))]
+                 if p and (not paths or _in_any_scope(p, pick))]
         untracked = [entry["path"] for entry in files if entry["code"] == "??"
-                     and (not paths or _in_scope(entry["path"], paths))]
+                     and (not paths or _in_any_scope(entry["path"], pick))]
     body = tracked[:int(DIFF_BUDGET * 0.75)]
     truncated = len(tracked) > len(body)
     room = DIFF_BUDGET - len(body)
@@ -1771,13 +1921,15 @@ def _discard(top: str, paths: list[str]) -> dict:
     _guard_paths(paths)
     entries = _dirty(top)
     known = {p for entry in entries for p in (entry["path"], entry.get("from", "")) if p}
+    known_index = _known_index(known)
+    scope = _scope_index(paths)
     # A selected path may name a directory (``git_commit`` takes one), so the status entries
     # it covers are expanded first. Matching whole paths alone made a discarded directory a
     # silent no-op: ``sub`` is never a file status names, so nothing was restored and the
     # call still answered ok.
     selected = [entry for entry in entries
                 if entry["code"] != "!!"
-                and any(_in_scope(entry["path"], [p]) for p in paths)]
+                and _in_any_scope(entry["path"], scope)]
     untracked = {entry["path"] for entry in selected if entry["code"] == "??"}
     # 'A' in either column is an added path (staged, or intent-to-add), 'C' a copy: never
     # committed, so nothing to restore from and nothing that may be deleted.
@@ -1807,7 +1959,7 @@ def _discard(top: str, paths: list[str]) -> dict:
     # What stayed untouched: an input nothing in the status matched (a clean or misspelt
     # path), then every new file the selection covers — reported per file, so a discarded
     # directory names the files it kept instead of the directory itself.
-    skipped = [p for p in paths if not any(_in_scope(w, [p]) for w in known)]
+    skipped = [p for p in paths if not _known_covers(known_index, p)]
     skipped += [w for w in wanted if w in new_files]
     return {"path": top,
             "discarded": [p for p in tracked if p not in dirty_after],
@@ -1920,11 +2072,12 @@ def _push(top: str) -> dict:
             f"{s['path']}: {s['error']}" for s in broken))
     if not state["upstream"]:
         remote = _remote_for(top, state["branch"])
-        _ok(top, "push", "-u", remote, state["branch"], timeout=GIT_TIMEOUT["push"])
+        # `--` ends option parsing: a branch named `-f` is a refspec here, never --force.
+        _ok(top, "push", "-u", "--", remote, state["branch"], timeout=GIT_TIMEOUT["push"])
     else:
         proc = _run(["push"], cwd=top, timeout=GIT_TIMEOUT["push"])
         if proc.returncode != 0:
-            raise GitOpsError((proc.stderr or proc.stdout).strip() or "git push failed")
+            raise GitOpsError(_failure(proc, "git push failed"))
     after = _porcelain(top, untracked=False)  # only oid/branch/upstream/ahead are read here
     head = after["oid"] or _ok(top, "rev-parse", "HEAD").strip()
     upstream_sha = _run(["rev-parse", "@{u}"], cwd=top).stdout.strip()
@@ -1986,7 +2139,7 @@ def _sync_submodules(top: str) -> Optional[dict]:
                    cwd=top, timeout=GIT_TIMEOUT["pull"])
         if sub.returncode != 0:
             raise GitOpsError("pull landed but submodule update failed: "
-                              + (sub.stderr or sub.stdout).strip())
+                              + _failure(sub, "git submodule update failed"))
     after = _ok(top, "submodule", "status", "--recursive").strip().splitlines()
     return {"count": len(after),
             # '+' = the submodule is ahead/behind its gitlink: expected on a kept branch.
@@ -2018,7 +2171,8 @@ def _fetch(top: str, remote: Optional[str]) -> str:
     if TAG_CONFLICT_RE.search(text):
         retry = _run(["fetch", "--prune", *scope], cwd=top, timeout=GIT_TIMEOUT["pull"])
         if retry.returncode == 0:
-            line = next((ln.strip() for ln in text.splitlines() if TAG_CONFLICT_RE.search(ln)),
+            line = next((_redact(ln.strip())[0] for ln in text.splitlines()
+                         if TAG_CONFLICT_RE.search(ln)),
                         "git fetch --tags failed")
             return f"tags were not updated: {line}"
         failure = retry
@@ -2028,7 +2182,7 @@ def _fetch(top: str, remote: Optional[str]) -> str:
         if wide.returncode == 0:
             return ""
         failure = wide
-    raise GitOpsError((failure.stderr or failure.stdout or "").strip() or "git fetch failed")
+    raise GitOpsError(_failure(failure, "git fetch failed"))
 
 
 def pull(repo: str, cwd: str, mode: str = "ff", submodules: bool = True) -> dict:
@@ -2079,8 +2233,7 @@ def _pull(top: str, mode: str, submodules: bool) -> dict:
     if proc.returncode != 0:
         advice = (" — resolve by hand (git rebase --continue / --abort)"
                   if command[0] == "rebase" else "")
-        raise GitOpsError(((proc.stderr or proc.stdout).strip()
-                           or f"git {command[0]} failed after fetch") + advice)
+        raise GitOpsError(_failure(proc, f"git {command[0]} failed after fetch") + advice)
     final = _porcelain(top, untracked=False)
     new = (final["oid"] or _ok(top, "rev-parse", "HEAD").strip())[:7]
     result = {"path": top, "branch": state["branch"], "pulled": behind, "old": old, "new": new,
@@ -2093,21 +2246,51 @@ def _pull(top: str, mode: str, submodules: bool) -> dict:
 
 def pull_many(roots: list[str], cwd: str, mode: str = "ff", submodules: bool = True,
               depth: int = 6) -> dict:
-    """Pull every repo under the roots, parents before their submodules (``depth`` bounds it)."""
+    """Pull every repo under the roots, parents before their submodules (``depth`` bounds it).
+
+    Two waves (mains, then submodules — a parent pull may initialise or sync its module)
+    with independent repos in a pool: one sequential pass over 48 repos could not fit a
+    300s REST budget once each fetch took a few seconds, and every repo left after the
+    deadline answered "ran out of budget". Each repo keeps its own lock; workers carry the
+    caller's budget and a per-task trace collector, whose entries merge back in repo order.
+    """
     # Discovery is not the pull: its ref probes would bury the commands that moved something.
     with _muted():
         listing = scan(roots, int(depth or 6), True)["repos"]  # scan clamps the depth once
-    mains = {r["path"] for r in listing if r["kind"] == "main"}
     subs = {r["path"] for r in listing if r["kind"] == "submodule"}
-    order = sorted(mains) + sorted(subs)  # a submodule pull can collide with its parent's update
+    waves = (sorted(r["path"] for r in listing if r["kind"] == "main"), sorted(subs))
+    outer = getattr(_TRACE, "entries", None)  # the calling thread's collector, if traced()
+    scope = getattr(_DEADLINE, "scope", None)
     results: list[dict[str, Any]] = []
-    for path in order:
+
+    def one(path: str):
+        local = [] if outer is not None else None
+        if outer is not None:
+            _TRACE.entries = local
+        if isinstance(scope, dict):
+            _DEADLINE.scope = scope
         entry: dict[str, Any] = {"kind": "submodule" if path in subs else "main"}
         try:
             entry.update(pull(path, cwd, mode, submodules))
         except GitOpsError as exc:
             entry.update({"path": path, "error": str(exc)})
-        results.append(entry)
+        finally:
+            if outer is not None:
+                _TRACE.entries = None
+            if isinstance(scope, dict):
+                _DEADLINE.scope = None
+        return entry, local
+
+    for wave in waves:
+        if not wave:
+            continue
+        with ThreadPoolExecutor(max_workers=min(PULL_WORKERS, len(wave))) as pool:
+            pairs = list(pool.map(one, wave))  # preserves wave order
+        for entry, local in pairs:
+            results.append(entry)
+            if outer is not None and local:
+                for item in local:
+                    _append_entry(outer, item)
     failed = [r for r in results if "error" in r]
     state = "failed" if failed and len(failed) == len(results) else "partial" if failed else "ok"
     return {"status": state, "scanned": len(results), "results": results}
@@ -2117,6 +2300,7 @@ def envelope(fn, *args, **kwargs) -> str:
     try:
         return json.dumps({"ok": True, "data": fn(*args, **kwargs)}, ensure_ascii=False)
     except GitOpsError as exc:
-        return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+        return json.dumps({"ok": False, "error": _redact(str(exc))[0]}, ensure_ascii=False)
     except Exception as exc:  # noqa: BLE001 - tool handlers must never raise
-        return json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False)
+        return json.dumps({"ok": False, "error": _redact(f"{type(exc).__name__}: {exc}")[0]},
+                          ensure_ascii=False)
