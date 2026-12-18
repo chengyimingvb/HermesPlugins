@@ -14,7 +14,6 @@ import logging
 import os
 import sys
 import threading
-import time
 from pathlib import Path
 from typing import Any
 
@@ -26,26 +25,37 @@ logger = logging.getLogger(__name__)
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 
 _MODULE_LOCK = threading.Lock()
-_MODULE_CACHE: dict[str, tuple[int, Any]] = {}
+_MODULE_CACHE: dict[str, tuple[tuple[int, int], Any]] = {}
+# A broken save (same stamp as the failed attempt) answers from the last good module without
+# re-compiling the file on every attribute read; the next real save changes the stamp.
+_MODULE_BROKEN: dict[str, tuple[tuple[int, int], Any]] = {}
 
 
 def _load_module(name: str, path: Path):
     """Import a module by path, re-executing it whenever the file changed on disk.
 
     The plugin dir name carries a hyphen, so neither half can be imported by name. Reloading
-    on an mtime change is what keeps the dashboard live after a plugin update: this file is
-    imported ONCE, when its router mounts, so a cached import would pin the old code until
-    the gateway restarts.
+    on a (mtime, size) change is what keeps the dashboard live after a plugin update: this
+    file is imported ONCE, when its router mounts, so a cached import would pin the old code
+    until the gateway restarts. A half-saved file keeps the last good module answering (only
+    the very first load has nothing to fall back to and raises).
     """
-    stamp = path.stat().st_mtime_ns
+    st = path.stat()
+    stamp = (st.st_mtime_ns, st.st_size)
     key = f"{name}:{path}"
     cached = _MODULE_CACHE.get(key)
     if cached and cached[0] == stamp:
         return cached[1]
+    broken = _MODULE_BROKEN.get(key)
+    if broken and broken[0] == stamp:
+        return broken[1]
     with _MODULE_LOCK:
         cached = _MODULE_CACHE.get(key)
         if cached and cached[0] == stamp:
             return cached[1]
+        broken = _MODULE_BROKEN.get(key)
+        if broken and broken[0] == stamp:
+            return broken[1]
         spec = importlib.util.spec_from_file_location(name, path)
         if spec is None or spec.loader is None:
             raise ImportError(f"cannot load {name} from {path}")
@@ -54,15 +64,21 @@ def _load_module(name: str, path: Path):
         sys.modules[name] = module
         try:
             spec.loader.exec_module(module)
-        except BaseException:
+        except BaseException as exc:
             # A half-executed module must not stay installed under the name (later calls
             # would `sys.modules[name]` hit a husk whose classes and globals are missing).
             if previous is not None:
                 sys.modules[name] = previous
             else:
                 sys.modules.pop(name, None)
+            if cached and isinstance(exc, Exception):
+                _MODULE_BROKEN[key] = (stamp, cached[1])
+                logger.warning("git-ops: %s not reloadable yet (%s); keeping the loaded module",
+                               name, exc)
+                return cached[1]
             raise
         _MODULE_CACHE[key] = (stamp, module)
+        _MODULE_BROKEN.pop(key, None)
         return module
 
 
@@ -118,17 +134,18 @@ def _announce(kind: str, data: Any) -> None:
         logger.debug("git-ops: %s event not broadcast: %s", kind, exc)
 
 
-def _mutating(kind: str, name: str, *args, **kwargs) -> dict[str, Any]:
+def _mutating(kind: str, name, *args, **kwargs) -> dict[str, Any]:
     """``_envelope`` for one mutating call, the trace of what git ran, and the change event.
 
     The core module is resolved ONCE: ``traced()`` and the function have to come from the
     same object, or a hot reload landing between the two lookups would collect into a
     thread-local the call never touches. The trace rides a FAILED answer too — a refusal
     ("diverged: ahead 1, behind 2") is a verdict, and the evidence is what the drawer is
-    for.
+    for. ``name`` may also be a zero-arg callable, so argument building that can fail
+    (``_llm()``, parsing ``depth``) runs inside the envelope instead of raising a 500.
     """
     core = _load_gitops()
-    fn = getattr(core, name, None)
+    fn = name if callable(name) else getattr(core, name, None)
     # The REST door is the only one with a client that gives up: the pane abandons a POST
     # after POST_TIMEOUT, so this call must answer inside REST_BUDGET instead of letting git
     # outlive the request and report a failure for work that then landed. An agent tool call
@@ -136,8 +153,11 @@ def _mutating(kind: str, name: str, *args, **kwargs) -> dict[str, Any]:
     with core.budget(kind), core.traced() as log:
         # A name the core does not carry answers like any other refusal: a raw AttributeError
         # would escape the envelope and become a 500 with no body the pane can read.
-        answer = ({"ok": False, "error": f"git-ops core has no {name!r}"} if fn is None
-                  else _envelope(fn, *args, _core=core, **kwargs))
+        if callable(name):
+            answer = _envelope(fn, *args, _core=core, **kwargs)
+        else:
+            answer = ({"ok": False, "error": f"git-ops core has no {name!r}"} if fn is None
+                      else _envelope(fn, *args, _core=core, **kwargs))
     if log:
         answer["log"] = log
     if answer.get("ok"):
@@ -180,12 +200,6 @@ def _inside(top: str, path: str) -> str:
 # project nodes, so previews stay off (preview_limit=0) while the session window stays at the
 # sidebar's size: a smaller window would drop an older auto project the sidebar still lists.
 _PROJECT_TREE_SESSION_LIMIT = 2000
-# The builder opens every profile's projects.db and folds up to that many sessions per profile;
-# the picker asks again on every menu open, so one answer is reused for a short window. The
-# cached entries are keyed by the builder callable itself: a reloaded/patched core builder misses.
-_PROJECT_TREE_TTL = 5.0
-_project_tree_lock = threading.Lock()
-_project_tree: dict[str, Any] = {"builder": None, "at": 0.0, "value": []}
 
 
 def _sidebar_projects() -> list[dict[str, Any]]:
@@ -199,20 +213,14 @@ def _sidebar_projects() -> list[dict[str, Any]]:
     behaviour: it opens each profile's ``projects.db`` through Hermes' store opener, so a missing
     or older store is created / migrated exactly as the sidebar's own refresh does. A private
     core API on purpose (no public one exists); the caller falls back to an empty list when it
-    moves or fails, and the pane still has the focused chat's workspace. The answer is reused for
-    ``_PROJECT_TREE_TTL`` so opening the picker does not re-read every profile's database.
+    moves or fails, and the pane still has the focused chat's workspace. The answer is NOT cached:
+    the picker asks on every menu open, so a project created or renamed a moment ago must appear
+    immediately (a short TTL memo hid new projects until it expired).
     """
     from hermes_cli.web_routers.profiles import get_profiles_projects_tree
-    now = time.monotonic()
-    with _project_tree_lock:
-        if _project_tree["builder"] is get_profiles_projects_tree and now - _project_tree["at"] < _PROJECT_TREE_TTL:
-            return _project_tree["value"]
     payload = get_profiles_projects_tree(preview_limit=0, session_limit=_PROJECT_TREE_SESSION_LIMIT)
     projects = payload.get("projects") if isinstance(payload, dict) else None
-    value = projects if isinstance(projects, list) else []
-    with _project_tree_lock:
-        _project_tree.update({"builder": get_profiles_projects_tree, "at": now, "value": value})
-    return value
+    return projects if isinstance(projects, list) else []
 
 
 def _owner_prefix(at: str, folders: list[tuple[str, str]]) -> str:
@@ -346,7 +354,8 @@ def diff(repo: str = Query("."), path: str = Query(""), untracked: bool = Query(
 def commit_info(payload: dict = Body(...)) -> dict[str, Any]:
     repo = payload.get("repo") or "."
     paths = payload.get("paths") or []
-    return _envelope(gitops.commit_info, repo, paths, _base(payload.get("cwd")), _llm())
+    cwd = _base(payload.get("cwd"))
+    return _envelope(lambda: gitops.commit_info(repo, paths, cwd, _llm()))
 
 
 @router.post("/commit")
@@ -354,8 +363,11 @@ def commit(payload: dict = Body(...)) -> dict[str, Any]:
     repo = payload.get("repo") or "."
     paths = payload.get("paths") or []
     message = payload.get("message") or ""
-    return _mutating("commit", "auto_commit", repo, paths, message,
-                     _base(payload.get("cwd")), _llm())
+    cwd = _base(payload.get("cwd"))
+    # A caller-written message needs no model at all: build the assistant only for an auto
+    # message (inside the envelope, so an unavailable model is ok:false, never a 500).
+    return _mutating("commit", lambda: gitops.auto_commit(
+        repo, paths, message, cwd, None if message.strip() else _llm()))
 
 
 @router.post("/push")
@@ -369,9 +381,15 @@ def pull(payload: dict = Body(...)) -> dict[str, Any]:
     submodules = bool(payload.get("submodules", True))
     cwd = _base(payload.get("cwd"))
     if payload.get("roots"):
+        def _pull_many():
+            value = payload.get("depth") or 6
+            try:
+                depth = int(value)
+            except (TypeError, ValueError) as exc:
+                raise gitops.GitOpsError(f"depth must be an integer, got {value!r}") from exc
+            return gitops.pull_many(payload["roots"], cwd, mode, submodules, depth)
         # scan() owns the clamp (MAX_SCAN_DEPTH); a second one here only drifted from it.
-        depth = int(payload.get("depth") or 6)
-        return _mutating("pull", "pull_many", payload["roots"], cwd, mode, submodules, depth)
+        return _mutating("pull", _pull_many)
     return _mutating("pull", "pull", payload.get("repo") or ".", cwd, mode, submodules)
 
 

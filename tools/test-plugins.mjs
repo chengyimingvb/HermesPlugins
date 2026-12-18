@@ -1267,7 +1267,8 @@ async function gitopsPaneLoopChecks() {
   const deps = mount.slice(mount.lastIndexOf('}, ['))
   check('the mount effect is not keyed on repos.length or base', !/repos\.length|\bbase\b/.test(deps), deps.trim())
 
-  const S = { workspace: '', repos: [], status: 'none', statusError: '', picked: [], repo: '', diff: null, message: '' }
+  const S = { workspace: '', repos: [], status: 'none', statusError: '', picked: [], repo: '', diff: null, message: '',
+    fileList: [], searchOpen: false, searchTerm: '', searchSuffix: '' }
   let dirty = false
   let queued = false
   let inflight = 0
@@ -1288,7 +1289,9 @@ async function gitopsPaneLoopChecks() {
   const setters = {
     setWorkspace: mk('workspace'), setStatus: mk('status'), setStatusError: mk('statusError'),
     setPicked: mk('picked'), setRepos: mk('repos'), setRepo: mk('repo'),
-    setDiff: mk('diff'), setMessage: mk('message')
+    setDiff: mk('diff'), setMessage: mk('message'),
+    setFileList: mk('fileList'), setSearchOpen: mk('searchOpen'),
+    setSearchTerm: mk('searchTerm'), setSearchSuffix: mk('searchSuffix')
   }
   const scan = async (root) => {
     scans += 1
@@ -1307,6 +1310,9 @@ async function gitopsPaneLoopChecks() {
   }
   const cwdCache = { current: new Map() }
   const loadedFor = { current: '' }
+  const repoRef = { current: '' }
+  const refreshSeq = { current: 0 }
+  const diffSeq = { current: 0 }
   // The picker's hand-picked project: one state the effect and the label both read.
   let manualVal = null
   const lastSession = { current: 's1' }
@@ -1323,6 +1329,8 @@ async function gitopsPaneLoopChecks() {
     'setWorkspace', 'setStatus', 'setStatusError', 'setPicked', 'setRepos', 'setRepo', 'setDiff',
     'setMessage', '$paneStatus', 'useEffect', 'console',
     'manual', 'lastSession', 'setManual',
+    'setFileList', 'setSearchOpen', 'setSearchTerm', 'setSearchSuffix', 'repoRef', 'refreshSeq',
+    'diffSeq',
     `${mount}\n;return null`)
 
   const renderOnce = () => {
@@ -1331,7 +1339,9 @@ async function gitopsPaneLoopChecks() {
       loadedFor, cwdCache, host, setters.setWorkspace, setters.setStatus, setters.setStatusError,
       setters.setPicked, setters.setRepos, setters.setRepo, setters.setDiff, setters.setMessage,
       paneStatus, useEffect, { warn() {} },
-      manualVal, lastSession, setManual)
+      manualVal, lastSession, setManual,
+      setters.setFileList, setters.setSearchOpen, setters.setSearchTerm, setters.setSearchSuffix,
+      repoRef, refreshSeq, diffSeq)
     if (!registered) return
     const next = registered.deps
     const changed = !prevDeps || next.length !== prevDeps.length
@@ -1407,12 +1417,38 @@ async function gitopsPaneLoopChecks() {
   check('a detached chat clears the previous project', S.workspace === '',
     `workspace=${S.workspace}`)
 
+  // 切项目/会话清掉搜索状态：旧仓库的文件列表、搜索词与展开状态不能带进新项目。
+  S.fileList = ['C:/ws/four/a.js']
+  S.searchTerm = 'old'
+  S.searchOpen = true
+  repoRef.current = 'C:/ws/four'
+  diffSeq.current = 0
+  const refreshSeqBefore = refreshSeq.current
+  infoCwds.set('s6', 'C:/ws/six')
+  props = { cwd: 'C:/ws/six', sessionKey: 's6', sessionId: 's6' }
+  wake()
+  await settle()
+  check('a workspace switch clears the search box and file list',
+    S.fileList.length === 0 && S.searchTerm === '' && S.searchOpen === false,
+    `fileList=${S.fileList.length} term=${S.searchTerm} open=${S.searchOpen}`)
+  check('the switch bumps exactly one refresh token, clears repoRef and drops the dialog answer',
+    refreshSeq.current === refreshSeqBefore + 1 && repoRef.current === '' && diffSeq.current === 1,
+    `seq ${refreshSeqBefore}->${refreshSeq.current} repo=${repoRef.current} diff=${diffSeq.current}`)
+
   // Poll gate: a hidden pane schedules nothing and asks git for nothing; a visible one runs its
   // first tick at once. The module's own scopedTimeout/statusSig are replaced by stubs.
-  const pollRun = (paneVisible) => {
-    const state = { timers: 0, calls: 0 }
-    const refresh = async () => { state.calls += 1; return { branch: 'main', files: [], sig: 's' } }
-    const scopedTimeout = () => { state.timers += 1; return () => {} }
+  const pollRun = (paneVisible, refreshImpl = null) => {
+    const state = { timers: 0, calls: 0, delays: [], next: null }
+    const refresh = async () => {
+      state.calls += 1
+      return refreshImpl ? refreshImpl() : { branch: 'main', files: [], sig: 's' }
+    }
+    const scopedTimeout = (fn, ms) => {
+      state.timers += 1
+      state.delays.push(ms)
+      state.next = fn
+      return () => {}
+    }
     const run = new Function(
       'repo', 'base', 'busy', 'paneVisible', 'pollMs', 'refresh', 'document', 'scopedTimeout',
       'refreshedAt', 'SELF_REFRESH_MS', 'statusSig', 'console', 'useEffect',
@@ -1436,6 +1472,35 @@ async function gitopsPaneLoopChecks() {
     await sleep(10)
     check('a visible pane polls at once', shown.state.calls === 1, `calls=${shown.state.calls}`)
     check('a visible pane re-arms its timer', shown.state.timers >= 1, `timers=${shown.state.timers}`)
+  }
+  // 失败不退避曾把每次失败都重置回 pollMs：读不出来的仓库（或已删目录）变成固定 2s 的
+  // spawn 循环。失败与「无变化」一样指数退避，上限 12x。
+  {
+    const failing = pollRun(true, () => null)
+    await sleep(10)
+    for (let i = 0; i < 5; i++) await failing.state.next()
+    const d = failing.state.delays
+    check('a failing poll backs off instead of resetting to pollMs',
+      d.length >= 5 && d[1] > d[0] && d[2] > d[1] && d[d.length - 1] === 60000,
+      `delays=${JSON.stringify(d.slice(0, 6))}`)
+  }
+  {
+    const steady = pollRun(true, () => ({ branch: 'main', files: [], sig: 'same' }))
+    await sleep(10)
+    for (let i = 0; i < 5; i++) await steady.state.next()
+    const d = steady.state.delays
+    check('an unchanged poll still backs off to the 12x cap',
+      d.length >= 5 && d[1] === 10000 && d[d.length - 1] === 60000,
+      `delays=${JSON.stringify(d.slice(0, 6))}`)
+  }
+  {
+    // A superseded answer (undefined) is not a failure: the cadence must stay put.
+    const superseded = pollRun(true, () => undefined)
+    await sleep(10)
+    for (let i = 0; i < 4; i++) await superseded.state.next()
+    const d = superseded.state.delays
+    check('a superseded poll answer keeps the cadence (no failure backoff)',
+      d.length >= 4 && d.every((ms) => ms === 5000), `delays=${JSON.stringify(d.slice(0, 6))}`)
   }
   // An older desktop has no paneVisibility door: the chip's atom is then false, so the gate
   // must fall back to visible or every poll would be off for good.
@@ -1482,7 +1547,8 @@ async function gitopsScanOwnershipChecks() {
     const S = { status: null, statusError: '', picked: [], repos: [], repo: '', busy: '',
       projects: [], projectOwner: 'stale' }
     const refs = { refreshedAt: { current: 0 }, lastSig: { current: '' }, scanSeq: { current: 0 },
-      projectsSeq: { current: 0 } }
+      projectsSeq: { current: 0 }, refreshSeq: { current: 0 }, repoRef: { current: '' },
+      ownerSeq: { current: 0 } }
     const logs = []
     const api = async (url) => {
       logs.push(url)
@@ -1522,6 +1588,7 @@ async function gitopsScanOwnershipChecks() {
       'longestPath', 'normPath', 'statusSig', 'foldRow', 'refreshedAt', 'lastSig', 'scanSeq',
       'setStatus', 'setStatusError', 'setPicked', 'setRepos', 'setRepo', '$paneStatus',
       'setBusy', 'projectsSeq', 'setProjects', 'setProjectOwner', 'useCallback', 'console',
+      'refreshSeq', 'repoRef', 'ownerSeq',
       `${refreshSrc}\n${scanSrc}\n${projectsSrc}\nreturn { refresh, scan, loadProjects }`
     )(
       api, encodeURIComponent, { scanDepth: 6 },
@@ -1553,7 +1620,8 @@ async function gitopsScanOwnershipChecks() {
       setter('status'), setter('statusError'), setter('picked'), setter('repos'), setter('repo'),
       { set() {} },
       setter('busy'), refs.projectsSeq, setter('projects'), setter('projectOwner'),
-      (fn) => fn, { warn() {} }
+      (fn) => fn, { warn() {} },
+      refs.refreshSeq, refs.repoRef, refs.ownerSeq
     )
 
     return { S, logs, refs, ...apiObj }
@@ -1575,12 +1643,13 @@ async function gitopsScanOwnershipChecks() {
   // scan 发给 refresh 的代次：跨了代次的 /status 答案不得写状态。
   {
     const p = build()
+    p.refs.repoRef.current = '/w/a'
     p.refs.scanSeq.current = 1
     const stale = p.refresh('/w/a', '/w/a', true, 1)
     p.refs.scanSeq.current = 2
     const res = await stale
     check('a refresh superseded while its /status was in flight writes no status',
-      res === null && p.S.status === null && p.S.statusError === '',
+      res === undefined && p.S.status === null && p.S.statusError === '',
       `res=${JSON.stringify(res)} status=${JSON.stringify(p.S.status)}`)
   }
 
@@ -1593,6 +1662,38 @@ async function gitopsScanOwnershipChecks() {
     await stale
     check('a superseded project-list read does not overwrite the newer owner',
       p.S.projectOwner === 'id:/w/new', `owner=${p.S.projectOwner}`)
+  }
+
+  // 无 token 的 refresh（轮询/事件/仓库行/操作后）也必须守所有权：旧仓库的 /status 晚到
+  // 不能盖掉切过去的新仓库状态；仓库都切走了，没有新 refresh 时旧答案同样不得落盘。
+  {
+    const p = build()
+    p.refs.repoRef.current = '/w/a'
+    const stale = p.refresh('/w/a', '/w/a', false)
+    p.refs.repoRef.current = '/w/b'
+    await p.refresh('/w/b', '/w/b', false)
+    await stale
+    check('a tokenless refresh for the previous repo writes nothing after a switch',
+      p.S.status && p.S.status.path === '/w/b', `status.path=${p.S.status && p.S.status.path}`)
+  }
+  {
+    const p = build()
+    p.refs.repoRef.current = '/w/a'
+    const orphan = p.refresh('/w/a', '/w/a', false)
+    p.refs.repoRef.current = '/w/b'
+    const res = await orphan
+    check('a tokenless refresh for a repo the pane left discards its answer',
+      res === undefined && p.S.status === null, `res=${JSON.stringify(res)} status=${JSON.stringify(p.S.status)}`)
+  }
+  // 打开项目菜单的无参读取只刷新列表，不得顶掉在途的 owner 读取（否则当前项目标签丢失）。
+  {
+    const p = build()
+    const ownerRead = p.loadProjects('/w/a')
+    await p.loadProjects()
+    const owner = await ownerRead
+    check('a menu-open project list read does not cancel an in-flight owner read',
+      owner === undefined && p.S.projectOwner === 'id:/w/a' && p.S.projects.length === 1,
+      `owner=${p.S.projectOwner} projects=${p.S.projects.length}`)
   }
 }
 
@@ -1610,7 +1711,7 @@ function bubbleLayoutChecks() {
   }
 
   // `atom` is stubbed with a mutable atom; `store` is injected through setStore.
-  const api = new Function('atom', `${block}\nreturn { buildCss, bubbleFill, prefs, readPrefsFrom, savePrefs, PREF_DEFAULTS, normalizeColor, $prefs, stampNewest, groupBatchEffect, stripStampsIn, setStore: s => { store = s } }`)(
+  const api = new Function('atom', `${block}\nreturn { buildCss, bubbleFill, prefs, readPrefsFrom, savePrefs, PREF_DEFAULTS, normalizeColor, $prefs, stampNewest, stampGroup, groupBatchEffect, carriesGroup, contentRootsOf, addedNewestIn, setStore: s => { store = s } }`)(
     initial => {
       let value = initial
 
@@ -1867,12 +1968,16 @@ function bubbleLayoutChecks() {
       stripped.includes('if (animate && (newest !== previous || newest.getAttribute(NEWEST_ATTR) === null)) {') &&
       stripped.includes('if (previous && previous !== newest) {')
   )
+  const batchBlock = extract(source, ['function groupBatchEffect(records) {', '// ── settings page'])
   check(
-    'a batch is classified as touching a group / root, and every content root is rescanned (a swapped root gets stamped too)',
-    stripped.includes('const { touched, added } = groupBatchEffect(records)') &&
-      stripped.includes('for (const root of document.querySelectorAll(CONTENT_SLOT)) {') &&
-      stripped.includes('restamp(root, added || !stamped.has(root))') &&
-      /for \(const node of record\.removedNodes\) \{\s*stripStampsIn\(node\)/.test(stripped)
+    'mutation batches never query removed subtrees, and added groups take the incremental newest path',
+    Boolean(batchBlock) &&
+      !stripped.includes('stripStampsIn') &&
+      /for \(const node of record\.removedNodes \|\| \[\]\) \{\s*if \(node && node\.nodeType === 1\) \{\s*touched = true/.test(batchBlock) &&
+      stripped.includes('const candidate = addedNewestIn(root, records)') &&
+      stripped.includes('restamp(root, true, candidate || undefined)') &&
+      stripped.includes('restamp(root, false, previous)') &&
+      /if \(hasEntryAnimation\(p\)\) \{\s*startStamping\(\)\s*\} else \{\s*stopStamping\(\)/.test(stripped)
   )
   {
     const makeGroup = () => {
@@ -1935,7 +2040,7 @@ function bubbleLayoutChecks() {
 
     const reattached = makeGroup()
     reattached.setAttribute('data-bubble-layout-newest', '')
-    api.stripStampsIn(reattached)
+    reattached.attrs.delete('data-bubble-layout-newest')
     api.stampNewest(makeRoot([reattached]), reattached, true)
     check(
       'a node re-inserted without its stamp (same object, newest === previous) gets the attribute back',
@@ -1965,11 +2070,48 @@ function bubbleLayoutChecks() {
         rootSwappedIn.added
     )
 
-    const stampedGroup = makeGroup()
-    stampedGroup.setAttribute('data-bubble-layout-newest', '')
-    const detached = { nodeType: 1, getAttribute: () => null, querySelectorAll: () => [stampedGroup] }
-    api.stripStampsIn(detached)
-    check('stripStampsIn clears the stamp from a removed subtree', !stampedGroup.attrs.has('data-bubble-layout-newest'))
+    const removedTrap = {
+      nodeType: 1,
+      getAttribute: () => {
+        throw new Error('removed subtree was queried')
+      },
+      querySelector: () => {
+        throw new Error('removed subtree was queried')
+      },
+      querySelectorAll: () => {
+        throw new Error('removed subtree was queried')
+      }
+    }
+    const detachedRemoval = api.groupBatchEffect([{ addedNodes: [], removedNodes: [removedTrap] }])
+    check(
+      'a removed element marks a batch touched without ever querying the detached subtree',
+      detachedRemoval.touched && !detachedRemoval.added
+    )
+
+    const cachedOldest = makeGroup()
+    const cachedNewest = makeGroup()
+    const addedCandidate = makeGroup()
+    const fakeRoot = {
+      contains: node => node === cachedOldest || node === cachedNewest || node === addedCandidate,
+      querySelectorAll: selector => (selector === "[data-slot='aui_message-group']" ? [cachedOldest, cachedNewest] : [])
+    }
+    const addedRecord = [{ target: { nodeType: 1, closest: () => fakeRoot }, addedNodes: [addedCandidate], removedNodes: [] }]
+    const roots = [...api.contentRootsOf(addedRecord)]
+    check(
+      'an added group resolves to the newest candidate directly (root scan only when no candidate)',
+      roots.length === 1 && roots[0] === fakeRoot && api.addedNewestIn(fakeRoot, addedRecord) === addedCandidate
+    )
+    const addedTrap = {
+      nodeType: 1,
+      matches: () => true,
+      getAttribute: () => null,
+      childElementCount: 0,
+      querySelector: () => null
+    }
+    check(
+      'a node carrying the group slot is touched by carriesGroup, a leaf without it is not',
+      api.carriesGroup(addedTrap) === false && api.carriesGroup(makeGroup()) === true
+    )
   }
   check(
     'only the user bubble animates (core already slides each assistant message in)',
@@ -2035,6 +2177,388 @@ function bubbleLayoutChecks() {
   )
   const reset = api.savePrefs(defaults)
   check('the reset path writes the defaults', JSON.stringify(reset) === JSON.stringify(defaults) && JSON.stringify(api.prefs()) === JSON.stringify(defaults))
+
+  // ── observer lifecycle (E9) + mutation hot path (E7) ─────────────────────
+  // Drive the real register() against a tiny DOM: enterMs = 0 creates no
+  // observer and writes no stamp; enabling re-observes and snaps; disabling
+  // disconnects and clears; a 600-group transcript adds one group without a
+  // root querySelectorAll; removing a group never queries its detached node.
+  {
+    const strippedPlugin = source
+      .replace(/^import[\s\S]*?from\s+'[^']+'\r?\n/gm, '')
+      .replace('export default {', 'const plugin = {')
+    const matchesFake = (node, selector) =>
+      selector.split(',').some(raw => {
+        const sel = raw.trim()
+
+        if (!sel) {
+          return false
+        }
+
+        if (sel.startsWith('[') && sel.endsWith(']')) {
+          const inner = sel.slice(1, -1)
+          const eq = inner.indexOf('=')
+
+          if (eq === -1) {
+            return node.hasAttribute(inner.trim())
+          }
+
+          const name = inner.slice(0, eq).trim()
+          const value = inner
+            .slice(eq + 1)
+            .trim()
+            .replace(/^['"]|['"]$/g, '')
+
+          return node.getAttribute(name) === value
+        }
+
+        if (sel.startsWith('.')) {
+          return false
+        }
+
+        return node.tagName.toLowerCase() === sel.toLowerCase()
+      })
+    const makeFakeEl = (tag, attrs = {}, text = '') => {
+      const attrMap = new Map(Object.entries(attrs))
+      const el = {
+        nodeType: 1,
+        tagName: tag,
+        children: [],
+        parentNode: null,
+        parentElement: null,
+        textContent: text,
+        get childElementCount() {
+          return this.children.length
+        },
+        getAttribute: name => (attrMap.has(name) ? attrMap.get(name) : null),
+        setAttribute: (name, value) => {
+          attrMap.set(name, String(value))
+        },
+        hasAttribute: name => attrMap.has(name),
+        removeAttribute: name => {
+          attrMap.delete(name)
+        },
+        matches: selector => matchesFake(el, selector),
+        closest(selector) {
+          let node = this
+
+          while (node) {
+            if (node.nodeType === 1 && matchesFake(node, selector)) {
+              return node
+            }
+
+            node = node.parentNode
+          }
+
+          return null
+        },
+        appendChild(child) {
+          child.parentNode = this
+          child.parentElement = this
+          this.children.push(child)
+          return child
+        },
+        removeChild(child) {
+          const at = this.children.indexOf(child)
+
+          if (at !== -1) {
+            this.children.splice(at, 1)
+          }
+
+          child.parentNode = null
+          child.parentElement = null
+          return child
+        },
+        contains(node) {
+          let current = node
+
+          while (current) {
+            if (current === this) {
+              return true
+            }
+
+            current = current.parentNode
+          }
+
+          return false
+        },
+        querySelector(selector) {
+          for (const child of this.children) {
+            if (child.nodeType === 1) {
+              if (matchesFake(child, selector)) {
+                return child
+              }
+
+              const inner = child.querySelector(selector)
+
+              if (inner) {
+                return inner
+              }
+            }
+          }
+
+          return null
+        },
+        querySelectorAll(selector) {
+          const found = []
+
+          for (const child of this.children) {
+            if (child.nodeType === 1) {
+              if (matchesFake(child, selector)) {
+                found.push(child)
+              }
+
+              found.push(...child.querySelectorAll(selector))
+            }
+          }
+
+          return found
+        },
+        compareDocumentPosition(other) {
+          const a = this.parentNode ? this.parentNode.children.indexOf(this) : -1
+          const b = other && other.parentNode === this.parentNode ? other.parentNode.children.indexOf(other) : -1
+
+          return b > a ? 4 : 0
+        },
+        remove() {
+          if (this.parentNode) {
+            this.parentNode.removeChild(this)
+          }
+        }
+      }
+
+      return el
+    }
+    const body = makeFakeEl('body')
+    const root = makeFakeEl('div', { 'data-slot': 'aui_thread-content' })
+    body.appendChild(root)
+    const group = id => makeFakeEl('div', { 'data-slot': 'aui_message-group', 'data-test-id': id })
+    const g1 = group('g1')
+    const g2 = group('g2')
+    root.appendChild(g1)
+    root.appendChild(g2)
+    const rootQsa = { count: 0 }
+    const originalRootQsa = root.querySelectorAll.bind(root)
+    root.querySelectorAll = selector => {
+      if (selector === "[data-slot='aui_message-group']") {
+        rootQsa.count += 1
+      }
+
+      return originalRootQsa(selector)
+    }
+    const styleEl = { id: '', textContent: '', remove() {} }
+    const document = {
+      body,
+      documentElement: body,
+      head: { appendChild: el => { styleEl.id = el.id; styleEl.textContent = el.textContent } },
+      getElementById: () => null,
+      createElement: () => styleEl,
+      querySelectorAll: selector => {
+        if (selector === '[data-bubble-layout-newest]') {
+          const list = []
+          const walk = node => {
+            for (const child of node.children) {
+              if (child.nodeType === 1) {
+                if (child.hasAttribute('data-bubble-layout-newest')) {
+                  list.push(child)
+                }
+
+                walk(child)
+              }
+            }
+          }
+          walk(body)
+          return list
+        }
+
+        if (selector === "[data-slot='aui_thread-content']") {
+          return [root]
+        }
+
+        return []
+      }
+    }
+    let observerCallback = null
+    const observerStats = { created: 0, observed: 0, disconnected: 0 }
+    class FakeMutationObserver {
+      constructor(callback) {
+        observerCallback = callback
+        observerStats.created += 1
+        this.observing = false
+      }
+      observe() {
+        observerStats.observed += 1
+        this.observing = true
+      }
+      disconnect() {
+        if (this.observing) {
+          this.observing = false
+          observerStats.disconnected += 1
+        }
+      }
+    }
+    const storageData = { prefs: { enterMs: 0 } }
+    const disposers = []
+    const atomWithListeners = initial => {
+      let value = initial
+      const listeners = new Set()
+
+      return {
+        get: () => value,
+        set: next => {
+          value = next
+          listeners.forEach(fn => fn())
+        },
+        subscribe: fn => {
+          listeners.add(fn)
+          fn()
+          return () => listeners.delete(fn)
+        }
+      }
+    }
+    const dyn = new Function(
+      'atom', 'useState', 'jsx', 'jsxs', 'Button', 'Input', 'Select', 'SelectContent', 'SelectItem',
+      'SelectTrigger', 'SelectValue', 'host', 'usePluginI18n', 'useValue', 'document', 'MutationObserver',
+      `${strippedPlugin}\nreturn { plugin, savePrefs }`
+    )(
+      atomWithListeners, v => [v, () => {}], () => null, () => null, () => null, () => null, () => null, () => null, () => null,
+      () => null, () => null, { notify() {} }, () => key => key, v => v, document, FakeMutationObserver
+    )
+    dyn.plugin.register({
+      storage: {
+        get: (key, fallback) => (key in storageData ? storageData[key] : fallback),
+        set: (key, value) => { storageData[key] = value }
+      },
+      i18n: { register: () => () => {} },
+      onDispose: fn => disposers.push(fn)
+    })
+    check(
+      'enterMs 0 registers without an observer and stamps nothing',
+      observerStats.created === 0 &&
+        observerStats.observed === 0 &&
+        !g2.hasAttribute('data-bubble-layout-newest') &&
+        !g1.hasAttribute('data-bubble-layout-newest')
+    )
+    dyn.savePrefs({ enterMs: 260 })
+    check(
+      're-enabling the entry animation observes and snaps the newest stamp',
+      observerStats.created === 1 &&
+        observerStats.observed === 1 &&
+        g2.hasAttribute('data-bubble-layout-newest') &&
+        !g1.hasAttribute('data-bubble-layout-newest')
+    )
+    dyn.savePrefs({ enterMs: 0 })
+    check(
+      'turning the animation off disconnects the observer and clears every stamp',
+      observerStats.disconnected === 1 &&
+        !g1.hasAttribute('data-bubble-layout-newest') &&
+        !g2.hasAttribute('data-bubble-layout-newest')
+    )
+    dyn.savePrefs({ enterMs: 260 })
+    check('turning it back on observes again and restamps the newest', observerStats.observed === 2 && g2.hasAttribute('data-bubble-layout-newest'))
+
+    let lastOlder = null
+
+    for (let i = 3; i <= 600; i += 1) {
+      lastOlder = group(`g${i}`)
+      root.appendChild(lastOlder)
+    }
+
+    const g600b = group('g600b')
+    root.appendChild(g600b)
+    rootQsa.count = 0
+    observerCallback([{ target: root, addedNodes: [g600b], removedNodes: [] }])
+    check(
+      'adding one group stamps it without a full root querySelectorAll (600 groups)',
+      rootQsa.count === 0 &&
+        g600b.hasAttribute('data-bubble-layout-newest') &&
+        !g2.hasAttribute('data-bubble-layout-newest')
+    )
+
+    const removalTrap = {
+      nodeType: 1,
+      getAttribute: () => {
+        throw new Error('detached subtree was queried')
+      },
+      querySelector: () => {
+        throw new Error('detached subtree was queried')
+      },
+      querySelectorAll: () => {
+        throw new Error('detached subtree was queried')
+      }
+    }
+    let trapThrew = false
+
+    try {
+      observerCallback([{ target: root, addedNodes: [], removedNodes: [removalTrap] }])
+    } catch {
+      trapThrew = true
+    }
+
+    check(
+      'removing an element never queries the detached removed node and keeps the tracked newest',
+      !trapThrew && g600b.hasAttribute('data-bubble-layout-newest')
+    )
+
+    root.removeChild(g600b)
+    observerCallback([{ target: root, addedNodes: [], removedNodes: [g600b] }])
+    check(
+      'removing the stamped newest drops its stamp without replaying the animation on the older row',
+      !g600b.hasAttribute('data-bubble-layout-newest') && !lastOlder.hasAttribute('data-bubble-layout-newest')
+    )
+
+    const rootRemovedTrap = {
+      nodeType: 1,
+      matches: () => true,
+      getAttribute: () => null,
+      querySelector: () => {
+        throw new Error('detached root was queried')
+      },
+      querySelectorAll: () => {
+        throw new Error('detached root was queried')
+      }
+    }
+    let rootTrapThrew = false
+
+    try {
+      observerCallback([{ target: body, addedNodes: [], removedNodes: [rootRemovedTrap] }])
+    } catch {
+      rootTrapThrew = true
+    }
+
+    check('detaching a whole transcript root walks no removed subtree', !rootTrapThrew)
+
+    const detachedRoot = makeFakeEl('div', { 'data-slot': 'aui_thread-content' })
+    detachedRoot.isConnected = false
+    const detachedTarget = makeFakeEl('div')
+    detachedRoot.appendChild(detachedTarget)
+    detachedRoot.querySelectorAll = () => {
+      throw new Error('detached root was queried')
+    }
+    let detachedBatchThrew = false
+
+    try {
+      observerCallback([{ target: detachedTarget, addedNodes: [], removedNodes: [{ nodeType: 1 }] }])
+    } catch {
+      detachedBatchThrew = true
+    }
+
+    check('a root detached within the same batch is never scanned', !detachedBatchThrew)
+
+    const root2 = makeFakeEl('div', { 'data-slot': 'aui_thread-content' })
+    const h1 = group('h1')
+    const h2 = group('h2')
+    root2.appendChild(h1)
+    root2.appendChild(h2)
+    body.appendChild(root2)
+    observerCallback([{ target: body, addedNodes: [root2], removedNodes: [rootRemovedTrap] }])
+    check(
+      'a swapped-in content root is stamped with its newest group',
+      h2.hasAttribute('data-bubble-layout-newest') && !h1.hasAttribute('data-bubble-layout-newest')
+    )
+    disposers.forEach(fn => fn())
+  }
+
 }
 
 // ── 2f. bubble-process · CSS scope, labels, prefs, turn latch ─────────────────
@@ -2123,25 +2647,103 @@ return { buildCss }`
 
   // 2) The label stays neutral: no tool name, command or preview may reach
   //    the line (the removed describeTool mapping must not come back).
-  const helpers = extract(source, ['const isChinese = () =>', 'const $activity'])
+  const helpers = extract(source, ['const MESSAGES = {', 'const $activity'])
   const plainSource = stripJsComments(source)
   if (!helpers) {
-    fail('could not extract the locale helpers from bubble-process')
+    fail('could not extract the i18n helpers from bubble-process')
   } else {
-    const make = lang =>
+    const make = document =>
       new Function(
-        `const document = { documentElement: { lang: '${lang}' } }
-const navigator = { language: '${lang}' }
+        'document',
+        `const I18N_NS = 'process'
 ${helpers}
-return { label, zh }`
-      )()
-    check('the idle label is the neutral 处理中', make('zh-CN').label() === '处理中')
-    check('the English label is neutral too', make('en-US').label() === 'Working')
+return { MESSAGES, translate, label, setI18n: runtime => { i18nRef = runtime } }`
+      )(document)
+    const i18nApi = make()
+    const requiredKeys = [
+      'settings.intro',
+      'settings.toolRows',
+      'settings.coreRow',
+      'settings.lineHeightPx',
+      'settings.gapPx',
+      'settings.settleMs',
+      'settings.range',
+      'button.save',
+      'button.reset',
+      'toast.saved',
+      'line.working',
+      'line.step',
+      'line.stepTimer',
+      'activity.writing',
+      'activity.summarizing',
+      'activity.waitingApproval',
+      'activity.waitingReply',
+      'activity.waitingConnection',
+      'activity.waitingCredential',
+      'activity.waitingPermission',
+      'activity.waitingCode',
+      'activity.waitingSignIn',
+      'activity.waitingUnlock'
+    ]
+    const missingKeys = requiredKeys.filter(
+      key => !hasCopy(i18nApi.MESSAGES.zh, key) || !hasCopy(i18nApi.MESSAGES.en, key)
+    )
+    check(
+      'the process i18n bundle carries the same leaf key set in zh and en, and every key resolves in both',
+      JSON.stringify(leafPaths(i18nApi.MESSAGES.zh).sort()) === JSON.stringify(leafPaths(i18nApi.MESSAGES.en).sort()) &&
+        missingKeys.length === 0,
+      missingKeys.join(', ')
+    )
+    check(
+      'the built-in fallback copy is the neutral 处理中 string',
+      i18nApi.label() === '处理中' &&
+        i18nApi.translate('line.step', 3) === '第 3 步' &&
+        i18nApi.translate('line.stepTimer', 4) === '本步 4s' &&
+        i18nApi.translate('settings.range', 0, 64) === '允许范围 0–64，超出会被夹到边界'
+    )
+    const enFallback = make({
+      documentElement: { getAttribute: name => (name === 'lang' ? 'en-US' : null) }
+    })
+    check(
+      'with no plugin i18n runtime the fallback copy follows an English host document',
+      enFallback.translate('line.working') === 'Working' && enFallback.translate('line.step', 2) === 'Step 2'
+    )
+    const zhHostFallback = make({
+      documentElement: { getAttribute: name => (name === 'lang' ? 'zh-CN' : null) }
+    })
+    check('a zh host document keeps the zh fallback copy', zhHostFallback.translate('line.working') === '处理中')
+    i18nApi.setI18n({
+      t: (key, ...args) => {
+        const value =
+          ({
+            'process.line.working': 'Working-i18n',
+            'process.activity.writing': 'Writing-i18n',
+            'process.line.step': n => `Step ${n}-i18n`
+          })[key] ?? key
+
+        return typeof value === 'function' ? value(...args) : value
+      }
+    })
+    check(
+      'the label and copy resolve through the plugin i18n runtime, not document.documentElement.lang',
+      i18nApi.label() === 'Working-i18n' &&
+        i18nApi.translate('activity.writing') === 'Writing-i18n' &&
+        i18nApi.translate('line.step', 2) === 'Step 2-i18n'
+    )
+    i18nApi.setI18n(null)
+    check(
+      'the module merges its messages into the veneer bundle and no longer reads the html lang',
+      source.includes('messages: MESSAGES') &&
+        source.includes('usePluginI18n(VENEER_ID)') &&
+        !source.includes('documentElement.lang') &&
+        !source.includes('isChinese') &&
+        !source.includes('navigator.language')
+    )
     check(
       'gateway states use generic wait labels, never tool detail',
-      plainSource.includes("onLive('message.delta', () => setActivity(zh('生成回复', 'Writing the reply')))") &&
-        plainSource.includes("setActivity(zh('整理上下文', 'Summarizing the thread'))") &&
-        plainSource.includes("onWaiting('approval.request', zh('等待批准', 'Waiting for approval'))")
+      plainSource.includes("onLive('message.delta', () => setActivity(translate('activity.writing')))") &&
+        plainSource.includes("setActivity(translate('activity.summarizing'))") &&
+        plainSource.includes("onWaiting('approval.request', translate('activity.waitingApproval'))")
     )
     check(
       'reasoning deltas refresh only the latch — the handler prints no text',
@@ -2364,26 +2966,132 @@ return { live, bumpPending, resetPending, focusedLive, pinUnscoped, tick, state:
   if (!foldBlock) {
     fail('could not extract the settled-work fold guard from bubble-process')
   } else {
-    let query = []
-    const document = { querySelectorAll: () => query }
-    const api = new Function('document', `${foldBlock}\nreturn { collapseOpenWorkFolds, blockWorkFoldToggle }`)(document)
+    const makeToggle = expanded => {
+      const attrs = { 'aria-expanded': String(expanded) }
+      let clicks = 0
 
-    let clicks = 0
-    const attrs = {}
-    const openToggle = {
-      hasAttribute: name => name in attrs,
-      setAttribute: (name, value) => {
-        attrs[name] = value
-      },
-      click: () => {
-        clicks += 1
+      return {
+        attrs,
+        get clicks() {
+          return clicks
+        },
+        hasAttribute: name => name in attrs,
+        getAttribute: name => (name in attrs ? attrs[name] : null),
+        setAttribute: (name, value) => {
+          attrs[name] = String(value)
+        },
+        removeAttribute: name => {
+          delete attrs[name]
+        },
+        click: () => {
+          clicks += 1
+        }
       }
     }
-    query = [openToggle]
-    api.collapseOpenWorkFolds()
-    api.collapseOpenWorkFolds()
-    check('an open settled fold is clicked shut once', clicks === 1 && attrs['data-bp-fold-closed'] === '')
+    const makeDoc = toggles => ({
+      querySelectorAll: selector => {
+        if (selector === '[data-bp-fold-closed]') {
+          return toggles.filter(toggle => toggle.hasAttribute('data-bp-fold-closed'))
+        }
 
+        if (selector === '[data-bp-fold-closed]:not([aria-expanded="true"])') {
+          return toggles.filter(
+            toggle => toggle.hasAttribute('data-bp-fold-closed') && toggle.getAttribute('aria-expanded') !== 'true'
+          )
+        }
+
+        if (selector.includes('aria-expanded="true"')) {
+          return toggles.filter(toggle => toggle.getAttribute('aria-expanded') === 'true')
+        }
+
+        return []
+      }
+    })
+    const makeFoldApi = toggles => {
+      const document = makeDoc(toggles)
+
+      return new Function(
+        'document',
+        `${foldBlock}\nreturn { collapseOpenWorkFolds, blockWorkFoldToggle, clearFoldClosedMarks }`
+      )(document)
+    }
+
+    {
+      const openToggle = makeToggle(true)
+      const api = makeFoldApi([openToggle])
+      api.collapseOpenWorkFolds()
+      api.collapseOpenWorkFolds()
+      check(
+        'an open settled fold is clicked shut once',
+        openToggle.clicks === 1 && openToggle.attrs['data-bp-fold-closed'] === ''
+      )
+    }
+    {
+      // D4: a mark left on a fold React already reports closed is stale; clearing
+      // it lets a later open fold be folded again instead of staying stuck open.
+      const closed = makeToggle(false)
+      closed.setAttribute('data-bp-fold-closed', '')
+      const api = makeFoldApi([closed])
+      api.collapseOpenWorkFolds()
+      check('a stale fold mark on a closed toggle is cleared', !closed.attrs['data-bp-fold-closed'] && closed.clicks === 0)
+
+      const reopened = makeToggle(true)
+      reopened.setAttribute('data-bp-fold-closed', '')
+      const apiGuard = makeFoldApi([reopened])
+      apiGuard.collapseOpenWorkFolds()
+      const skippedWhileExpanded = reopened.clicks === 0 && reopened.attrs['data-bp-fold-closed'] === ''
+      reopened.attrs['aria-expanded'] = 'false'
+      apiGuard.collapseOpenWorkFolds()
+      const clearedAfterClose = !reopened.attrs['data-bp-fold-closed']
+      reopened.attrs['aria-expanded'] = 'true'
+      apiGuard.collapseOpenWorkFolds()
+      check(
+        'a reopened fold with an old mark is clicked shut once the stale mark clears',
+        skippedWhileExpanded && clearedAfterClose && reopened.clicks === 1 && reopened.attrs['data-bp-fold-closed'] === ''
+      )
+    }
+    {
+      const stampedOpen = makeToggle(true)
+      stampedOpen.setAttribute('data-bp-fold-closed', '')
+      const stampedClosed = makeToggle(false)
+      stampedClosed.setAttribute('data-bp-fold-closed', '')
+      const api = makeFoldApi([stampedOpen, stampedClosed])
+      api.clearFoldClosedMarks()
+      check(
+        'teardown clears every transient fold mark from the document',
+        !stampedOpen.attrs['data-bp-fold-closed'] && !stampedClosed.attrs['data-bp-fold-closed']
+      )
+    }
+    {
+      // Re-enabling the module starts from clean marks: an expanded fold that
+      // still carried a mark from the previous instance is folded shut.
+      const staleOpen = makeToggle(true)
+      staleOpen.setAttribute('data-bp-fold-closed', '')
+      const api = makeFoldApi([staleOpen])
+      api.clearFoldClosedMarks()
+      api.collapseOpenWorkFolds()
+      check(
+        'a fresh registration clears old marks and folds a still-open fold',
+        staleOpen.clicks === 1 && staleOpen.attrs['data-bp-fold-closed'] === ''
+      )
+    }
+    const disposeAt = source.indexOf('ctx.onDispose(() => {')
+    const disposeEnd = disposeAt === -1 ? -1 : source.indexOf('\n    }\n', disposeAt)
+    const disposeBlock =
+      disposeAt !== -1 && disposeEnd > disposeAt ? source.slice(disposeAt, disposeEnd) : ''
+    check(
+      'onDispose handler clears leftover fold marks',
+      disposeBlock.includes('disposed = true') && disposeBlock.includes('clearFoldClosedMarks()')
+    )
+    const registerAt = source.indexOf('register(ctx) {')
+    const registerSource = registerAt === -1 ? '' : source.slice(registerAt)
+    check(
+      'a fresh register clears leftover fold marks before folding open work rows',
+      /clearFoldClosedMarks\(\)\s*\n\s*collapseOpenWorkFolds\(\)/.test(registerSource) &&
+        (registerSource.match(/clearFoldClosedMarks\(\)/g) || []).length === 2
+    )
+
+    const api = makeFoldApi([])
     const ev = (isTrusted, onToggle) => {
       const event = {
         isTrusted,
@@ -2532,6 +3240,686 @@ return { resolveLive }`
       !plainSource.includes('bp-live') && plainSource.includes('const pair = livePairIn(target)')
     )
   }
+
+  // E10b: the 1s tick keeps its chain armed in a hidden window but skips text writes.
+  const tickBlock = extract(source, ['    const armTick = () => {', '    /** Step count for a non-focused running pane.'])
+  if (!tickBlock) {
+    fail('could not extract armTick from bubble-process')
+  } else {
+    const doc = { visibilityState: 'hidden' }
+    const state = { timers: [], paints: 0, other: 0 }
+    const api = new Function(
+      'document', 'anyPaneLive', 'scheduleTimeout', 'paintText', 'paintOtherTimers', '$turn',
+      `let tickArmed = false, disposed = false\n${tickBlock}\nreturn { armTick }`
+    )(
+      doc,
+      () => true,
+      (fn, ms) => {
+        state.timers.push({ fn, ms })
+        return () => {}
+      },
+      () => {
+        state.paints += 1
+      },
+      () => {
+        state.other += 1
+      },
+      { get: () => true }
+    )
+    api.armTick()
+    check('the live tick arms a 1s timer', state.timers.length === 1 && state.timers[0].ms === 1000)
+    state.timers.shift().fn()
+    check(
+      'a hidden window skips paintText/paintOtherTimers but re-arms the tick',
+      state.paints === 0 && state.other === 0 && state.timers.length === 1
+    )
+    doc.visibilityState = 'visible'
+    state.timers.shift().fn()
+    check(
+      'a visible window paints both timers again',
+      state.paints === 1 && state.other === 1 && state.timers.length === 1
+    )
+  }
+
+  // E6: unrelated body mutations are filtered; an idle paint early-returns
+  // before scanning the transcript.
+  const paintBlock = extract(source, ['    const paint = () => {', '    const isOwnLineTarget = target => {'])
+  if (!paintBlock) {
+    fail('could not extract paint from bubble-process')
+  } else {
+    const makePaint = ({ turn = false, line = null, paneMap = new Map() } = {}) => {
+      const calls = { collapse: 0, focused: 0, resolve: 0, ensure: 0, text: 0, reset: 0, other: 0, arm: 0 }
+      const api = new Function(
+        'document', 'disposed', 'collapseOpenWorkFolds', '$turn', 'paneStates', 'line',
+        'focusedThread', 'dropPaneState', 'resolveLive', 'ensureLine', 'paintText', 'resetLine',
+        'paintOtherPanes', 'anyPaneLive', 'armTick', 'scheduleTimeout',
+        `let lastFoldSweep = 0, repaintPending = false\n${paintBlock}\nreturn { paint, scheduleRepaint }`
+      )(
+        {}, false,
+        () => {
+          calls.collapse += 1
+        },
+        { get: () => turn },
+        paneMap,
+        line,
+        () => {
+          calls.focused += 1
+          return { id: 'thread' }
+        },
+        () => {},
+        () => {
+          calls.resolve += 1
+          return { anchor: {} }
+        },
+        () => {
+          calls.ensure += 1
+        },
+        () => {
+          calls.text += 1
+        },
+        () => {
+          calls.reset += 1
+        },
+        () => {
+          calls.other += 1
+        },
+        () => turn || paneMap.size > 0,
+        () => {
+          calls.arm += 1
+        },
+        () => () => {}
+      )
+      return { api, calls }
+    }
+
+    const idle = makePaint()
+    idle.api.paint()
+    check(
+      'an idle paint skips the focused transcript work after the fold sweep, but still scans other panes',
+      idle.calls.collapse === 1 &&
+        idle.calls.focused === 0 &&
+        idle.calls.resolve === 0 &&
+        idle.calls.ensure === 0 &&
+        idle.calls.reset === 0 &&
+        idle.calls.other === 1 &&
+        idle.calls.arm === 0
+    )
+    const running = makePaint({ turn: true })
+    running.api.paint()
+    check(
+      'a running turn still resolves the live pair, mounts the line and arms the tick',
+      running.calls.focused === 1 &&
+        running.calls.resolve === 1 &&
+        running.calls.ensure === 1 &&
+        running.calls.text === 1 &&
+        running.calls.other === 1 &&
+        running.calls.arm === 1
+    )
+  }
+
+  // Regression: an idle focused chat (turn=false, empty paneStates, a line that
+  // was reset by stopTurn) must still discover a non-focused visible pane that
+  // is running and mount its own status line.
+  const paintBlockForPanes = extract(source, ['    const paint = () => {', '    const isOwnLineTarget = target => {'])
+  const paintOtherPanesBlock = extract(source, [
+    '    const paintOtherPanes = skipThread => {',
+    '    /**\n     * The settled "Worked for Xs" line'
+  ])
+  if (!paintBlockForPanes || !paintOtherPanesBlock) {
+    fail('could not extract paint/paintOtherPanes from bubble-process')
+  } else {
+    const anchor = {
+      children: [],
+      appendChild(el) {
+        el.parentNode = this
+        this.children.push(el)
+      }
+    }
+    const runningThread = { id: 'other-pane', getClientRects: () => [{}] }
+    const runningPair = { id: 'running-pair' }
+    const paneMap = new Map()
+    const calls = { focused: 0, resolve: 0, ensure: 0, text: 0, reset: 0, arm: 0, paneText: 0 }
+    const api = new Function(
+      'document', 'disposed', 'collapseOpenWorkFolds', '$turn', 'paneStates', 'line', 'lineMounted',
+      'focusedThread', 'focusedSurface', 'host', 'dropPaneState', 'resolveLive', 'ensureLine', 'paintText', 'resetLine',
+      'anyPaneLive', 'armTick', 'scheduleTimeout', 'prefs', 'THREAD_SLOT', 'isAttached',
+      'livePairIn', 'pairIsBusy', 'pickAnchor', 'makeLine', 'paintPaneText', 'paneStep',
+      `let lastFoldSweep = 0, repaintPending = false
+${paintOtherPanesBlock}
+${paintBlockForPanes}
+return { paint, paintOtherPanes }`
+    )(
+      { querySelectorAll: selector => (selector === '[data-slot="thread"]' ? [runningThread] : []) },
+      false,
+      () => {},
+      { get: () => false },
+      paneMap,
+      { el: { parentNode: null } },
+      false,
+      () => {
+        calls.focused += 1
+        return null
+      },
+      () => null,
+      { state: { focusedStoredSessionId: { get: () => null } } },
+      () => {},
+      () => {
+        calls.resolve += 1
+        return null
+      },
+      () => {
+        calls.ensure += 1
+      },
+      () => {
+        calls.text += 1
+      },
+      () => {
+        calls.reset += 1
+      },
+      () => paneMap.size > 0,
+      () => {
+        calls.arm += 1
+      },
+      () => () => {},
+      () => ({ settleMs: 3000 }),
+      '[data-slot="thread"]',
+      () => true,
+      () => runningPair,
+      () => true,
+      () => anchor,
+      () => ({ el: { parentNode: null }, label: {}, step: {}, stepTimer: {}, timer: {} }),
+      () => {
+        calls.paneText += 1
+      },
+      () => 0
+    )
+    api.paint()
+    const state = paneMap.get(runningThread)
+    check(
+      'idle focus still discovers a visible running pane and mounts its own line',
+      state?.line?.el.parentNode === anchor &&
+        anchor.children.includes(state.line.el) &&
+        calls.paneText === 1 &&
+        calls.focused === 0 &&
+        calls.arm === 1,
+      `panes=${paneMap.size}`
+    )
+  }
+
+  // Regression gate: an idle paint must still discover a non-focused running
+  // pane WITHOUT doing getClientRects / turn-pair queries on the focused
+  // transcript. Drives the real paint + paintOtherPanes (no stub).
+  const focusedSurfaceBlock =
+    extract(source, [
+      '    /** The focused chat surface chosen from layout attributes only (no getClientRects). */',
+      '    /** The visible thread that belongs to the focused chat. */'
+    ]) || ''
+  const paintBlockForGate = extract(source, ['    const paint = () => {', '    const isOwnLineTarget = target => {'])
+  const paintOtherPanesBlockForGate = extract(source, [
+    '    const paintOtherPanes = skipThread => {',
+    '    /**\n     * The settled "Worked for Xs" line'
+  ])
+  if (!paintBlockForGate || !paintOtherPanesBlockForGate) {
+    fail('could not extract paint/paintOtherPanes from bubble-process')
+  } else {
+    const gateAnchor = {
+      children: [],
+      appendChild(el) {
+        el.parentNode = this
+        this.children.push(el)
+      }
+    }
+    const queryLog = []
+    const livePairCalls = []
+    const makeThread = (name, pairs) => ({
+      name,
+      pairs,
+      getClientRectsCalls: 0,
+      turnPairQueries: 0,
+      getClientRects() {
+        this.getClientRectsCalls += 1
+        return [{}]
+      },
+      querySelectorAll(selector) {
+        if (selector === '[data-slot="aui_turn-pair"]') {
+          this.turnPairQueries += 1
+          return this.pairs
+        }
+        return []
+      },
+      querySelector() {
+        return null
+      }
+    })
+    const gateRunningThread = makeThread('other-pane', [{ id: 'running-pair' }])
+    const gateFocusedThread = makeThread('focused-idle', [])
+    const gateFocusedSurface = {
+      getAttribute: name => (name === 'data-session-anchor' ? 'workspace' : null),
+      hasAttribute: () => false,
+      contains: node => node === gateFocusedThread
+    }
+    const gateOtherSurface = {
+      getAttribute: name => (name === 'data-session-anchor' ? 'session-tile:other' : null),
+      hasAttribute: name => name === 'data-chat-unfocused',
+      contains: node => node === gateRunningThread
+    }
+    const gatePaneMap = new Map()
+    const gateCalls = {
+      focused: 0,
+      resolve: 0,
+      ensure: 0,
+      text: 0,
+      reset: 0,
+      arm: 0,
+      paneText: 0,
+      makeLine: 0,
+      pairBusy: []
+    }
+    const gateApi = new Function(
+      'document', 'host', 'disposed', 'collapseOpenWorkFolds', '$turn', 'paneStates', 'line', 'lineMounted',
+      'focusedThread', 'dropPaneState', 'resolveLive', 'ensureLine', 'paintText', 'resetLine',
+      'anyPaneLive', 'armTick', 'scheduleTimeout', 'prefs', 'THREAD_SLOT', 'isAttached',
+      'livePairIn', 'pairIsBusy', 'pickAnchor', 'makeLine', 'paintPaneText', 'paneStep',
+      `let lastFoldSweep = 0, repaintPending = false
+${focusedSurfaceBlock}
+${paintOtherPanesBlockForGate}
+${paintBlockForGate}
+return { paint }`
+    )(
+      {
+        querySelectorAll: selector => {
+          queryLog.push(selector)
+
+          if (selector === '[data-chat-surface]') {
+            return [gateFocusedSurface, gateOtherSurface]
+          }
+
+          if (selector === '[data-slot="thread"]') {
+            return [gateFocusedThread, gateRunningThread]
+          }
+
+          return []
+        }
+      },
+      { state: { focusedStoredSessionId: { get: () => null } } },
+      false,
+      () => {},
+      { get: () => false },
+      gatePaneMap,
+      { el: { parentNode: null } },
+      false,
+      () => {
+        gateCalls.focused += 1
+        return null
+      },
+      (thread, state) => {
+        if (state.line?.el.parentNode) {
+          state.line.el.parentNode = null
+        }
+
+        gatePaneMap.delete(thread)
+      },
+      () => {
+        gateCalls.resolve += 1
+        return null
+      },
+      () => {
+        gateCalls.ensure += 1
+      },
+      () => {
+        gateCalls.text += 1
+      },
+      () => {
+        gateCalls.reset += 1
+      },
+      () => gatePaneMap.size > 0,
+      () => {
+        gateCalls.arm += 1
+      },
+      () => () => {},
+      () => ({ settleMs: 3000 }),
+      '[data-slot="thread"]',
+      () => true,
+      thread => {
+        livePairCalls.push(thread)
+        const pairs = thread.querySelectorAll('[data-slot="aui_turn-pair"]')
+        return pairs[pairs.length - 1] || null
+      },
+      pair => {
+        gateCalls.pairBusy.push(pair)
+        return pair.id === 'running-pair'
+      },
+      () => gateAnchor,
+      () => {
+        gateCalls.makeLine += 1
+        return { el: { parentNode: null }, label: {}, step: {}, stepTimer: {}, timer: {} }
+      },
+      () => {
+        gateCalls.paneText += 1
+      },
+      () => 3
+    )
+    // The focused chat could carry a pane-state entry from when it was a non-focused
+    // running panel a moment ago (it just got focused, idle). The skip must DROP that
+    // state (not just continue) or its line/tick outlives the focus switch.
+    const staleFocused = {
+      pair: null,
+      line: { el: { parentNode: gateAnchor } },
+      step: 2,
+      startedAt: 1,
+      lastSeenAt: 1,
+      sweepArmed: false
+    }
+    gatePaneMap.set(gateFocusedThread, staleFocused)
+    gateApi.paint()
+    const gateState = gatePaneMap.get(gateRunningThread)
+    check(
+      'idle paint mounts a running non-focused pane line without getClientRects/livePairIn on the focused transcript',
+      gateState?.line?.el.parentNode === gateAnchor &&
+        gateAnchor.children.includes(gateState.line.el) &&
+        gateState.step === 3 &&
+        gateCalls.paneText === 1 &&
+        gateCalls.makeLine === 1 &&
+        gateCalls.focused === 0 &&
+        !gatePaneMap.has(gateFocusedThread) &&
+        staleFocused.line.el.parentNode === null &&
+        gateFocusedThread.getClientRectsCalls === 0 &&
+        gateFocusedThread.turnPairQueries === 0 &&
+        !livePairCalls.includes(gateFocusedThread) &&
+        gateRunningThread.getClientRectsCalls === 1 &&
+        gateRunningThread.turnPairQueries === 1 &&
+        livePairCalls.includes(gateRunningThread) &&
+        queryLog.includes('[data-chat-surface]'),
+      `focusedRects=${gateFocusedThread.getClientRectsCalls} focusedPairs=${gateFocusedThread.turnPairQueries} panes=${gatePaneMap.size} stale=${gatePaneMap.has(gateFocusedThread)}`
+    )
+  }
+
+  const chatHelperBlock = extract(source, ['    const CHAT_MUTATION_SELECTOR =', '    const paneStates = new Map()'])
+  if (!chatHelperBlock) {
+    fail('could not extract the chat mutation filter from bubble-process')
+  } else {
+    const chatApi = new Function(
+      `${chatHelperBlock}\nreturn { isChatMutationBatch, addsAnchor, structuresChanged }`
+    )()
+    const panelQueries = []
+    const panelRoot = {
+      nodeType: 1,
+      childElementCount: 200,
+      matches: () => false,
+      getAttribute: () => null,
+      querySelector: selector => {
+        panelQueries.push(selector)
+        return null
+      },
+      querySelectorAll: selector => {
+        panelQueries.push(selector)
+        return []
+      }
+    }
+    const panelRecord = {
+      target: { nodeType: 1, closest: () => null },
+      addedNodes: [panelRoot],
+      removedNodes: []
+    }
+    check(
+      'an unrelated 200-node panel insertion is not classified as a chat mutation',
+      chatApi.isChatMutationBatch([panelRecord]) === false && panelQueries.length === 1,
+      `queries=${panelQueries.length}`
+    )
+    let detachedWalked = false
+    const detachedRoot = {
+      nodeType: 1,
+      matches: selector => selector.includes('[data-chat-surface]'),
+      getAttribute: () => null,
+      querySelector: () => {
+        detachedWalked = true
+        return null
+      },
+      querySelectorAll: () => {
+        detachedWalked = true
+        return []
+      }
+    }
+    check(
+      'a removed chat root matches at the root without walking detached children',
+      chatApi.isChatMutationBatch([
+        { target: { nodeType: 1, closest: () => null }, addedNodes: [], removedNodes: [detachedRoot] }
+      ]) === true && detachedWalked === false
+    )
+  }
+
+  // Regression: resetLine() leaves the reusable `line` object populated, but
+  // intentionally unmounted; only a line that is expected to be mounted but
+  // lost its document ancestor needs the detached repair.
+  const resetLineBlock = extract(source, [
+    '    const resetLine = () => {',
+    '    /** The visible thread that belongs to the focused chat. */'
+  ])
+  const ensureLineBlock = extract(source, [
+    '    const ensureLine = anchor => {',
+    "    /** Whether the node is still in the document's own tree. */"
+  ])
+  const isAttachedBlock = extract(source, [
+    '    const isAttached = node => {',
+    '    const CHAT_MUTATION_SELECTOR ='
+  ])
+  const anyDetachedBlock = extract(source, [
+    '    const anyLineDetached = () => {',
+    '    // The transcript mutating is the only thing that can move the anchor or'
+  ])
+  const makeLineHarness = ({ paneMap = new Map() } = {}) => {
+    if (!resetLineBlock || !ensureLineBlock || !isAttachedBlock || !anyDetachedBlock) {
+      return null
+    }
+    const api = new Function(
+      'document', 'makeLine', 'paneStates', 'lineBox',
+      `${resetLineBlock}
+${ensureLineBlock}
+${isAttachedBlock}
+${anyDetachedBlock}
+let line = lineBox.line
+let lineMounted = false
+return {
+  resetLine,
+  ensureLine,
+  anyLineDetached,
+  line: () => line,
+  mounted: () => lineMounted
+}`
+    )(
+      {},
+      () => ({ el: { isConnected: false, parentNode: null } }),
+      paneMap,
+      { line: null }
+    )
+    return api
+  }
+  const lineHarness = makeLineHarness()
+  if (!lineHarness) {
+    fail('could not extract line mount/detach helpers from bubble-process')
+  } else {
+    const anchor = {
+      appendChild(el) {
+        el.parentNode = this
+        el.isConnected = true
+      },
+      removeChild(el) {
+        el.parentNode = null
+        el.isConnected = false
+      }
+    }
+    lineHarness.ensureLine(anchor)
+    const held = lineHarness.line()
+    const attachedLine = lineHarness.mounted() === true && lineHarness.anyLineDetached() === false
+    held.el.isConnected = false
+    held.el.parentNode = null
+    const detachedAncestorLine = lineHarness.anyLineDetached() === true
+    lineHarness.resetLine()
+    check(
+      'a mounted line reports detachment only when its ancestor is removed, not after resetLine',
+      attachedLine && detachedAncestorLine && lineHarness.mounted() === false &&
+        lineHarness.anyLineDetached() === false && lineHarness.line() === held
+    )
+  }
+
+  const observerBlock = extract(source, ['    const observer =', '    observer?.observe(document.body'])
+  if (!chatHelperBlock || !observerBlock) {
+    fail('could not extract the bubble-process observer')
+  } else {
+    const buildObserver = ({
+      turn = false,
+      line = null,
+      detached = false,
+      anyLineDetached: anyDetached = null
+    } = {}) => {
+      const calls = { paint: 0, schedule: 0, docQueries: 0 }
+      const observers = []
+      class FakeMutationObserver {
+        constructor(cb) {
+          observers.push(cb)
+        }
+      }
+      const document = {
+        querySelectorAll: () => {
+          calls.docQueries += 1
+          return []
+        }
+      }
+      const api = new Function(
+        'document', 'MutationObserver', 'disposed', 'isOwnLineTarget', 'anyLineDetached', 'paint',
+        'scheduleRepaint', 'paneStates', '$turn', 'line',
+        `${chatHelperBlock}\n${observerBlock}\nreturn { observer }`
+      )(
+        document,
+        FakeMutationObserver,
+        false,
+        () => false,
+        anyDetached || (() => detached),
+        () => {
+          calls.paint += 1
+        },
+        () => {
+          calls.schedule += 1
+        },
+        new Map(),
+        { get: () => turn },
+        line
+      )
+      return { api, calls, callback: observers[0] }
+    }
+    const idleObserver = buildObserver({ turn: false })
+    idleObserver.callback([
+      {
+        target: { nodeType: 1, closest: () => null },
+        addedNodes: [
+          {
+            nodeType: 1,
+            childElementCount: 200,
+            matches: () => false,
+            getAttribute: () => null,
+            querySelector: () => null,
+            querySelectorAll: () => []
+          }
+        ],
+        removedNodes: []
+      }
+    ])
+    check(
+      'an unrelated 200-node panel inserted into body triggers no transcript query or repaint',
+      idleObserver.calls.paint === 0 && idleObserver.calls.schedule === 0 && idleObserver.calls.docQueries === 0
+    )
+
+    const activeObserver = buildObserver({ turn: true })
+    const pairNode = {
+      nodeType: 1,
+      childElementCount: 0,
+      matches: selector => selector.includes('aui_turn-pair'),
+      getAttribute: () => null,
+      querySelector: () => null
+    }
+    activeObserver.callback([
+      {
+        target: { nodeType: 1, closest: selector => (selector.includes('data-chat-surface') ? {} : null) },
+        addedNodes: [pairNode],
+        removedNodes: []
+      }
+    ])
+    check('while a turn runs a newly mounted turn pair still paints immediately', activeObserver.calls.paint === 1)
+
+    // A batch that removes an ANCESTOR wrapper holding [data-chat-surface] (the
+    // route unmounting mid-turn) has its record.target outside any chat
+    // selector, so the chat-mutation filter drops it. The detached repair must
+    // still run on this microtask instead of being filtered away.
+    const detachedObserver = buildObserver({ turn: true, detached: true })
+    detachedObserver.callback([
+      {
+        target: { nodeType: 1, closest: () => null },
+        addedNodes: [],
+        removedNodes: [{ nodeType: 1, childElementCount: 0, matches: () => false, getAttribute: () => null }]
+      }
+    ])
+    check(
+      'removing an ancestor wrapper outside the chat surface still triggers the detached repair',
+      detachedObserver.calls.paint === 1 && detachedObserver.calls.schedule === 0
+    )
+
+    // Regression: after the first turn ends, stopTurn()/resetLine() leaves the
+    // reusable line object non-null. An unrelated mutation must still be
+    // filtered without any paint or whole-document querySelectorAll scan.
+    const idleResetObserver = (() => {
+      if (!lineHarness) {
+        return null
+      }
+      const resetAnchor = {
+        appendChild(el) {
+          el.parentNode = this
+          el.isConnected = true
+        },
+        removeChild(el) {
+          el.parentNode = null
+          el.isConnected = false
+        }
+      }
+      lineHarness.ensureLine(resetAnchor)
+      lineHarness.resetLine()
+      return buildObserver({
+        turn: false,
+        line: lineHarness.line(),
+        anyLineDetached: lineHarness.anyLineDetached
+      })
+    })()
+    let panelQuerySelectorAll = 0
+    const resetPanelRoot = {
+      nodeType: 1,
+      childElementCount: 200,
+      matches: () => false,
+      getAttribute: () => null,
+      querySelector: () => null,
+      querySelectorAll: () => {
+        panelQuerySelectorAll += 1
+        return []
+      }
+    }
+    idleResetObserver?.callback([
+      {
+        target: { nodeType: 1, closest: () => null },
+        addedNodes: [resetPanelRoot],
+        removedNodes: []
+      }
+    ])
+    check(
+      'after resetLine an unrelated panel mutation triggers no paint and no querySelectorAll',
+      Boolean(idleResetObserver) &&
+        idleResetObserver.calls.paint === 0 &&
+        idleResetObserver.calls.schedule === 0 &&
+        idleResetObserver.calls.docQueries === 0 &&
+        panelQuerySelectorAll === 0 &&
+        lineHarness.mounted() === false &&
+        Boolean(lineHarness.line()),
+      `paint=${idleResetObserver?.calls.paint} qsa=${panelQuerySelectorAll}`
+    )
+  }
+
 }
 
 // ── 2g. sidebar-toolkit · outline rule + project chat fold (shipped source) ──
@@ -2583,8 +3971,16 @@ function sidebarToolkitChecks() {
     css.includes('outline-color: color-mix(in srgb, var(--portal-text-brand) 60%, transparent);')
   )
   check(
-    'no collapsed-state selector and no !important (the SVG is hidden always)',
-    !css.includes("aria-expanded='false'") && !css.includes('!important')
+    'expanded brand outline yields to the core keyboard focus-visible ring',
+    /\.portal-sidebar \[data-slot='agent-heading'\]\[data-outline-visible\]:has\(\.portal-agent-collapse\[aria-expanded='true'\]\):not\(:has\(\.portal-agent-chat:focus-visible\)\) \{\s*outline-color:/.test(
+      css
+    )
+  )
+  check('no collapsed-state selector (the SVG is hidden always)', !css.includes("aria-expanded='false'"))
+  check(
+    'the only !important is the paused-window spinner kill',
+    (css.match(/!important/g) || []).length === 1 &&
+      /:root\[data-renderer-animations-paused\][^{]*\{[^}]*animation: none !important;[^}]*\}/.test(css)
   )
   check(
     'fold CSS hides marked project chat rows (item and branch cluster)',
@@ -2787,6 +4183,27 @@ function sidebarToolkitChecks() {
         latchApi.storedIdFromKey('') === '' &&
         latchApi.storedIdFromKey('not json') === ''
     )
+    {
+      const originalParse = JSON.parse
+      let parses = 0
+      JSON.parse = text => {
+        parses += 1
+        return originalParse(text)
+      }
+
+      try {
+        const raw = key('cache-probe-id')
+        const first = latchApi.storedIdFromKey(raw)
+        const second = latchApi.storedIdFromKey(raw)
+        check(
+          'parsed row keys are cached across reads (one JSON.parse per key)',
+          first === 'cache-probe-id' && second === first && parses === 1,
+          `parses=${parses}`
+        )
+      } finally {
+        JSON.parse = originalParse
+      }
+    }
     {
       const latch = fresh()
       const start = { type: 'message.start', session_id: 'rt-1' }
@@ -3102,7 +4519,8 @@ function sidebarToolkitChecks() {
   }
   check(
     'the latch reads the row attribute core actually stamps (data-working="true") and subscribes the close frames',
-    source.includes(`unit.querySelector('[data-working="true"]')`) &&
+    source.includes('[data-working="true"]') &&
+      source.includes("attr('data-working') === 'true'") &&
       source.includes('group.querySelector(`[${LIVE_ATTR}="true"], [data-working="true"]`)') &&
       source.includes('...CLOSE_EVENT_TYPES')
   )
@@ -3113,6 +4531,12 @@ function sidebarToolkitChecks() {
       css.includes(".portal-session-item[data-stk-live='true'] .portal-type-slot::after") &&
       css.includes('content: attr(data-stk-live-label);') &&
       css.includes(".portal-session-item[data-stk-live='true'] .portal-session-row [data-slot='session-status'] > * {")
+  )
+  check(
+    'the live spinner stops when renderer animations are paused (hidden window)',
+    /:root\[data-renderer-animations-paused\]\s+\.portal-session-item\[data-stk-live='true'\]\s+\.portal-session-row\s+\[data-slot='session-status'\]::after\s*\{\s*animation: none !important;\s*\}/.test(
+      css
+    )
   )
   check(
     'the paint only targets rows core is not already reporting live on',
@@ -3140,8 +4564,10 @@ function sidebarToolkitChecks() {
     css.includes('outline-color: color-mix(in srgb, var(--portal-text-brand) 60%, transparent);')
   )
   check(
-    'the sweep runs the agent arc pass after the live marks',
-    /sweepLiveMarks\(sidebar\)\s*\n\s*sweepAgentArcs\(sidebar, prefs\)\s*\n\s*retargetClipAnimations\(sidebar, prefs\)/.test(strippedSidebar)
+    'the sweep snapshots clip animations before writes and runs the arc pass after the live marks',
+    /const clipMotions = collectClipAnimations\(sidebar\)[\s\S]*?for \(const chats of sidebar\.querySelectorAll\('\.portal-project-chats'\)\)[\s\S]*?sweepLiveMarks\(sidebar, memo\)\s*\n\s*sweepAgentArcs\(sidebar, prefs\)\s*\n\s*retargetCollectedClips\(clipMotions, prefs\)/.test(
+      strippedSidebar
+    )
   )
   check(
     'dispose removes every arc node',
@@ -3791,6 +5217,294 @@ function sidebarToolkitChecks() {
       }) === true
     )
   }
+
+  // E8: one sweep memoizes each row's DOM facts and parsed session key, so it
+  // no longer queries the same row twice or forces a post-write getAnimations.
+  {
+    const counters = { qsa: 0, qsel: 0 }
+    const matchesSimple = (node, token) => {
+      let rest = token
+
+      while (rest.length) {
+        if (rest[0] === '.') {
+          const m = /^\.([A-Za-z0-9_-]+)/.exec(rest)
+
+          if (!m || !node.classList.contains(m[1])) {
+            return false
+          }
+
+          rest = rest.slice(m[0].length)
+        } else if (rest[0] === '[') {
+          const close = rest.indexOf(']')
+
+          if (close === -1) {
+            return false
+          }
+
+          const expr = rest.slice(1, close).trim()
+          const eq = expr.indexOf('=')
+
+          if (eq === -1) {
+            if (!node.hasAttribute(expr)) {
+              return false
+            }
+          } else {
+            const name = expr.slice(0, eq).trim()
+            const value = expr
+              .slice(eq + 1)
+              .trim()
+              .replace(/^['"]|['"]$/g, '')
+
+            if (node.getAttribute(name) !== value) {
+              return false
+            }
+          }
+
+          rest = rest.slice(close + 1)
+        } else if (rest.startsWith(':not(')) {
+          const close = rest.indexOf(')')
+
+          if (close === -1) {
+            return false
+          }
+
+          if (matchesSimple(node, rest.slice(5, close))) {
+            return false
+          }
+
+          rest = rest.slice(close + 1)
+        } else if (/^[A-Za-z]/.test(rest)) {
+          const m = /^([A-Za-z][A-Za-z0-9-]*)/.exec(rest)
+
+          if (node.tagName.toLowerCase() !== m[1].toLowerCase()) {
+            return false
+          }
+
+          rest = rest.slice(m[0].length)
+        } else {
+          return false
+        }
+      }
+
+      return true
+    }
+    const matchesSelector = (node, selector) =>
+      selector.split(',').some(raw => {
+        const sel = raw.trim()
+
+        if (!sel) {
+          return false
+        }
+
+        const parts = sel.split(/\s+/)
+
+        if (!matchesSimple(node, parts[parts.length - 1])) {
+          return false
+        }
+
+        let ancestor = node.parentElement
+
+        for (let i = parts.length - 2; i >= 0; i -= 1) {
+          while (ancestor && !matchesSimple(ancestor, parts[i])) {
+            ancestor = ancestor.parentElement
+          }
+
+          if (!ancestor) {
+            return false
+          }
+
+          ancestor = ancestor.parentElement
+        }
+
+        return true
+      })
+    const makeNode = (tag, attrs = {}, text = '') => {
+      const attrMap = new Map(Object.entries(attrs))
+      const classes = new Set((attrs.class || '').split(/\s+/).filter(Boolean))
+      const node = {
+        nodeType: 1,
+        tagName: tag,
+        children: [],
+        parentNode: null,
+        parentElement: null,
+        style: {},
+        textContent: text,
+        scrollHeight: 100,
+        value: '',
+        classList: {
+          contains: name => classes.has(name),
+          add: name => classes.add(name)
+        },
+        getAttribute: name => (attrMap.has(name) ? attrMap.get(name) : null),
+        setAttribute: (name, value) => {
+          const str = String(value)
+          attrMap.set(name, str)
+
+          if (name === 'class') {
+            classes.clear()
+            str
+              .split(/\s+/)
+              .filter(Boolean)
+              .forEach(item => classes.add(item))
+          }
+        },
+        hasAttribute: name => attrMap.has(name),
+        removeAttribute: name => {
+          attrMap.delete(name)
+        },
+        matches: selector => matchesSelector(node, selector),
+        closest: selector => {
+          let current = node
+
+          while (current) {
+            if (current.nodeType === 1 && matchesSelector(current, selector)) {
+              return current
+            }
+
+            current = current.parentNode
+          }
+
+          return null
+        },
+        appendChild: child => {
+          child.parentNode = node
+          child.parentElement = node
+          node.children.push(child)
+          return child
+        },
+        removeChild: child => {
+          const at = node.children.indexOf(child)
+
+          if (at !== -1) {
+            node.children.splice(at, 1)
+          }
+
+          child.parentNode = null
+          child.parentElement = null
+          return child
+        },
+        remove: () => {
+          if (node.parentNode) {
+            node.parentNode.removeChild(node)
+          }
+        },
+        insertAdjacentElement: () => {},
+        querySelector: selector => {
+          counters.qsel += 1
+          return findOne(node, selector)
+        },
+        querySelectorAll: selector => {
+          counters.qsa += 1
+          return findAll(node, selector)
+        },
+        getAnimations: () => []
+      }
+
+      return node
+    }
+    const findAll = (root, selector) => {
+      const found = []
+
+      for (const child of root.children) {
+        if (child.nodeType === 1) {
+          if (matchesSelector(child, selector)) {
+            found.push(child)
+          }
+
+          found.push(...findAll(child, selector))
+        }
+      }
+
+      return found
+    }
+    const findOne = (root, selector) => {
+      for (const child of root.children) {
+        if (child.nodeType === 1) {
+          if (matchesSelector(child, selector)) {
+            return child
+          }
+
+          const inner = findOne(child, selector)
+
+          if (inner) {
+            return inner
+          }
+        }
+      }
+
+      return null
+    }
+    const body = makeNode('body')
+    const document = {
+      body,
+      documentElement: body,
+      querySelectorAll: selector => {
+        counters.qsa += 1
+        return findAll(body, selector)
+      },
+      querySelector: selector => {
+        counters.qsel += 1
+        return findOne(body, selector)
+      },
+      createElement: tag => makeNode(tag),
+      addEventListener: () => {},
+      removeEventListener: () => {}
+    }
+    const sidebar = makeNode('aside', { class: 'portal-sidebar' })
+    body.appendChild(sidebar)
+
+    for (let a = 0; a < 2; a += 1) {
+      const agentGroup = makeNode('div', { 'data-slot': 'agent-group', 'aria-label': `Agent ${a}` })
+      sidebar.appendChild(agentGroup)
+      agentGroup.appendChild(makeNode('div', { 'data-slot': 'agent-heading' }))
+
+      for (let p = 0; p < 4; p += 1) {
+        const group = makeNode('div', { 'data-slot': 'portal-project-group' })
+        agentGroup.appendChild(group)
+        group.appendChild(makeNode('span', { class: 'portal-project-name' }, `P${a}-${p}`))
+        group.appendChild(makeNode('button', { class: 'portal-project-row', 'aria-expanded': 'true' }))
+        const chats = makeNode('div', { class: 'portal-project-chats' })
+        group.appendChild(chats)
+        const list = makeNode('div', { class: 'portal-session-list' })
+        chats.appendChild(list)
+
+        for (let c = 0; c < 6; c += 1) {
+          const key = JSON.stringify(['conn', 'default', `s-${a}-${p}-${c}`])
+          const item = makeNode('div', { class: 'portal-session-item', 'data-session-key': key })
+          list.appendChild(item)
+          const row = makeNode('div', { class: 'portal-session-row' })
+          item.appendChild(row)
+          row.appendChild(makeNode('span', { 'data-slot': 'session-status', 'data-state': 'idle' }))
+          row.appendChild(makeNode('span', { class: 'portal-type-slot' }))
+        }
+      }
+    }
+
+    const perfApi = new Function(
+      'atom', 'useState', 'jsx', 'jsxs', 'Button', 'Input', 'host', 'usePluginI18n', 'useValue', 'document',
+      `${block}\nreturn { sweep, $prefs, PREF_DEFAULTS }`
+    )(
+      atomStub, v => [v, () => {}], () => null, () => null, () => null, () => null,
+      {
+        notify() {},
+        state: {
+          busy: { get: () => false },
+          busyBySession: { get: () => ({}) },
+          focusedSessionId: { get: () => '' },
+          focusedStoredSessionId: { get: () => '' }
+        }
+      },
+      () => key => key, v => v, document
+    )
+    perfApi.$prefs.set({ ...perfApi.PREF_DEFAULTS, limit: 50 })
+    perfApi.sweep()
+    check(
+      'one sidebar sweep queries each row once (48 rows: 56 qsa / 43 qsel here vs 104 / 283 before memoization)',
+      counters.qsa <= 58 && counters.qsel <= 46,
+      `qsa=${counters.qsa} qsel=${counters.qsel}`
+    )
+  }
+
 }
 
 // ── 2h. chat-switch-fade · chat-switch CSS contract (shipped source) ────────
@@ -3874,6 +5588,31 @@ function chatSwitchFadeChecks() {
       api.SWITCHING.includes('[data-chat-surface][data-session-switching]')
   )
   check('new-chat draft stamp keeps the hold rule off that surface', api.SWITCHING.includes(':not([data-csf-skip])'))
+  {
+    const specificityOf = selector => {
+      const ids = (selector.match(/#[A-Za-z_-][\w-]*/g) || []).length
+      const classes = (selector.match(/\.[A-Za-z_-][\w-]*|\[[^\]]+\]|:(?!:)[A-Za-z_-][\w-]*/g) || []).length
+
+      return [ids, classes]
+    }
+    const compare = (a, b) => a[0] - b[0] || a[1] - b[1]
+    const coreMask =
+      ":root[data-shell='portal'] [data-chat-surface][data-session-switching] [data-slot='aui_thread-viewport']:not([data-hud-shell] *)"
+
+    check(
+      'all fade rules are portal-shell scoped (classic shell untouched)',
+      api.VIEWPORT.startsWith(":root[data-shell='portal'] ") &&
+        api.SWITCHING.startsWith(":root[data-shell='portal'] ") &&
+        api.SKIPPED.startsWith(":root[data-shell='portal'] ")
+    )
+    check(
+      'the draft skip rule out-ranks the core portal mask without !important',
+      api.SKIPPED.startsWith(":root[data-shell='portal'] ") &&
+        compare(specificityOf(api.SKIPPED), specificityOf(coreMask)) > 0 &&
+        !css.includes('!important'),
+      `skipped=${specificityOf(api.SKIPPED)} core=${specificityOf(coreMask)}`
+    )
+  }
   check(
     'marker changes are watched on the session-switching attribute only',
     source.includes("attributeFilter: ['data-session-switching']") && source.includes("record.attributeName !== 'data-session-switching'")
@@ -4038,6 +5777,115 @@ function chatSwitchFadeChecks() {
       globalThis.cancelAnimationFrame = savedCancel
       globalThis.MutationObserver = savedObserver
     }
+  }
+
+  // Without MutationObserver the initial stamp and route watch still run.
+  {
+    const surfaces = []
+    const noObsDoc = {
+      head: { appendChild: () => {} },
+      getElementById: () => null,
+      createElement: () => ({ id: '', textContent: '', remove() {} }),
+      documentElement: {},
+      querySelectorAll: sel => {
+        if (sel === '[data-chat-surface]') {
+          return surfaces
+        }
+
+        if (sel === '[data-chat-surface][data-session-switching]') {
+          return surfaces.filter(s => s.hasAttribute('data-session-switching'))
+        }
+
+        if (sel === '[data-csf-skip]') {
+          return surfaces.filter(s => s.hasAttribute('data-csf-skip'))
+        }
+
+        return []
+      }
+    }
+    const noObsWin = { location: { hash: '#/', pathname: '/' } }
+    const frames = []
+    const savedRaf = globalThis.requestAnimationFrame
+    const savedCancel = globalThis.cancelAnimationFrame
+    const savedObserver = globalThis.MutationObserver
+    let cancelled = 0
+
+    globalThis.requestAnimationFrame = fn => {
+      frames.push(fn)
+
+      return frames.length
+    }
+    globalThis.cancelAnimationFrame = () => {
+      cancelled += 1
+    }
+    delete globalThis.MutationObserver
+
+    try {
+      const noObsApi = makeInstance(noObsDoc, noObsWin)
+      const noObsDisposers = []
+      const noObsSurface = surfaceStub()
+
+      surfaces.push(noObsSurface)
+      noObsSurface.setAttribute('data-session-switching')
+      noObsApi.plugin.register({
+        storage: { get: (key, fallback) => fallback, set() {} },
+        i18n: { register: () => () => {} },
+        onDispose: fn => noObsDisposers.push(fn)
+      })
+      const stampedWithoutObserver = noObsSurface.hasAttribute('data-csf-skip')
+      const frameArmedWithoutObserver = frames.length
+
+      noObsDisposers[0]()
+      check(
+        'without MutationObserver, register still stamps a draft surface and arms the route watch',
+        stampedWithoutObserver === true &&
+          frameArmedWithoutObserver === 1 &&
+          noObsSurface.hasAttribute('data-csf-skip') === false &&
+          cancelled === 1
+      )
+    } finally {
+      globalThis.requestAnimationFrame = savedRaf
+      globalThis.cancelAnimationFrame = savedCancel
+
+      if (savedObserver === undefined) {
+        delete globalThis.MutationObserver
+      } else {
+        globalThis.MutationObserver = savedObserver
+      }
+    }
+  }
+
+  // With the fade off from the start, stopWatching never swept the document.
+  {
+    const disabledQueries = []
+    const disabledDoc = {
+      head: { appendChild: () => {} },
+      getElementById: () => null,
+      createElement: () => ({ id: '', textContent: '', remove() {} }),
+      querySelectorAll: sel => {
+        disabledQueries.push(sel)
+
+        return []
+      }
+    }
+    const disabledApi = makeInstance(disabledDoc)
+    const disabledDisposers = []
+
+    disabledApi.plugin.register({
+      storage: {
+        get: (key, fallback) =>
+          key === 'prefs' ? { durationMs: 0, translatePx: 0, easing: 'linear' } : fallback,
+        set() {}
+      },
+      i18n: { register: () => () => {} },
+      onDispose: fn => disabledDisposers.push(fn)
+    })
+    disabledDisposers[0]()
+    check(
+      'with the fade off from the start, stopWatching never runs a document-wide skip sweep',
+      disabledQueries.length === 0,
+      disabledQueries.join(',')
+    )
   }
 
   const viewportLines = css.split('\n').filter(line => line.includes('aui_thread-viewport'))
@@ -4219,6 +6067,110 @@ function chatSwitchFadeChecks() {
     'document-less host returns before touching the DOM (no page registered; i18n stays with the shell)',
     !threw && noDomDisposers.length === 0 && noDomCalls.settings === null && typeof noDom.plugin.settings === 'function' && noDomCalls.i18n === 0
   )
+
+  // E9: durationMs = 0 disables the observer, the route watch and skip stamps;
+  // enabling starts them and disabling tears them down and clears stamps.
+  {
+    const savedObserver = globalThis.MutationObserver
+    const savedRaf = globalThis.requestAnimationFrame
+    const savedCancel = globalThis.cancelAnimationFrame
+    const surfaces = []
+    const observerInstances = []
+    let rafCalls = 0
+    let cancelled = 0
+    let storedPrefs = { durationMs: 0 }
+
+    globalThis.MutationObserver = class {
+      constructor(callback) {
+        this.callback = callback
+        this.observed = 0
+        this.disconnected = 0
+        observerInstances.push(this)
+      }
+      observe() {
+        this.observed += 1
+      }
+      disconnect() {
+        this.disconnected += 1
+      }
+    }
+    globalThis.requestAnimationFrame = () => {
+      rafCalls += 1
+      return rafCalls
+    }
+    globalThis.cancelAnimationFrame = () => {
+      cancelled += 1
+    }
+
+    try {
+      const surface = surfaceStub()
+      surface.setAttribute('data-session-switching')
+      surfaces.push(surface)
+      const e9Doc = {
+        head: { appendChild: () => {} },
+        getElementById: () => null,
+        createElement: () => ({ id: '', textContent: '', remove() {} }),
+        documentElement: {},
+        querySelectorAll: sel => {
+          if (sel === '[data-chat-surface]') {
+            return surfaces
+          }
+
+          if (sel === '[data-chat-surface][data-session-switching]') {
+            return surfaces.filter(item => item.hasAttribute('data-session-switching'))
+          }
+
+          if (sel === '[data-csf-skip]') {
+            return surfaces.filter(item => item.hasAttribute('data-csf-skip'))
+          }
+
+          return []
+        }
+      }
+      const e9Win = { location: { hash: '#/', pathname: '/' } }
+      const e9Api = makeInstance(e9Doc, e9Win)
+      const e9Disposers = []
+
+      e9Api.plugin.register({
+        storage: {
+          get: (key, fallback) => (key === 'prefs' ? storedPrefs : fallback),
+          set: (key, value) => {
+            if (key === 'prefs') {
+              storedPrefs = value
+            }
+          }
+        },
+        i18n: { register: () => () => {} },
+        onDispose: fn => e9Disposers.push(fn)
+      })
+      check(
+        'durationMs 0 registers without an observer, a route frame or a skip stamp',
+        observerInstances.length === 0 && rafCalls === 0 && !surface.hasAttribute('data-csf-skip')
+      )
+      e9Api.savePrefs({ durationMs: 360 })
+      check(
+        're-enabling the fade starts the observer and stamps the draft surface',
+        observerInstances.length === 1 &&
+          observerInstances[0].observed === 1 &&
+          surface.hasAttribute('data-csf-skip')
+      )
+      e9Api.savePrefs({ durationMs: 0 })
+      check(
+        'turning the fade off disconnects the observer, cancels the frame and clears every stamp',
+        observerInstances[0].disconnected === 1 && cancelled >= 1 && !surface.hasAttribute('data-csf-skip')
+      )
+      e9Api.savePrefs({ durationMs: 300 })
+      check(
+        'turning the fade back on observes again and re-stamps',
+        observerInstances[0].observed === 2 && surface.hasAttribute('data-csf-skip')
+      )
+      e9Disposers.forEach(fn => fn())
+    } finally {
+      globalThis.MutationObserver = savedObserver
+      globalThis.requestAnimationFrame = savedRaf
+      globalThis.cancelAnimationFrame = savedCancel
+    }
+  }
 }
 
 
@@ -4287,7 +6239,7 @@ function veneerChecks() {
     settingsBlock.ns = ns
 
     return {
-      messages: ns === 'process' ? undefined : { zh: { settings: {} }, en: { settings: {} } },
+      messages: { zh: { settings: {} }, en: { settings: {} } },
       settings: settingsBlock,
       register(scope) {
         state.starts += 1
@@ -4327,7 +6279,10 @@ function veneerChecks() {
   api.plugin.register(ctx)
 
   check('veneer registers one i18n bundle with all module namespaces',
-    calls.i18n === 1 && Boolean(calls.bundles.zh.layout) && Boolean(calls.bundles.zh.sidebar) && Boolean(calls.bundles.zh.fade) && Boolean(calls.bundles.zh.veneer) && !calls.bundles.zh.process)
+    calls.i18n === 1 &&
+      ['layout', 'process', 'sidebar', 'fade', 'veneer'].every(
+        ns => Boolean(calls.bundles.zh[ns]) && Boolean(calls.bundles.en[ns])
+      ))
 
   // Shell i18n parity: leaf key sets must match across locales, and every key
   // the settings page reads (literal t('...') plus the per-module template
@@ -4729,6 +6684,24 @@ function pluginImporterChecks() {
       !reloadedText.includes('result.gatewayNotReloaded'),
       reloadedText
     )
+    // reload_needed separates "config written" from "the gateway must re-read the package":
+    // copied python files with unchanged config still need the restart notice; a result that
+    // explicitly says nothing needs reloading stays quiet; an old backend without the field
+    // keeps the previous behaviour.
+    const notice = (extra) => treeText(ResultView({
+      result: {
+        directory: '/in',
+        items: [],
+        enable: Object.assign({ enabled: ['alpha'], failed: [], gateway_reloaded: false, pendingReload: [] }, extra)
+      }
+    }))
+    check('copied files with an unchanged config still show the restart notice (reload_needed)',
+      notice({ changed: false, reload_needed: true, pendingReload: ['ops'] })
+        .includes('result.gatewayNotReloaded (ops)'))
+    check('a result that says reload_needed:false renders no restart notice',
+      !notice({ changed: true, reload_needed: false }).includes('result.gatewayNotReloaded'))
+    check('an old backend without reload_needed keeps the restart notice',
+      notice({ changed: true }).includes('result.gatewayNotReloaded'))
   }
 }
 
@@ -4807,6 +6780,186 @@ function MESSAGESBlock(source) {
   }
 }
 
+// ── 2z. git-ops · audit fix regressions (shipped source) ─────────────────────
+/** Static/behavioural pins for the audit fixes whose shape is the contract. */
+async function gitopsFixRegressionChecks() {
+  console.log('\n[logic] git-ops · audit fix regressions (shipped source)')
+
+  const source = fs.readFileSync(path.join(REPO, 'git-ops', 'desktop', 'plugin.js'), 'utf8')
+
+  // D2：max-h-28 应用 CSS 里没有（inert）；max-h-32 是已生成的工具类。
+  check('the repo list uses an emitted max-height utility', !/max-h-28/.test(source) &&
+    source.includes("className: 'max-h-32 shrink-0 overflow-auto rounded border'"))
+
+  // D3：commit/push 的 submodules 是数组，pull 才是判定对象。
+  check('the operation-log note reads only the pull verdict object',
+    source.includes('!Array.isArray(data.submodules) ? data.submodules : null'))
+
+  // D5：关 diff 弹窗要作废在途请求。
+  check('closing the diff dialog invalidates the in-flight diff answer',
+    source.includes('if (!open) { diffSeq.current += 1; setDiff(null) }'))
+
+  // D6：filterActive 用 trim 后的过滤值。
+  check('filterActive is derived from the trimmed filter values',
+    source.includes('filterActive: Boolean(debTerm.trim() || debSuffix.trim())') &&
+      source.includes('onOpen: openInEditor\n            }, repo)'))
+
+  // C3：ShipSplit 菜单项与 onSelect 都看外层 disabled；run() 自己复核门闩。
+  check('ship-split menu items honour the outer disabled and re-check it on select',
+    source.includes('disabled: disabled || (id !== \'push\' && commitDisabled),') &&
+      source.includes('if (disabled) return; onValueChange(id); onTrigger(id)'))
+  check('run() re-reads the gate before mutating and releases its latch in finally',
+    source.includes('if (blockedRef.current) return null') &&
+      source.includes("if (pendingRef.current && kind !== 'operation') return null") &&
+      source.includes('pendingRef.current = Boolean(pending)') &&
+      !source.includes('blockedRef.current = Boolean(busy)') &&
+      source.includes(`      blockedRef.current = false
+      setBusy('')
+    }
+  }, [repo, t, toast, recordLog])`))
+
+  // R3/D7：仓库行在 busy / 操作未完成期间禁用。
+  check('repo rows are disabled while busy or an operation is pending',
+    source.includes('disabled: Boolean(busy) || Boolean(pending),\n                onClick: () => {\n                  if (busy || pending) return'))
+
+  // E4：面板自己的刷新窗口内整帧跳过（不再二次 invalidate），且 loadFiles 有所有权与去重。
+  {
+    const at = source.indexOf('  useEffect(() => {\n    if (!change.seq || !repo) return')
+    const end = at < 0 ? -1 : source.indexOf('\n  }, [change.seq', at)
+    const block = at < 0 || end < 0 ? '' : source.slice(at, end)
+    const windowAt = block.indexOf('if (Date.now() - refreshedAt.current < SELF_REFRESH_MS) return')
+    const invalidAt = block.indexOf('invalidateFiles(repo)')
+    check('the change effect skips before invalidating inside the pane self-refresh window',
+      windowAt > 0 && invalidAt > windowAt)
+  }
+  check('loadFiles drops superseded answers and shares an in-flight listing per key',
+    source.includes('if (mine !== filesSeq.current) return') &&
+      source.includes('pending.epoch !== epoch') &&
+      source.includes('if (mine === filesSeq.current) setFileBusy(false)'))
+
+  // R2：切仓库清列表；搜索面板按 repo 重挂载。
+  check('a repo switch clears the file list and bumps the listing token',
+    source.includes('useEffect(() => {\n    filesSeq.current += 1\n    setFileBusy(false)\n    setFileList([])\n  }, [repo])'))
+
+  // R1：refresh 所有权同时看 token 与当前仓库；被取代返回 undefined，失败返回 null。
+  check('refresh ownership checks both the token and the repo the pane is on',
+    source.includes('(token === null ? mine === refreshSeq.current : mine === scanSeq.current)') &&
+      source.includes('&& normPath(target) === normPath(repoRef.current)'))
+  check('a superseded refresh answers undefined while a failed read stays null',
+    (source.match(/if \(!owns\(\)\) return undefined/g) || []).length === 3 &&
+      /catch \(err\) \{\n\s+if \(!owns\(\)\) return undefined[\s\S]{0,200}?return null\n\s+\}\n  \}, \[\]\)/.test(source))
+  check('the poll tick skips backoff for a superseded answer',
+    source.includes('if (st === undefined) {\n        if (!cancelled) schedule(tick, delay)\n        return\n      }'))
+  check('the self-refresh window is not stamped by refresh()/polls, only by run() and branch switches',
+    !/const owns = [\s\S]{0,200}if \(!owns\(\)\) return undefined\n    refreshedAt\.current = Date\.now\(\)/.test(source) &&
+      (source.match(/onSwitched: \(\) => \{[\s\S]{0,220}refreshedAt\.current = Date\.now\(\)/g) || []).length === 2)
+  check('a superseded or post-invalidation listing does not write the cache',
+    source.includes('if (mine !== filesSeq.current) return\n      // A listing that started before an invalidation') &&
+      source.includes('if (epoch === fileEpoch) cacheFiles(key, paths)'))
+  check('a repo switch clears fileBusy and a cache hit settles it',
+    source.includes('filesSeq.current += 1\n    setFileBusy(false)\n    setFileList([])') &&
+      source.includes('{ setFileList(cached.files); setFileBusy(false); return }'))
+  check('clearing the diff on a repo/workspace switch bumps diffSeq',
+    source.includes('diffSeq.current += 1\n      setDiff(null)') &&
+      source.includes('diffSeq.current += 1\n                  setDiff(null)'))
+
+  // L10：scan 无仓库可显示或整体失败时清掉旧状态并带出错误。
+  check('scan clears the previous status and reports the failure',
+    source.includes('setStatusError(fallbackError)') &&
+      source.includes('setStatusError((err && err.message) || String(err))') &&
+      source.includes("!repoReady ? statusError || t('git.noGit')"))
+
+  // run() 的锁闩必须在它自己的 finally 里释放：commitAndPush 在 await 的微任务里连续调
+  // 第二次 run（子模块 push / 父仓库 push），React 18/19 还没从 setBusy('') 重渲染，靠渲染
+  // 清闩会让第二次 run 直接返回 null，父仓库不 push 还弹假警告。同时 pending 时闩必须保持。
+  {
+    const start = '  const run = useCallback(async (kind, path, body, describe, notify = false, poke = true) => {'
+    const endMark = '\n  }, [repo, t, toast, recordLog])\n'
+    const at = source.indexOf(start)
+    const end = at < 0 ? -1 : source.indexOf(endMark, at)
+    const runDecl = at < 0 || end < 0 ? null : source.slice(at, end + endMark.length)
+    if (!runDecl) {
+      fail('could not extract run() from the plugin source')
+    } else {
+      try {
+        const mkRun = new Function(
+          'repo', 'blockedRef', 'pendingRef', 'setBusy', 'refreshedAt', 'api', 'recordLog',
+          'GIT_EVENTS', 'invalidateFiles', '$gitChange', 'pokeCodingBar', 'toast', 't', 'console',
+          'useCallback',
+          `${runDecl}\n; return run`
+        )
+        const make = () => {
+          const st = { calls: [], busy: [], hook: null }
+          const blockedRef = { current: false }
+          const pendingRef = { current: false }
+          const run = mkRun(
+            'C:/w/repo', blockedRef, pendingRef, (v) => st.busy.push(v), { current: 0 },
+            async (path) => { st.calls.push(path); if (st.hook) st.hook(); return { ok: true } },
+            () => {}, ['commit', 'push'], () => {},
+            { get: () => ({ seq: 0 }), set() {} }, () => {}, () => {}, (key) => key,
+            { warn() {} }, (fn) => fn
+          )
+          return { st, blockedRef, pendingRef, run }
+        }
+
+        const a = make()
+        const r1 = await a.run('commit', '/commit', { repo: 'C:/w/repo' }, () => 'ok')
+        const r2 = await a.run('push', '/push', { repo: 'C:/w/repo' }, () => 'ok')
+        check('run() releases its latch in finally so an awaited follow-up mutation runs',
+          Boolean(r1) && Boolean(r2) && a.st.calls.length === 2 && a.blockedRef.current === false
+            && a.st.busy.join(',') === 'commit,,push,',
+          `r1=${JSON.stringify(r1)} r2=${JSON.stringify(r2)} calls=${a.st.calls.length} blocked=${a.blockedRef.current} busy=${a.st.busy.join(',')}`)
+
+        // An unfinished rebase/merge (pending) refuses commit/push/pull but MUST still let
+        // run('operation') through — continue/abort is the only way out of that state, and
+        // the banner buttons only disable on busy. The run latch itself is released in
+        // finally even while pending stays true.
+        const b = make()
+        b.st.hook = () => { b.pendingRef.current = true }
+        await b.run('pull', '/pull', { repo: 'C:/w/repo' }, () => 'ok')
+        const r3 = await b.run('push', '/push', { repo: 'C:/w/repo' }, () => 'ok')
+        const rOp = await b.run('operation', '/operation', { repo: 'C:/w/repo', action: 'abort' }, () => 'ok')
+        check('an unfinished operation refuses commit/push but still allows finishing itself',
+          b.blockedRef.current === false && r3 === null && Boolean(rOp) && b.st.calls.length === 2
+            && b.st.calls[0] === '/pull' && b.st.calls[1] === '/operation',
+          `r3=${JSON.stringify(r3)} op=${JSON.stringify(rOp)} calls=${JSON.stringify(b.st.calls)} blocked=${b.blockedRef.current}`)
+        const rPendingAgain = await b.run('commit', '/commit', { repo: 'C:/w/repo' }, () => 'ok')
+        check('a finished operation still refuses the next commit while pending remains',
+          rPendingAgain === null && b.st.calls.length === 2,
+          `r=${JSON.stringify(rPendingAgain)} calls=${b.st.calls.length}`)
+
+        const c = make()
+        c.blockedRef.current = true
+        const r4 = await c.run('commit', '/commit', { repo: 'C:/w/repo' }, () => 'ok')
+        check('a stale click while the latch is set sends no request', r4 === null && c.st.calls.length === 0)
+      } catch (error) {
+        fail(`run() harness did not evaluate: ${error.message}`)
+      }
+    }
+  }
+
+  // D8：clampInt 把空串/null 当「未填写」回退默认值，而不是夹到最小值。
+  {
+    const m = /const clampInt = \(value, min, max, fallback\) => \{[\s\S]*?\n\}\n/.exec(source)
+    if (!m) {
+      fail('could not extract clampInt from the plugin source')
+    } else {
+      try {
+        const clampInt = new Function(`${m[0]}; return clampInt`)()
+        check("clampInt('' / null / ' ' / non-numeric) falls back to the default",
+          clampInt('', 2, 120, 5) === 5 && clampInt(null, 2, 120, 5) === 5 &&
+            clampInt('  ', 2, 120, 5) === 5 && clampInt('abc', 2, 120, 5) === 5 &&
+            clampInt(false, 2, 120, 5) === 5)
+        check('clampInt still clamps real numbers',
+          clampInt(1, 2, 120, 5) === 2 && clampInt(500, 2, 120, 5) === 120 &&
+            clampInt('7', 2, 120, 5) === 7 && clampInt(0, 1, 8, 6) === 1)
+      } catch (error) {
+        fail(`the clampInt slice did not evaluate: ${error.message}`)
+      }
+    }
+  }
+}
+
 // ── run ──────────────────────────────────────────────────────────────────────
 for (const id of targets) {
   if (!plugins.includes(id)) {
@@ -4851,6 +7004,7 @@ if (targets.includes('git-ops')) {
   await gitopsBrowserChecks()
   await gitopsPaneLoopChecks()
   await gitopsScanOwnershipChecks()
+  await gitopsFixRegressionChecks()
 }
 
 console.log(`\n${failures === 0 ? 'ALL PASS' : `${failures} FAILURE(S)`}`)

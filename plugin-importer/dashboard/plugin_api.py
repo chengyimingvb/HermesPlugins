@@ -26,7 +26,9 @@ import logging
 import os
 import re
 import shutil
+import stat
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -38,7 +40,13 @@ logger = logging.getLogger(__name__)
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _WINDOWS_DEVICE = re.compile(r"^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|CLOCK\$|COM[0-9¹²³]|LPT[0-9¹²³])(?:\..*)?$", re.IGNORECASE)
 _SKIP_DIRS = frozenset({"tests", "__pycache__", "node_modules", ".git", ".venv", ".mypy_cache", ".pytest_cache"})
+# Python 3.12+ exposes Path.is_junction / os.path.isjunction; 3.11 has neither. Probed
+# once at import so tests can simulate a 3.11 interpreter by flipping these off.
+_HAS_PATH_IS_JUNCTION = callable(getattr(Path, "is_junction", None))
+_HAS_OS_ISJUNCTION = callable(getattr(os.path, "isjunction", None))
+_FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 _MARKER = ".hermes-package.json"
+_SWAP_LOCK = threading.Lock()
 
 
 def _hermes_homes() -> tuple[Path, Path]:
@@ -141,22 +149,68 @@ def _within(path: Path, top: Path) -> bool:
         return False
 
 
+def _is_reparse_link(path: Path) -> bool:
+    """True for a symlink or a Windows directory junction (reparse point).
+
+    ``Path.is_symlink()`` is False for an NTFS junction, so checking only symlinks let
+    a junction carry an outside directory into the scan/copy path. ``Path.is_junction``
+    and ``os.path.isjunction`` only exist on Python 3.12+; on 3.11 + Windows fall back
+    to the reparse-point attribute from ``os.lstat`` (available since Python 3.5).
+    """
+    try:
+        if path.is_symlink():
+            return True
+        if _HAS_PATH_IS_JUNCTION and path.is_junction():
+            return True
+        if _HAS_OS_ISJUNCTION and os.path.isjunction(path):
+            return True
+    except OSError:
+        return True
+    if os.name == "nt":
+        try:
+            attrs = getattr(os.lstat(path), "st_file_attributes", 0)
+        except OSError:
+            return False
+        if attrs & _FILE_ATTRIBUTE_REPARSE_POINT:
+            return True
+    return False
+
+
+def _is_skipped_dir(name: str, skip: frozenset[str]) -> bool:
+    """True when ``name`` is a junk directory; case-insensitive on Windows."""
+    if not skip:
+        return False
+    if name in skip:
+        return True
+    return os.path.normcase(name) in {os.path.normcase(s) for s in skip}
+
+
 def _collect_files(src: Path, skip: frozenset[str]) -> list[tuple[str, Path]]:
     """Relative posix path + absolute path for every regular file under ``src``.
 
-    Symlinks are never followed: an imported directory is untrusted input, and a link
-    pointing outside it would otherwise carry that file's bytes into the target.
+    Symlinks and Windows directory junctions are never followed: an imported directory
+    is untrusted input, and a link pointing outside it would otherwise carry that
+    file's bytes into the target. ``os.walk(followlinks=False)`` still descends into
+    NTFS junctions, so linked directories are pruned from ``dirnames`` by hand.
     """
     found: list[tuple[str, Path]] = []
     for dirpath, dirnames, filenames in os.walk(src, followlinks=False):
-        dirnames[:] = sorted(d for d in dirnames
-                             if d not in skip and not (Path(dirpath) / d).is_symlink())
         base = Path(dirpath)
+        kept: list[str] = []
+        for dname in sorted(dirnames):
+            child = base / dname
+            if _is_skipped_dir(dname, skip):
+                continue
+            if _is_reparse_link(child):
+                logger.warning("skip linked directory %s", child)
+                continue
+            kept.append(dname)
+        dirnames[:] = kept
         rel = base.relative_to(src)
         for fname in sorted(filenames):
             source = base / fname
-            if source.is_symlink():
-                logger.warning("skip symlink %s", source)
+            if _is_reparse_link(source):
+                logger.warning("skip link %s", source)
                 continue
             if not source.is_file():
                 continue
@@ -176,54 +230,74 @@ def _sync_dir(src: Path, dst: Path, *, skip: frozenset[str] = frozenset(),
     live only in the destination (the package marker) and are carried across the swap.
     A destination already equal to the source (same file set, same bytes) is not touched,
     so a repeated import over the same directory triggers no reload at all.
+
+    The whole compare + stage + swap runs under one process-wide lock so two concurrent
+    imports of the same target cannot race the renames (Windows raises FileExistsError).
+    On any failure the previous directory is rolled back when possible. The backup is
+    removed in ``finally`` after a success or a completed rollback; if the rollback
+    rename itself fails, the backup is kept because it is then the only copy of the old
+    tree (never silently discarded).
     """
-    files = _collect_files(src, skip)
-    wanted = {rel for rel, _ in files}
-    changed: list[str] = []
-    for rel, source in files:
-        target = dst / rel
-        try:
-            # A size mismatch is already a change; only equal-size files pay the read.
-            same = (target.is_file() and target.stat().st_size == source.stat().st_size
-                    and target.read_bytes() == source.read_bytes())
-        except OSError:
-            same = False
-        if not same:
-            changed.append(rel)
-    stale: list[str] = []
-    if dst.is_dir():
-        stale = sorted(p.relative_to(dst).as_posix() for p in dst.rglob("*")
-                       if p.is_file() and p.relative_to(dst).as_posix() not in wanted
-                       and p.relative_to(dst).as_posix() not in preserve)
-    if not changed and not stale:
-        return []
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    stage = Path(tempfile.mkdtemp(prefix=f".{dst.name}.staging-", dir=str(dst.parent)))
-    backup = stage.with_name(stage.name.replace(".staging-", ".backup-"))
-    shutil.rmtree(backup, ignore_errors=True)
-    try:
+    with _SWAP_LOCK:
+        files = _collect_files(src, skip)
+        wanted = {rel for rel, _ in files}
+        changed: list[str] = []
         for rel, source in files:
-            target = stage / rel
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(source, target)
-        for name in preserve:
-            kept = dst / name
-            if kept.is_file() and not (stage / name).exists():
-                shutil.copyfile(kept, stage / name)
-        existed = dst.exists()
-        if existed:
-            os.rename(dst, backup)
+            target = dst / rel
+            try:
+                # A size mismatch is already a change; only equal-size files pay the read.
+                same = (target.is_file() and target.stat().st_size == source.stat().st_size
+                        and target.read_bytes() == source.read_bytes())
+            except OSError:
+                same = False
+            if not same:
+                changed.append(rel)
+        stale: list[str] = []
+        if dst.is_dir():
+            stale = sorted(p.relative_to(dst).as_posix() for p in dst.rglob("*")
+                           if p.is_file() and p.relative_to(dst).as_posix() not in wanted
+                           and p.relative_to(dst).as_posix() not in preserve)
+        if not changed and not stale:
+            return []
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        stage = Path(tempfile.mkdtemp(prefix=f".{dst.name}.staging-", dir=str(dst.parent)))
+        backup = stage.with_name(stage.name.replace(".staging-", ".backup-"))
+        shutil.rmtree(backup, ignore_errors=True)
+        moved_old = False
+        swapped = False
+        rolled_back = False
         try:
-            os.rename(stage, dst)
-        except OSError:
-            if existed and not dst.exists():
-                os.rename(backup, dst)
+            for rel, source in files:
+                target = stage / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(source, target)
+            for name in preserve:
+                kept = dst / name
+                if kept.is_file() and not (stage / name).exists():
+                    shutil.copyfile(kept, stage / name)
+            if dst.exists():
+                os.rename(dst, backup)
+                moved_old = True
+            try:
+                os.rename(stage, dst)
+                swapped = True
+            except OSError:
+                if moved_old and not dst.exists():
+                    os.rename(backup, dst)
+                    rolled_back = True
+                raise
+        except BaseException:
+            shutil.rmtree(stage, ignore_errors=True)
             raise
-    except BaseException:
-        shutil.rmtree(stage, ignore_errors=True)
-        raise
-    shutil.rmtree(backup, ignore_errors=True)
-    return changed + stale
+        finally:
+            # Keep the backup only when a rollback was needed and failed: it is then the
+            # sole copy of the previous tree. After success or a completed rollback the
+            # backup is stale (or already renamed back) and is dropped.
+            if moved_old and not swapped and not rolled_back and backup.exists():
+                logger.warning("plugin-importer: rollback failed, keeping backup %s", backup)
+            else:
+                shutil.rmtree(backup, ignore_errors=True)
+        return changed + stale
 
 
 def _package_desktop_target(marker: Path, name: str, root: Path) -> Path | None:
@@ -260,8 +334,14 @@ def _python_targets(name: str, active: Path, root: Path,
 def _import_one(src: Path, name: str, active: Path, root: Path, desktop_root: Path,
                 selected: list[tuple[str, Path]] | None = None) -> dict[str, Any]:
     item: dict[str, Any] = {"name": name, "dir": src.name, "desktop": None, "python": None, "notes": []}
-    has_desktop = (src / "desktop" / "plugin.js").is_file()
-    has_python = (src / "__init__.py").is_file()
+    desktop_dir = src / "desktop"
+    plugin_js = desktop_dir / "plugin.js"
+    init_py = src / "__init__.py"
+    # A linked half (symlink or Windows junction) is not accepted either (README
+    # promises links are never followed); check the link BEFORE is_dir()/is_file().
+    has_desktop = (not _is_reparse_link(desktop_dir) and desktop_dir.is_dir()
+                   and not _is_reparse_link(plugin_js) and plugin_js.is_file())
+    has_python = not _is_reparse_link(init_py) and init_py.is_file()
     if not has_desktop and not has_python:
         item["notes"].append("既没有 desktop/plugin.js 也没有 __init__.py，已跳过")
         return item
@@ -323,12 +403,21 @@ def _import_directory(directory: Path, active: Path, root: Path,
     ignored: list[str] = []
     errors: list[dict[str, str]] = []
 
-    entries = sorted((p for p in directory.iterdir() if p.is_dir()), key=lambda p: p.name.lower())
+    # Symlinked/junction top-level directories are never followed (untrusted input);
+    # check the link BEFORE is_dir() so the target directory is never touched.
+    candidates = [p for p in directory.iterdir() if not _is_reparse_link(p)]
+    entries = sorted((p for p in candidates if p.is_dir()),
+                     key=lambda p: (p.name.lower(), p.name))
+    seen: dict[str, str] = {}
     for entry in entries:
-        if entry.name.startswith("."):
+        # Hidden and junk folder names are not plugins, even if they carry a plugin.yaml.
+        if entry.name.startswith(".") or _is_skipped_dir(entry.name, _SKIP_DIRS):
             continue
+        manifest_path = entry / "plugin.yaml"
         try:
-            manifest = _read_manifest(entry) if (entry / "plugin.yaml").is_file() else None
+            manifest = (_read_manifest(entry)
+                        if (not _is_reparse_link(manifest_path) and manifest_path.is_file())
+                        else None)
         except Exception as exc:  # noqa: BLE001 - 报给界面，继续处理其它目录
             errors.append({"dir": entry.name, "error": f"plugin.yaml 解析失败: {type(exc).__name__}: {exc}"})
             continue
@@ -340,10 +429,21 @@ def _import_directory(directory: Path, active: Path, root: Path,
         except ValueError as exc:
             errors.append({"dir": entry.name, "error": str(exc)})
             continue
+        key = os.path.normcase(name)
+        if key in seen:
+            errors.append({"dir": entry.name,
+                           "error": f"插件名重复: {name!r} 在目录 {seen[key]!r} 与 {entry.name!r} 重复，跳过此目录"})
+            continue
         try:
-            items.append(_import_one(entry, name, active, root, desktop_root, selected))
+            item = _import_one(entry, name, active, root, desktop_root, selected)
         except Exception as exc:  # noqa: BLE001
             errors.append({"dir": entry.name, "error": f"{type(exc).__name__}: {exc}"})
+            continue
+        items.append(item)
+        # Only a directory that actually contributed a half claims the name: a skipped
+        # (half-less) or failed import must not block a later same-named directory.
+        if item.get("desktop") is not None or item.get("python") is not None:
+            seen[key] = entry.name
 
     return {
         "directory": str(directory),
@@ -354,42 +454,61 @@ def _import_directory(directory: Path, active: Path, root: Path,
     }
 
 
-def _enable_python(names: list[str], home: Path | None = None) -> dict[str, Any]:
+def _enable_python(names: list[str], home: Path | None = None, *,
+                   files_changed: bool = False) -> dict[str, Any]:
     """把 ``names`` 写进 ``home``（None = 当前 profile）的 ``plugins.enabled``，并尽量让运行中的网关重新发现插件。
 
     核心的启用事务读的是 ``get_hermes_home()``，所以 ``home`` 给出时用
     ``set_hermes_home_override`` 把它临时指向该 profile（结束后复位）。
+
+    ``files_changed`` 表示调用方刚把新的 Python 半边文件拷进了这个 profile：即使
+    插件早已启用（``changed`` 为 False，配置无需写入），运行中的网关仍跑着旧模块，
+    必须重载；``reload_needed`` 把这两种情况合并，前端提示也以它为准。
     """
-    result: dict[str, Any] = {"enabled": [], "failed": [], "gateway_reloaded": False}
+    result: dict[str, Any] = {"enabled": [], "failed": [], "changed": False,
+                              "reload_needed": False, "gateway_reloaded": False}
     if not names:
-        return result
-    try:
-        token = _push_home(home)
-    except Exception as exc:  # noqa: BLE001 - 例如托管 scope 拒绝切换 profile
-        result["failed"] = [{"name": n, "error": f"{type(exc).__name__}: {exc}"} for n in names]
-        return result
-    try:
-        try:
-            from hermes_cli import plugins_cmd
-        except Exception as exc:  # noqa: BLE001
-            result["failed"] = [{"name": n, "error": f"{type(exc).__name__}: {exc}"} for n in names]
-            return result
-        changed = False
-        for name in names:
-            try:
-                key = plugins_cmd._resolve_plugin_key(name) or name
-                if plugins_cmd._activate_key(key, enable=True):
-                    changed = True
-                result["enabled"].append(key)
-            except Exception as exc:  # noqa: BLE001
-                result["failed"].append({"name": name, "error": f"{type(exc).__name__}: {exc}"})
-        if changed:
+        if files_changed:
+            result["reload_needed"] = True
             try:
                 from hermes_cli.plugins_activation import reload_running_gateway
 
                 answer = reload_running_gateway()
                 result["gateway_reloaded"] = bool(answer and answer.get("reloaded"))
-            except Exception:  # noqa: BLE001 - 配置已写入，重载只是尽力而为
+            except Exception:  # noqa: BLE001 - 文件已拷入，重载只是尽力而为
+                logger.debug("plugin-importer: gateway reload nudge failed", exc_info=True)
+        return result
+    try:
+        token = _push_home(home)
+    except Exception as exc:  # noqa: BLE001 - 例如托管 scope 拒绝切换 profile
+        result["failed"] = [{"name": n, "error": f"{type(exc).__name__}: {exc}"} for n in names]
+        result["reload_needed"] = bool(files_changed)
+        return result
+    try:
+        changed = False
+        try:
+            from hermes_cli import plugins_cmd
+        except Exception as exc:  # noqa: BLE001
+            result["failed"] = [{"name": n, "error": f"{type(exc).__name__}: {exc}"} for n in names]
+        else:
+            for name in names:
+                try:
+                    key = plugins_cmd._resolve_plugin_key(name) or name
+                    if plugins_cmd._activate_key(key, enable=True):
+                        changed = True
+                    result["enabled"].append(key)
+                except Exception as exc:  # noqa: BLE001
+                    result["failed"].append({"name": name, "error": f"{type(exc).__name__}: {exc}"})
+        result["changed"] = changed
+        reload_needed = bool(changed or files_changed)
+        result["reload_needed"] = reload_needed
+        if reload_needed:
+            try:
+                from hermes_cli.plugins_activation import reload_running_gateway
+
+                answer = reload_running_gateway()
+                result["gateway_reloaded"] = bool(answer and answer.get("reloaded"))
+            except Exception:  # noqa: BLE001 - 配置/文件已落地，重载只是尽力而为
                 logger.debug("plugin-importer: gateway reload nudge failed", exc_info=True)
         return result
     finally:
@@ -399,23 +518,40 @@ def _enable_python(names: list[str], home: Path | None = None) -> dict[str, Any]
 def _enable_for_profiles(items: list[dict[str, Any]],
                          selected: list[tuple[str, Path]]) -> dict[str, Any]:
     """逐个勾选的 profile 启用它那份 Python 半边；合并结果 + 逐 profile 明细。"""
-    total: dict[str, Any] = {"enabled": [], "failed": [], "gateway_reloaded": False,
+    total: dict[str, Any] = {"enabled": [], "failed": [], "changed": False,
+                             "reload_needed": False, "gateway_reloaded": False,
                              "pendingReload": [], "profiles": {}}
-    any_enabled = False
+    any_changed = False
+    any_reload_needed = False
     for pname, home in selected:
-        names = [
-            item["name"] for item in items
+        entries = [
+            item for item in items
             if item.get("python") and any(p.get("name") == pname for p in item["python"].get("profiles", []))
         ]
-        result = _enable_python(names, home)
+        names = [item["name"] for item in entries]
+        # Files freshly copied into this profile also need the gateway reload, even
+        # when the plugin was already enabled (changed stays False).
+        rows = [p for item in entries for p in item["python"].get("profiles", [])
+                if p.get("name") == pname]
+        copied = any(p.get("copied") for p in rows)
+        if rows and not any("copied" in p for p in rows):
+            copied = any(item["python"].get("copied") for item in entries)
+        result = _enable_python(names, home, files_changed=True) if copied else _enable_python(names, home)
         total["profiles"][pname] = result
         total["enabled"].extend(result["enabled"])
         total["failed"].extend(result["failed"])
-        if result["enabled"]:
-            any_enabled = True
-            if not result["gateway_reloaded"]:
+        if result.get("changed"):
+            any_changed = True
+        needs_reload = result.get("reload_needed")
+        if needs_reload is None:
+            needs_reload = bool(result.get("changed") or copied)
+        if needs_reload:
+            any_reload_needed = True
+            if not result.get("gateway_reloaded"):
                 total["pendingReload"].append(pname)
-    total["gateway_reloaded"] = bool(any_enabled and not total["pendingReload"])
+    total["changed"] = any_changed
+    total["reload_needed"] = any_reload_needed
+    total["gateway_reloaded"] = bool(any_reload_needed and not total["pendingReload"])
     return total
 
 
@@ -464,8 +600,11 @@ def import_directory(payload: dict = Body(...)) -> dict[str, Any]:
             data["enable"] = _enable_for_profiles(data["items"], selected)
             data["profiles"] = [name for name, _home in selected]
         else:
-            python_names = [item["name"] for item in data["items"] if item.get("python") is not None]
-            data["enable"] = _enable_python(python_names)
+            python_items = [item for item in data["items"] if item.get("python") is not None]
+            python_names = [item["name"] for item in python_items]
+            copied = any(item["python"].get("copied") for item in python_items)
+            data["enable"] = (_enable_python(python_names, files_changed=True) if copied
+                              else _enable_python(python_names))
         return {"ok": True, "data": data}
     except Exception as exc:  # noqa: BLE001 - 界面显示具体原因
         logger.warning("plugin-importer: import failed for %s", raw, exc_info=True)

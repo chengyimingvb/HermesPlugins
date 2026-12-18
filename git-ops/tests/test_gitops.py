@@ -2168,7 +2168,8 @@ class GitOpsTests(unittest.TestCase):
             shared = sys.modules["hermes_gitops_state"]
             locks = shared.REPO_LOCKS
             self.assertFalse(hasattr(shared, "EXTRA_GUARD"))
-            state.write_text(state.read_text(encoding="utf-8") + "\nEXTRA_GUARD = object()\n",
+            state.write_text(state.read_text(encoding="utf-8")
+                             + "\nEXTRA_GUARD = object()\nALIAS_LOCKS = REPO_LOCKS\n",
                              encoding="utf-8")
             os.utime(state, ns=(state.stat().st_atime_ns, state.stat().st_mtime_ns + 1_000_000_000))
             spec = importlib.util.spec_from_file_location("gitops_state_probe_b", sandbox / "gitops.py")
@@ -2176,6 +2177,8 @@ class GitOpsTests(unittest.TestCase):
             spec.loader.exec_module(second)
             self.assertTrue(hasattr(shared, "EXTRA_GUARD"), "新增的 state 名字必须补进已在用的 state 模块")
             self.assertIs(shared.REPO_LOCKS, locks, "既有锁表必须是同一对象，不能随热重载换新")
+            self.assertIs(shared.ALIAS_LOCKS, shared.REPO_LOCKS,
+                          "新增别名必须绑定共享的既有对象，不能绑到 re-exec 出来的副本")
             self.assertIs(second._SHARED, shared)
             self.assertIs(second._TOPLEVEL_GUARD, shared.TOPLEVEL_GUARD)
         finally:
@@ -2382,6 +2385,226 @@ class GitOpsTests(unittest.TestCase):
         self.assertGreater(post_ms, gitops.REST_BUDGET * 1000)
         self.assertGreaterEqual(post_ms - gitops.REST_BUDGET * 1000, 10_000,
                                 "留出回程与 JSON 的余量")
+
+    def test_hot_reload_does_not_log_success_when_reload_fails(self):
+        """reload 抛错时只保留 warning，不能再声称 reloaded。"""
+        from unittest import mock
+        plugin = load_plugin()
+        real_path, real_mtime = plugin._GITOPS_PATH, plugin._gitops_mtime[0]
+        try:
+            setattr(plugin, "_GITOPS_PATH", str(PLUGIN_DIR / "gitops.py"))
+            plugin._gitops_mtime[0] = 0.0
+            with mock.patch.object(plugin.importlib, "reload",
+                                   side_effect=ImportError("boom")) as reload_mock:
+                with mock.patch.object(plugin.logger, "info") as info:
+                    with mock.patch.object(plugin.logger, "warning") as warning:
+                        core = plugin._gitops_hot()
+            self.assertIs(core, plugin.gitops)
+            self.assertTrue(reload_mock.called)
+            self.assertTrue(warning.called, "reload 失败必须保留 warning")
+            self.assertFalse([c for c in info.call_args_list if "reloaded" in str(c)],
+                             info.call_args_list)
+        finally:
+            setattr(plugin, "_GITOPS_PATH", real_path)
+            plugin._gitops_mtime[0] = real_mtime
+
+    def test_scan_fresh_writes_its_new_table_back_to_the_walk_cache(self):
+        """fresh 刷新后紧接着的普通 scan / resolve 必须看到新仓库（新表写回同 key）。"""
+        root = Path(tempfile.mkdtemp(prefix="gitops-fresh-cache-"))
+        try:
+            first = root / "app"
+            first.mkdir()
+            run("init", "-b", "main", str(first), env=self.fx.env)
+            gitops._SCAN_CACHE.clear()
+            self.assertEqual(gitops.scan([str(root)], 6, True)["count"], 1)
+            later = root / "later" / "app2"
+            later.mkdir(parents=True)
+            run("init", "-b", "main", str(later), env=self.fx.env)
+            self.assertEqual(gitops.scan([str(root)], 6, True, fresh=True)["count"], 2)
+            self.assertEqual(gitops.scan([str(root)], 6, True)["count"], 2,
+                             "fresh 之后普通 scan 必须看到新仓库")
+            resolved = gitops.resolve_repo("app2", str(root))
+            self.assertTrue(resolved.replace(os.sep, "/").endswith("/app2"), resolved)
+        finally:
+            gitops._SCAN_CACHE.clear()
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_resolve_repo_reuses_the_scan_cache_across_cwd_spellings(self):
+        """resolve_repo 的短名扫描用归一化 cwd 作键：尾部斜杠不能二次全盘 walk。"""
+        root = Path(tempfile.mkdtemp(prefix="gitops-resolve-cache-"))
+        calls = []
+        real_scan = gitops._scan_roots
+        try:
+            repo = root / "deep" / "app"
+            repo.mkdir(parents=True)
+            run("init", "-b", "main", str(repo), env=self.fx.env)
+            gitops._SCAN_CACHE.clear()
+
+            def counting(roots, depth=6):
+                calls.append((list(roots), depth))
+                return real_scan(roots, depth)
+
+            gitops._scan_roots = counting
+            try:
+                self.assertEqual(
+                    gitops.scan([str(root)], gitops.MAX_SCAN_DEPTH, True)["count"], 1)
+                self.assertEqual(len(calls), 1, calls)
+                resolved = gitops.resolve_repo("app", str(root) + os.sep)
+                self.assertTrue(resolved.replace(os.sep, "/").endswith("/deep/app"), resolved)
+                self.assertEqual(len(calls), 1, "resolve_repo 必须复用 scan 的 walk 结果")
+            finally:
+                gitops._scan_roots = real_scan
+        finally:
+            gitops._SCAN_CACHE.clear()
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_add_refusal_reads_submodules_once_for_many_paths(self):
+        """30 个路径 + 被忽略文件 add 失败时，.gitmodules 探测不能每条路径 spawn 一次。"""
+        root = Path(tempfile.mkdtemp(prefix="gitops-subcount-"))
+        try:
+            repo = root / "r"
+            run("init", "-b", "main", str(repo), env=self.fx.env)
+            self.fx.write(repo, ".gitignore", "*.ignored\n")
+            run("add", ".gitignore", cwd=repo, env=self.fx.env)
+            run("commit", "-m", "chore: ignore", cwd=repo, env=self.fx.env)
+            names = []
+            for i in range(30):
+                name = f"f{i}.txt"
+                self.fx.write(repo, name, f"{i}\n")
+                names.append(name)
+            self.fx.write(repo, "skip.ignored", "x\n")
+            calls = []
+            real = gitops._run
+
+            def spy(args, cwd=None, timeout=60):
+                calls.append(list(args))
+                return real(args, cwd, timeout)
+
+            gitops._run = spy
+            try:
+                with self.assertRaises(gitops.GitOpsError) as ctx:
+                    gitops.commit(".", names + ["skip.ignored"], "feat: 批量提交", str(repo))
+            finally:
+                gitops._run = real
+            self.assertIn("ignored", str(ctx.exception).lower())
+            configs = [a for a in calls if a and a[0] == "config"]
+            self.assertLessEqual(len(configs), 1, configs)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_pull_many_discovery_runs_no_status_probes(self):
+        """pull_many 发现阶段只 walk + 磁盘判定：N 个仓库只付 pull 自己的 N 次 status。"""
+        root = Path(tempfile.mkdtemp(prefix="gitops-pull-many-"))
+        try:
+            for name in ("one", "two", "three"):
+                repo = root / name
+                run("init", "-b", "main", str(repo), env=self.fx.env)
+                self.fx.write(repo, "a.txt", "a\n")
+                run("add", "a.txt", cwd=repo, env=self.fx.env)
+                run("commit", "-m", "feat: seed", cwd=repo, env=self.fx.env)
+            gitops._SCAN_CACHE.clear()
+            calls = []
+            real = gitops._run
+
+            def spy(args, cwd=None, timeout=60):
+                calls.append(args[0])
+                return real(args, cwd, timeout)
+
+            gitops._run = spy
+            try:
+                out = gitops.pull_many([str(root)], str(root), "ff", False)
+            finally:
+                gitops._run = real
+            self.assertEqual(out["scanned"], 3, out)
+            self.assertEqual(calls.count("status"), 3, calls)
+            self.assertEqual(out["status"], "failed", out)
+            with self.assertRaises(gitops.GitOpsError) as ctx:
+                gitops.pull_many([], str(root))
+            self.assertIn("no roots", str(ctx.exception))
+        finally:
+            gitops._SCAN_CACHE.clear()
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_failed_add_rolls_back_partial_staging(self):
+        """git add 先暂存合法路径再对被忽略路径报错：提交被拒后索引必须恢复原样。"""
+        root = Path(tempfile.mkdtemp(prefix="gitops-rollback-"))
+        try:
+            repo = root / "r"
+            run("init", "-b", "main", str(repo), env=self.fx.env)
+            self.fx.write(repo, ".gitignore", "*.ignored\n")
+            self.fx.write(repo, "a.txt", "a\n")
+            self.fx.write(repo, "b.txt", "b\n")
+            run("add", ".", cwd=repo, env=self.fx.env)
+            run("commit", "-m", "feat: seed", cwd=repo, env=self.fx.env)
+            self.fx.write(repo, "a.txt", "a changed\n")
+            self.fx.write(repo, "b.txt", "b changed\n")
+            self.fx.write(repo, "skip.ignored", "x\n")
+            with self.assertRaises(gitops.GitOpsError):
+                gitops.commit(".", ["a.txt", "b.txt", "skip.ignored"],
+                              "fix: 改两个文件", str(repo))
+            status_lines = run("status", "--porcelain", cwd=repo,
+                               env=self.fx.env).stdout.splitlines()
+            self.assertTrue(status_lines, "two modified files must still be dirty")
+            self.assertTrue(all(line[0] == " " for line in status_lines), status_lines)
+            self.assertEqual(gitops._staged_paths(str(repo)), [])
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_failed_add_keeps_changes_staged_before_the_commit(self):
+        """失败回滚只撤销这次 add 新暂存的路径，原先已暂存的改动不能被清掉。"""
+        root = Path(tempfile.mkdtemp(prefix="gitops-rollback-pre-"))
+        try:
+            repo = root / "r"
+            run("init", "-b", "main", str(repo), env=self.fx.env)
+            self.fx.write(repo, ".gitignore", "*.ignored\n")
+            self.fx.write(repo, "a.txt", "a\n")
+            self.fx.write(repo, "b.txt", "b\n")
+            run("add", ".", cwd=repo, env=self.fx.env)
+            run("commit", "-m", "feat: seed", cwd=repo, env=self.fx.env)
+            self.fx.write(repo, "a.txt", "staged a\n")
+            run("add", "a.txt", cwd=repo, env=self.fx.env)
+            self.fx.write(repo, "b.txt", "b changed\n")
+            self.fx.write(repo, "skip.ignored", "x\n")
+            with self.assertRaises(gitops.GitOpsError):
+                gitops.commit(".", ["a.txt", "b.txt", "skip.ignored"],
+                              "fix: 尝试提交", str(repo))
+            self.assertEqual(gitops._staged_paths(str(repo)), ["a.txt"])
+            status_lines = run("status", "--porcelain", cwd=repo,
+                               env=self.fx.env).stdout.splitlines()
+            self.assertIn("M  a.txt", status_lines)
+            self.assertIn(" M b.txt", status_lines)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_log_keeps_a_subject_with_unicode_line_separators(self):
+        """commit subject 里的 U+2028/U+0085 不能被 splitlines 拆行截断。"""
+        root = Path(tempfile.mkdtemp(prefix="gitops-log-uleb-"))
+        try:
+            repo = root / "r"
+            run("init", "-b", "main", str(repo), env=self.fx.env)
+            self.fx.write(repo, "a.txt", "a\n")
+            run("add", "a.txt", cwd=repo, env=self.fx.env)
+            run("commit", "-m", "feat: seed", cwd=repo, env=self.fx.env)
+            self.fx.write(repo, "a.txt", "a changed\n")
+            subject = "feat: 保留\u2028与\u0085分隔"
+            gitops.commit(".", ["a.txt"], subject, str(repo))
+            out = gitops.log(".", 5, str(repo))
+            self.assertEqual(out["commits"][0]["subject"], subject, out)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_submodule_branches_keeps_a_path_with_unicode_line_separator(self):
+        """submodule foreach 的输出按换行切：路径里的 U+2028 不能把一行撕成两行。"""
+        real = gitops._run
+        path = "subs/line\u2028sep"
+        output = f"{path}|main\n"
+        gitops._run = lambda args, cwd=None, timeout=60: subprocess.CompletedProcess(
+            ["git"], 0, output, "")
+        try:
+            branches = gitops._submodule_branches(str(self.fx.work))
+        finally:
+            gitops._run = real
+        self.assertEqual(branches, {path: "main"}, branches)
 
 
 if __name__ == "__main__":

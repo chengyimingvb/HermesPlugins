@@ -131,6 +131,34 @@ def main() -> int:
         os.utime(core, (1, 1))  # 保证 mtime 与第一次不同
         check("core reload follows the file on disk", api._load_gitops(core).VALUE == "v2", core.stat().st_mtime_ns)
 
+        # 半保存的核心文件不能让所有 REST 路由 500：保留上一版可用模块，只在首次加载时抛。
+        broken_dir = fx.root / "core-broken-probe"
+        broken_dir.mkdir()
+        broken_file = broken_dir / "gitops.py"
+        broken_file.write_text("VALUE = 'good'\n", encoding="utf-8")
+        loaded_name = "hermes_gitops_broken_probe"
+        loaded = api._load_module(loaded_name, broken_file)
+        broken_file.write_text("def broken(:\n", encoding="utf-8")
+        os.utime(broken_file, ns=(broken_file.stat().st_atime_ns,
+                                  broken_file.stat().st_mtime_ns + 1_000_000_000))
+        kept = api._load_module(loaded_name, broken_file)
+        check("a half-saved module keeps the last good module (no 500 from every route)",
+              loaded.VALUE == "good" and kept is loaded and kept.VALUE == "good")
+
+        # 同 mtime 但 size 变了（原子写常见）也必须重载。
+        same_dir = fx.root / "core-same-mtime-probe"
+        same_dir.mkdir()
+        same_file = same_dir / "gitops.py"
+        same_file.write_text("VALUE = 'a'\n", encoding="utf-8")
+        stamp_before = same_file.stat()
+        same_loaded = api._load_module("hermes_gitops_same_mtime_probe", same_file)
+        same_file.write_text("VALUE = 'bb'\n", encoding="utf-8")
+        os.utime(same_file, ns=(stamp_before.st_atime_ns, stamp_before.st_mtime_ns))
+        same_reloaded = api._load_module("hermes_gitops_same_mtime_probe", same_file)
+        check("a same-mtime size change still reloads the module",
+              same_loaded.VALUE == "a" and same_reloaded.VALUE == "bb",
+              (same_loaded.VALUE, same_reloaded.VALUE))
+
         r = client.get(f"{BASE}/status", params={"repo": ".", "cwd": ""}).json()
         check("GET /status without cwd does not scan $HOME", r.get("ok") is False or r["data"]["path"], r)
 
@@ -223,6 +251,44 @@ def main() -> int:
         check("POST /commit rejects bad path", r.get("ok") is False and "not present" in r["error"], r)
         check("a refused mutation still carries the git trace it ran",
               isinstance(r.get("log"), list) and bool(r["log"]), r)
+
+        # 显式 message 不需要模型：_llm 不可用也不该构造它（路径拒绝照旧、不含 ImportError）；
+        # 自动生成 message 时才建模型，且 _llm() 与 depth 解析都在信封内（不是 500）。
+        real_llm = api._llm
+        api._llm = lambda: (_ for _ in ()).throw(ImportError("no agent plugin_llm"))
+        try:
+            try:
+                r = client.post(f"{BASE}/commit",
+                                json={"repo": ".", "paths": ["missing.txt"],
+                                      "message": "feat(api): 显式信息", "cwd": work}).json()
+            except Exception as exc:  # old route raised outside the envelope -> 500
+                r = {"ok": True, "error": "", "_raised": repr(exc)}
+        finally:
+            api._llm = real_llm
+        check("POST /commit with an explicit message never builds the model",
+              r.get("ok") is False and "not present" in r.get("error", "")
+              and "ImportError" not in r.get("error", ""), r)
+
+        api._llm = lambda: (_ for _ in ()).throw(ImportError("no agent plugin_llm"))
+        try:
+            try:
+                r = client.post(f"{BASE}/commit",
+                                json={"repo": ".", "paths": ["api.txt"], "cwd": work}).json()
+            except Exception as exc:
+                r = {"ok": True, "error": "", "_raised": repr(exc)}
+        finally:
+            api._llm = real_llm
+        check("POST /commit reports an _llm import failure (auto message) as an ok:false envelope",
+              r.get("ok") is False and "ImportError" in r.get("error", ""), r)
+
+        try:
+            r = client.post(f"{BASE}/pull",
+                            json={"repo": ".", "cwd": work, "roots": [work],
+                                  "depth": "abc"}).json()
+        except Exception as exc:
+            r = {"ok": True, "error": "", "_raised": repr(exc)}
+        check("POST /pull refuses a non-integer depth inside the envelope",
+              r.get("ok") is False and "depth" in r.get("error", ""), r)
 
         # 日志抽屉:每次变更调用都把 git 调用轨迹带回来，成功和失败都一样。
         r = client.post(f"{BASE}/pull",
@@ -623,6 +689,20 @@ def main() -> int:
                     def run(args, **kwargs):
                         raise OSError(5, "access denied")
 
+                class _Counting(_VsWhere):
+                    calls = 0
+                    last_kwargs = {}
+
+                    @classmethod
+                    def run(cls, args, **kwargs):
+                        cls.calls += 1
+                        cls.last_kwargs = kwargs
+                        return _VsWhere.run(args, **kwargs)
+
+                cache = getattr(bridge, "_DEVENV_CACHE", None)
+                if cache is not None:
+                    cache.clear()
+
                 try:
                     bridge.vswhere_exe = lambda: "C:/vswhere.exe"
                     bridge.subprocess = _VsWhere
@@ -631,15 +711,39 @@ def main() -> int:
                           found is not None
                           and os.path.normcase(found) == os.path.normcase(str(ide / "devenv.exe")),
                           found or "")
+                    # 同一 vswhere 路径只 spawn 一次，且子进程不弹控制台、不读 stdin。
+                    if cache is not None:
+                        cache.clear()
+                    _Counting.calls = 0
+                    _Counting.last_kwargs = {}
+                    bridge.subprocess = _Counting
+                    first = real_devenv()
+                    second = real_devenv()
+                    check("devenv_exe memoises vswhere (two calls, one spawn, no console/stdin)",
+                          first == found and second == found and _Counting.calls == 1
+                          and _Counting.last_kwargs.get("stdin") == real_subprocess.DEVNULL
+                          and _Counting.last_kwargs.get("creationflags")
+                          == getattr(real_subprocess, "CREATE_NO_WINDOW", 0),
+                          (_Counting.calls, _Counting.last_kwargs))
+                    if cache is not None:
+                        cache.clear()
                     bridge.subprocess = _Silent
                     check("devenv_exe returns None when vswhere names no instance",
                           real_devenv() is None)
+                    if cache is not None:
+                        cache.clear()
                     bridge.subprocess = _Blocked
                     check("devenv_exe survives a vswhere that cannot run", real_devenv() is None)
+                    # 异常不缓存：下一次真实回答仍能解析出来。
                     bridge.subprocess = _VsWhere
+                    check("devenv_exe does not cache a vswhere failure", real_devenv() == found)
+                    if cache is not None:
+                        cache.clear()
                     bridge.vswhere_exe = lambda: None
                     check("devenv_exe returns None without vswhere", real_devenv() is None)
                 finally:
+                    if cache is not None:
+                        cache.clear()
                     bridge.vswhere_exe, bridge.subprocess = real_vswhere, real_run
                     (ide / "devenv.exe").unlink()
                     ide.rmdir()
@@ -768,6 +872,17 @@ def main() -> int:
             check("GET /projects asks the sidebar builder for nodes only (previews off, sidebar window)",
                   tree_calls == [{"preview_limit": 0,
                                   "session_limit": api._PROJECT_TREE_SESSION_LIMIT}], tree_calls)
+            tree_calls.clear()
+            added_project = {"id": "p_new", "label": "Newly Added",
+                             "path": str(fx.root / "new"), "folders": [str(fx.root / "new")]}
+            fake_tree["projects"].append(added_project)
+            r1 = client.get(f"{BASE}/projects").json()
+            r2 = client.get(f"{BASE}/projects").json()
+            fake_tree["projects"].remove(added_project)
+            check("GET /projects re-reads the sidebar builder on every open (new project visible)",
+                  len(tree_calls) == 2 and r1.get("ok") and r2.get("ok")
+                  and any(i["id"] == "p_new" for i in r2["data"]["projects"]),
+                  (tree_calls, r2))
             r = client.get(f"{BASE}/projects", params={"path": alpha_extra}).json()
             check("GET /projects?path= picks the longest folder (nested project wins)",
                   r.get("ok") and r["data"]["active_id"] == "p_n", r)

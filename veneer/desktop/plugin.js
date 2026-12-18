@@ -902,15 +902,8 @@ const newestGroupOf = root => {
   return groups.length ? groups[groups.length - 1] : null
 }
 
-/**
- * Write the newest-turn stamp for one content root as a DIFFERENCE write and
- * return the group it now belongs to (null when the root has no group).
- * `animate` false (a removal-only batch) drops a stale stamp without replaying
- * the entry animation on the older row that becomes newest.
- */
-function stampNewest(root, previous, animate) {
-  const newest = newestGroupOf(root)
-
+/** Apply one newest-group difference write without touching the DOM when unchanged. */
+const stampGroup = (newest, previous, animate) => {
   if (previous && previous !== newest) {
     previous.removeAttribute(NEWEST_ATTR)
   }
@@ -929,52 +922,168 @@ function stampNewest(root, previous, animate) {
 }
 
 /**
+ * Write the newest-turn stamp for one content root as a DIFFERENCE write and
+ * return the group it now belongs to (null when the root has no group).
+ * `animate` false (a removal-only batch) drops a stale stamp without replaying
+ * the entry animation on the older row that becomes newest.
+ */
+function stampNewest(root, previous, animate) {
+  return stampGroup(newestGroupOf(root), previous, animate)
+}
+
+/**
  * A mutation only matters when it brings or removes a whole message group (or
  * a content root carrying them): streaming text inside the newest group leaves
- * the stamp alone.
+ * the stamp alone. ADDED nodes only — removed subtrees are never queried.
  */
 const carriesGroup = node =>
   node.nodeType === 1 &&
   (node.getAttribute('data-slot') === 'aui_message-group' ||
     (node.childElementCount !== 0 && Boolean(node.querySelector(GROUP_SLOT))))
 
-/** Drop the stamp from a node or any descendant leaving the document. */
-function stripStampsIn(node) {
-  if (node.nodeType !== 1) {
-    return
+/** Whether `node` is `root` or sits inside it (no selector query). */
+const isElementIn = (node, root) => {
+  if (!node || !root) {
+    return false
   }
 
-  if (node.getAttribute(NEWEST_ATTR) !== null) {
-    node.removeAttribute(NEWEST_ATTR)
+  if (node === root) {
+    return true
   }
 
-  if (node.childElementCount === 0) {
-    return
+  if (typeof root.contains === 'function') {
+    return root.contains(node)
   }
 
-  for (const el of node.querySelectorAll(`[${NEWEST_ATTR}]`)) {
-    el.removeAttribute(NEWEST_ATTR)
+  let current = node.parentNode || null
+
+  while (current) {
+    if (current === root) {
+      return true
+    }
+
+    current = current.parentNode || null
   }
+
+  return false
 }
 
-/** Whether one mutation batch added or removed a message group / content root. */
+/** Last message group inside one ADDED node (never walks removed subtrees). */
+const lastGroupIn = node => {
+  if (!node || node.nodeType !== 1) {
+    return null
+  }
+
+  if (typeof node.matches === 'function' && node.matches(GROUP_SLOT)) {
+    return node
+  }
+
+  if (
+    typeof node.getAttribute === 'function' &&
+    node.getAttribute('data-slot') === 'aui_message-group'
+  ) {
+    return node
+  }
+
+  if (node.childElementCount === 0 || typeof node.querySelectorAll !== 'function') {
+    return null
+  }
+
+  const groups = node.querySelectorAll(GROUP_SLOT)
+
+  return groups.length ? groups[groups.length - 1] : null
+}
+
+/** Content roots touched by this batch: targets already inside one, or added roots. */
+const contentRootsOf = records => {
+  const roots = new Set()
+
+  for (const record of records) {
+    const rawTarget = record?.target
+    const target = rawTarget && rawTarget.nodeType === 1 ? rawTarget : rawTarget?.parentElement
+
+    if (target && typeof target.closest === 'function') {
+      const host = target.closest(CONTENT_SLOT)
+
+      if (host) {
+        roots.add(host)
+      }
+    }
+
+    for (const node of record?.addedNodes || []) {
+      if (!node || node.nodeType !== 1) {
+        continue
+      }
+
+      if (typeof node.matches === 'function' && node.matches(CONTENT_SLOT)) {
+        roots.add(node)
+        continue
+      }
+
+      if (node.childElementCount !== 0 && typeof node.querySelectorAll === 'function') {
+        for (const inner of node.querySelectorAll(CONTENT_SLOT)) {
+          roots.add(inner)
+        }
+      }
+    }
+  }
+
+  return roots
+}
+
+/** Newest group a batch ADDED inside one root, or null when it added none. */
+const addedNewestIn = (root, records) => {
+  let candidate = null
+
+  for (const record of records) {
+    for (const node of record?.addedNodes || []) {
+      if (!node || node.nodeType !== 1 || !isElementIn(node, root)) {
+        continue
+      }
+
+      const group = lastGroupIn(node)
+
+      if (!group) {
+        continue
+      }
+
+      if (
+        candidate &&
+        typeof candidate.compareDocumentPosition === 'function' &&
+        typeof group.compareDocumentPosition === 'function' &&
+        (candidate.compareDocumentPosition(group) & 4) === 0
+      ) {
+        continue
+      }
+
+      candidate = group
+    }
+  }
+
+  return candidate
+}
+
+/**
+ * Whether one mutation batch added or removed an element. Removed nodes are
+ * never queried: a chat switch detaches the whole transcript (thousands of
+ * detached nodes), so any removed element marks the batch touched and the
+ * still-attached root decides the new newest.
+ */
 function groupBatchEffect(records) {
   let added = false
   let touched = false
 
   for (const record of records) {
-    for (const node of record.addedNodes) {
+    for (const node of record.addedNodes || []) {
       if (carriesGroup(node)) {
         touched = true
         added = true
       }
     }
 
-    if (!added) {
-      for (const node of record.removedNodes) {
-        if (carriesGroup(node)) {
-          touched = true
-        }
+    for (const node of record.removedNodes || []) {
+      if (node && node.nodeType === 1) {
+        touched = true
       }
     }
   }
@@ -1137,12 +1246,6 @@ return {
       document.head.appendChild(style)
     }
 
-    // The subscription fires IMMEDIATELY (nanostores), so it writes the first
-    // paint too and every save lands in the live stylesheet without a reload.
-    const unsubscribe = $prefs.subscribe(() => {
-      style.textContent = buildCss(prefs())
-    })
-
     // ── newest-turn stamp ──────────────────────────────────────────────────
     // CSS has no cheap way to name "the last message group": `:has(~ …)` and
     // `:nth-last-child(1 of …)` both re-run a sibling match over the whole
@@ -1153,11 +1256,25 @@ return {
     // MutationObserver microtask instead: before paint, so the animation still
     // starts on the mount frame, and as a DIFFERENCE write, so an unchanged
     // newest row is never re-stamped (re-adding the attribute restarts it).
-    const stamped = new WeakMap()
+    let stamped = new WeakMap()
     let observer = null
+    let observing = false
 
-    const restamp = (root, animate) => {
-      const stamp = stampNewest(root, stamped.get(root) || null, animate)
+    const hasEntryAnimation = p => enterCss(p).length > 0
+
+    const restamp = (root, animate, newest) => {
+      // A root detached within this same mutation batch is off screen: never
+      // scan its subtree (nodes without isConnected keep the old behavior).
+      if (root.isConnected === false) {
+        stamped.delete(root)
+        return
+      }
+
+      const stamp = stampGroup(
+        newest === undefined ? newestGroupOf(root) : newest,
+        stamped.get(root) || null,
+        animate
+      )
 
       if (stamp) {
         stamped.set(root, stamp)
@@ -1166,33 +1283,77 @@ return {
       }
     }
 
-    if (typeof MutationObserver === 'function') {
-      observer = new MutationObserver(records => {
-        for (const record of records) {
-          for (const node of record.removedNodes) {
-            stripStampsIn(node)
+    const stopStamping = () => {
+      observing = false
+      observer?.disconnect()
+
+      for (const el of document.querySelectorAll(`[${NEWEST_ATTR}]`)) {
+        el.removeAttribute(NEWEST_ATTR)
+      }
+
+      stamped = new WeakMap()
+    }
+
+    const startStamping = () => {
+      if (observing || typeof MutationObserver !== 'function') {
+        return
+      }
+
+      if (!observer) {
+        observer = new MutationObserver(records => {
+          const { touched, added } = groupBatchEffect(records)
+
+          if (!touched) {
+            return
           }
-        }
 
-        const { touched, added } = groupBatchEffect(records)
+          for (const root of contentRootsOf(records)) {
+            const previous = stamped.get(root) || null
 
-        if (!touched) {
-          return
-        }
+            if (added) {
+              const candidate = addedNewestIn(root, records)
 
-        // Rescan every content root: a chat switch can swap or drop the whole
-        // root, whose mutation target sits outside any content slot.
-        for (const root of document.querySelectorAll(CONTENT_SLOT)) {
-          restamp(root, added || !stamped.has(root))
-        }
-      })
+              // An added group answers the newest directly (no full-transcript
+              // scan); a swapped/new root falls back to one scan of that root.
+              restamp(root, true, candidate || undefined)
+              continue
+            }
+
+            // Removal-only: never query removed subtrees. Keep the tracked
+            // newest while it is still inside the root; else scan the live root.
+            if (previous && isElementIn(previous, root)) {
+              restamp(root, false, previous)
+            } else {
+              restamp(root, false)
+            }
+          }
+        })
+      }
 
       observer.observe(document.documentElement || document.body, { childList: true, subtree: true })
+      observing = true
 
       for (const root of document.querySelectorAll(CONTENT_SLOT)) {
         restamp(root, true)
       }
     }
+
+    const syncStamping = p => {
+      if (hasEntryAnimation(p)) {
+        startStamping()
+      } else {
+        stopStamping()
+      }
+    }
+
+    // The subscription fires IMMEDIATELY (nanostores), so it writes the first
+    // paint too and every save lands in the live stylesheet without a reload.
+    // enterMs = 0 means no entry animation rules: the observer and stamping
+    // stop (and existing stamps clear); re-enabling re-snaps them.
+    const unsubscribe = $prefs.subscribe(() => {
+      style.textContent = buildCss(prefs())
+      syncStamping(prefs())
+    })
 
     // A <style> is not a registered contribution: disabling or unloading the
     // plugin would leave it applied until the window reloads. The runtime
@@ -1203,6 +1364,7 @@ return {
         unsubscribe()
         style.remove()
         observer?.disconnect()
+        observing = false
 
         for (const el of document.querySelectorAll(`[${NEWEST_ATTR}]`)) {
           el.removeAttribute(NEWEST_ATTR)
@@ -1257,18 +1419,138 @@ function createBubbleProcessModule() {
 
 
 const ID = 'bubble-process'
+/** Merged veneer bundle: messages live under the veneer plugin, namespaced per module. */
+const VENEER_ID = 'veneer'
+const I18N_NS = 'process'
 
-const isChinese = () => {
-  const fromDom = typeof document === 'undefined' ? '' : document.documentElement.lang || ''
-  const fromNavigator = typeof navigator === 'undefined' ? '' : navigator.language || ''
-  return (fromDom || fromNavigator).toLowerCase().startsWith('zh')
+// ── i18n ─────────────────────────────────────────────────────────────────
+// Strings live in this module's own bundles; the app's active locale picks
+// one, re-rendering the settings page on a switch.
+
+const MESSAGES = {
+  zh: {
+    settings: {
+      intro: '按配置（profile）保存，保存后立即生效；恢复默认可随时退回。',
+      toolRows: '隐藏工具调用行',
+      coreRow: '隐藏核心的气泡下状态行',
+      lineHeightPx: '行高度（px）',
+      gapPx: '与正文的间距（px）',
+      settleMs: '回合结束后收起延迟（ms）',
+      range: (min, max) => `允许范围 ${min}–${max}，超出会被夹到边界`
+    },
+    button: { save: '保存', reset: '恢复默认' },
+    toast: { saved: '已保存' },
+    line: {
+      working: '处理中',
+      step: n => `第 ${n} 步`,
+      stepTimer: n => `本步 ${n}s`
+    },
+    activity: {
+      writing: '生成回复',
+      summarizing: '整理上下文',
+      waitingApproval: '等待批准',
+      waitingReply: '等待你的回复',
+      waitingConnection: '等待确认连接',
+      waitingCredential: '等待填写凭据',
+      waitingPermission: '等待确认权限',
+      waitingCode: '等待验证码',
+      waitingSignIn: '等待登录信息',
+      waitingUnlock: '等待解锁'
+    }
+  },
+  en: {
+    settings: {
+      intro: 'Saved per profile and applied immediately; Reset restores the defaults.',
+      toolRows: 'Hide tool call rows',
+      coreRow: "Hide core's activity row under the bubble",
+      lineHeightPx: 'Line height (px)',
+      gapPx: 'Gap below the text (px)',
+      settleMs: 'Hold the line after the turn ends (ms)',
+      range: (min, max) => `Range ${min}–${max}; out-of-range values are clamped`
+    },
+    button: { save: 'Save', reset: 'Reset' },
+    toast: { saved: 'Saved' },
+    line: {
+      working: 'Working',
+      step: n => `Step ${n}`,
+      stepTimer: n => `${n}s step`
+    },
+    activity: {
+      writing: 'Writing the reply',
+      summarizing: 'Summarizing the thread',
+      waitingApproval: 'Waiting for approval',
+      waitingReply: 'Waiting for your answer',
+      waitingConnection: 'Waiting for connection approval',
+      waitingCredential: 'Waiting for a credential',
+      waitingPermission: 'Waiting for approval',
+      waitingCode: 'Waiting for a code',
+      waitingSignIn: 'Waiting for sign-in',
+      waitingUnlock: 'Waiting to unlock'
+    }
+  }
 }
 
-const zh = (zhText, enText) => (isChinese() ? zhText : enText)
+let i18nRef = null
+let i18nOwner = null
 
-// Resolved per render/write, not at module scope: the app can switch locale
-// live, and a module-level DOM read breaks any non-browser loader (the harness).
-const label = () => zh('处理中', 'Working')
+const resolveMessage = (locale, key) => {
+  let node = locale
+
+  for (const part of key.split('.')) {
+    if (!node || typeof node !== 'object') {
+      return undefined
+    }
+
+    node = node[part]
+  }
+
+  return node
+}
+
+// Without a plugin i18n runtime (older host / headless), an English host
+// document gets the en bundle; no document keeps the neutral zh fallback.
+const fallbackMessages = () => {
+  if (typeof document !== 'undefined' && document && document.documentElement) {
+    const lang =
+      typeof document.documentElement.getAttribute === 'function'
+        ? document.documentElement.getAttribute('lang')
+        : ''
+
+    if (typeof lang === 'string' && lang && !/^zh/i.test(lang)) {
+      return MESSAGES.en
+    }
+  }
+
+  return MESSAGES.zh
+}
+
+/** Static DOM copy (the status line, wait labels) has no React hook. */
+function translate(key, ...args) {
+  const runtime = i18nRef
+  const fullKey = `${I18N_NS}.${key}`
+
+  if (runtime && typeof runtime.t === 'function') {
+    try {
+      const out = runtime.t(fullKey, ...args)
+
+      if (typeof out === 'string' && out && out !== fullKey && out !== key) {
+        return out
+      }
+    } catch (error) {
+      // fall through to the built-in copy
+    }
+  }
+
+  const fallback = resolveMessage(fallbackMessages(), key)
+
+  if (typeof fallback === 'function') {
+    return fallback(...args)
+  }
+
+  return typeof fallback === 'string' ? fallback : key
+}
+
+const label = () => translate('line.working')
 
 /**
  * What the turn is doing RIGHT NOW, derived from gateway events. Only neutral
@@ -1621,6 +1903,8 @@ const CHECK_ROW_STYLE = { display: 'flex', alignItems: 'center', gap: 8 }
 const CHECKBOX_STYLE = { width: 14, height: 14, flex: '0 0 auto' }
 
 function SettingsPage() {
+  const rawT = usePluginI18n(VENEER_ID)
+  const t = (key, ...args) => rawT(`${I18N_NS}.${key}`, ...args)
   const settings = useValue($prefs)
   const [draft, setDraft] = useState(settings)
   const set = key => event => setDraft(previous => ({ ...previous, [key]: event.target.value }))
@@ -1646,7 +1930,7 @@ function SettingsPage() {
         jsx(Input, { type: 'number', min, max, value: draft[key], onChange: set(key) }),
         jsx('span', {
           style: HINT_STYLE,
-          children: zh(`允许范围 ${min}–${max}，超出会被夹到边界`, `Range ${min}–${max}; out-of-range values are clamped`)
+          children: t('settings.range', min, max)
         })
       ]
     })
@@ -1656,28 +1940,25 @@ function SettingsPage() {
     children: [
       jsx('div', {
         style: HINT_STYLE,
-        children: zh(
-          '按配置（profile）保存，保存后立即生效；恢复默认可随时退回。',
-          'Saved per profile and applied immediately; Reset restores the defaults.'
-        )
+        children: t('settings.intro')
       }),
-      checkbox('toolRows', zh('隐藏工具调用行', 'Hide tool call rows')),
-      checkbox('coreRow', zh('隐藏核心的气泡下状态行', 'Hide core\'s activity row under the bubble')),
+      checkbox('toolRows', t('settings.toolRows')),
+      checkbox('coreRow', t('settings.coreRow')),
       number(
         'lineHeightPx',
-        zh('行高度（px）', 'Line height (px)'),
+        t('settings.lineHeightPx'),
         LINE_HEIGHT_MIN_PX,
         LINE_HEIGHT_MAX_PX
       ),
       number(
         'gapPx',
-        zh('与正文的间距（px）', 'Gap below the text (px)'),
+        t('settings.gapPx'),
         GAP_MIN_PX,
         GAP_MAX_PX
       ),
       number(
         'settleMs',
-        zh('回合结束后收起延迟（ms）', 'Hold the line after the turn ends (ms)'),
+        t('settings.settleMs'),
         SETTLE_MIN_MS,
         SETTLE_MAX_MS
       ),
@@ -1688,15 +1969,15 @@ function SettingsPage() {
             size: 'sm',
             onClick: () => {
               setDraft(savePrefs(draft))
-              host.notify({ kind: 'success', message: zh('已保存', 'Saved') })
+              host.notify({ kind: 'success', message: t('toast.saved') })
             },
-            children: zh('保存', 'Save')
+            children: t('button.save')
           }),
           jsx(Button, {
             size: 'sm',
             variant: 'secondary',
             onClick: () => setDraft(savePrefs(PREF_DEFAULTS)),
-            children: zh('恢复默认', 'Reset')
+            children: t('button.reset')
           })
         ]
       })
@@ -1708,15 +1989,26 @@ return {
   id: ID,
   name: 'Bubble process',
   description: 'Hides tool + reasoning rows across the transcript and mounts one neutral status line (timers only) under the live bubble; the settled work line stays a read-only time readout.',
+  messages: MESSAGES,
   settings: SettingsPage,
   register(ctx) {
     store = ctx.storage
+
+    if (ctx.i18n) {
+      i18nRef = ctx.i18n
+      i18nOwner = ctx
+    }
+
     $prefs.set(readPrefs())
 
     let styleEl = null
     let unsubscribePrefs = null
     let disposed = false
     let line = null
+    // Whether `line` is intended to be mounted in its anchor right now. The
+    // element object survives resetLine()/stopTurn() for reuse, so an idle
+    // reset line is stale state, not a detachment that needs repairing.
+    let lineMounted = false
     let tickArmed = false
     let repaintPending = false
     let lastFoldSweep = 0
@@ -1770,12 +2062,12 @@ return {
       setText(line.label, text)
 
       const step = $step.get()
-      const stepText = step > 0 ? zh(`第 ${step} 步`, `Step ${step}`) : ''
+      const stepText = step > 0 ? translate('line.step', step) : ''
       setText(line.step, stepText)
 
       const since = $stepSince.get()
       const stepSeconds = since ? turnSeconds(since) : 0
-      setText(line.stepTimer, since ? zh(`本步 ${stepSeconds}s`, `${stepSeconds}s step`) : '')
+      setText(line.stepTimer, since ? translate('line.stepTimer', stepSeconds) : '')
 
       const aria = [text, stepText].filter(Boolean).join(' · ')
 
@@ -1790,6 +2082,30 @@ return {
       if (line?.el.parentNode) {
         line.el.parentNode.removeChild(line.el)
       }
+
+      lineMounted = false
+    }
+
+    /** The focused chat surface chosen from layout attributes only (no getClientRects). */
+    const focusedSurface = () => {
+      if (typeof document === 'undefined') {
+        return null
+      }
+
+      const stored = host.state.focusedStoredSessionId?.get?.() ?? null
+      const tileAnchor = stored ? `session-tile:${stored}` : null
+      const surfaces = [...document.querySelectorAll('[data-chat-surface]')]
+
+      if (surfaces.length === 0) {
+        return null
+      }
+
+      return (
+        (tileAnchor && surfaces.find(s => s.getAttribute('data-session-anchor') === tileAnchor)) ||
+        surfaces.find(s => s.getAttribute('data-session-anchor') === 'workspace') ||
+        surfaces.find(s => !s.hasAttribute('data-chat-unfocused')) ||
+        null
+      )
     }
 
     /** The visible thread that belongs to the focused chat. */
@@ -1798,16 +2114,10 @@ return {
         return null
       }
 
-      const stored = host.state.focusedStoredSessionId?.get?.() ?? null
-      const tileAnchor = stored ? `session-tile:${stored}` : null
-      let surfaces = [...document.querySelectorAll('[data-chat-surface]')]
+      const surface = focusedSurface()
 
-      if (surfaces.length > 0) {
-        const surface =
-          (tileAnchor && surfaces.find(s => s.getAttribute('data-session-anchor') === tileAnchor)) ||
-          surfaces.find(s => s.getAttribute('data-session-anchor') === 'workspace') ||
-          surfaces.find(s => !s.hasAttribute('data-chat-unfocused'))
-        const candidate = surface?.querySelector(THREAD_SLOT) || null
+      if (surface) {
+        const candidate = surface.querySelector(THREAD_SLOT) || null
 
         if (candidate && candidate.getClientRects().length > 0) {
           return candidate
@@ -1958,6 +2268,8 @@ return {
       if (line.el.parentNode !== anchor) {
         anchor.appendChild(line.el)
       }
+
+      lineMounted = true
     }
 
     /** Whether the node is still in the document's own tree. */
@@ -1983,6 +2295,59 @@ return {
       return false
     }
 
+    const CHAT_MUTATION_SELECTOR =
+      '[data-chat-surface], [data-slot="thread"], [data-slot="aui_turn-pair"], [data-slot="aui_assistant-message-content"]'
+
+    /**
+     * Does this batch touch a chat surface / transcript at all? Unrelated DOM
+     * churn (menus, sidebar, settings panels) must never reach the transcript
+     * scans in paint(). Added subtrees are queried once; removed roots are
+     * matched only at the root — their detached descendants are never walked.
+     */
+    const isChatMutationBatch = records =>
+      records.some(record => {
+        const rawTarget = record?.target
+        const target = rawTarget && rawTarget.nodeType === 1 ? rawTarget : rawTarget?.parentElement
+
+        if (target && typeof target.closest === 'function' && target.closest(CHAT_MUTATION_SELECTOR)) {
+          return true
+        }
+
+        for (const node of record?.addedNodes || []) {
+          if (!node || node.nodeType !== 1) {
+            continue
+          }
+
+          if (typeof node.matches === 'function' && node.matches(CHAT_MUTATION_SELECTOR)) {
+            return true
+          }
+
+          if (
+            node.childElementCount !== 0 &&
+            typeof node.querySelector === 'function' &&
+            node.querySelector(CHAT_MUTATION_SELECTOR)
+          ) {
+            return true
+          }
+        }
+
+        for (const node of record?.removedNodes || []) {
+          if (
+            node &&
+            node.nodeType === 1 &&
+            typeof node.matches === 'function' &&
+            node.matches(CHAT_MUTATION_SELECTOR)
+          ) {
+            return true
+          }
+        }
+
+        return false
+      })
+
+    const ANCHOR_SELECTOR =
+      '[data-slot="aui_assistant-message-content"], [data-slot="aui_turn-pair"]'
+
     /** Did this mutation batch mount a new turn pair / assistant content block? */
     const addsAnchor = records =>
       records.some(record => {
@@ -1997,6 +2362,10 @@ return {
             continue
           }
 
+          if (typeof node.matches === 'function' && node.matches(ANCHOR_SELECTOR)) {
+            return true
+          }
+
           const slot = typeof node.getAttribute === 'function' ? node.getAttribute('data-slot') : null
 
           if (slot === 'aui_assistant-message-content' || slot === 'aui_turn-pair') {
@@ -2005,7 +2374,8 @@ return {
 
           if (
             typeof node.querySelector === 'function' &&
-            node.querySelector('[data-slot="aui_assistant-message-content"]')
+            node.childElementCount !== 0 &&
+            node.querySelector(ANCHOR_SELECTOR)
           ) {
             return true
           }
@@ -2041,7 +2411,7 @@ return {
 
     const paintPaneText = state => {
       const text = label()
-      const stepText = state.step > 0 ? zh(`第 ${state.step} 步`, `Step ${state.step}`) : ''
+      const stepText = state.step > 0 ? translate('line.step', state.step) : ''
       setText(state.line.label, text)
       setText(state.line.step, stepText)
       setText(state.line.stepTimer, '')
@@ -2072,6 +2442,15 @@ return {
         tickArmed = false
 
         if (disposed || !anyPaneLive()) {
+          return
+        }
+
+        // A hidden window still needs the chain armed (the timers read right
+        // again on return), but writing text paints nothing visible and costs
+        // layout on every second in the background.
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+          armTick()
+
           return
         }
 
@@ -2108,9 +2487,32 @@ return {
       }
 
       const settle = prefs().settleMs
+      // Focused chat keeps the event-driven line; identify its surface from
+      // attributes only so an idle repaint never pays getClientRects/livePairIn
+      // on the focused transcript.
+      let focusedOwner = null
+
+      if (!skipThread) {
+        const surface = focusedSurface()
+        focusedOwner = surface && typeof surface.contains === 'function' ? surface : null
+      }
 
       for (const thread of document.querySelectorAll(THREAD_SLOT)) {
         if (thread === skipThread) {
+          continue
+        }
+
+        if (focusedOwner && focusedOwner.contains(thread)) {
+          // A pane that was non-focused a moment ago may still hold a fallback line: the
+          // focused thread keeps the event-driven line only, so drop that state here —
+          // otherwise it (and the 1s tick, anyPaneLive) outlives the focus switch while
+          // the chat is idle.
+          const stale = paneStates.get(thread)
+
+          if (stale) {
+            dropPaneState(thread, stale)
+          }
+
           continue
         }
 
@@ -2208,6 +2610,15 @@ return {
         return
       }
 
+      // A mark left behind once React reports the fold closed (aria-expanded
+      // flipped to false) is stale: clear it so a later open fold is never
+      // skipped as already-collapsed.
+      for (const stale of document.querySelectorAll(
+        '[data-bp-fold-closed]:not([aria-expanded="true"])'
+      )) {
+        stale.removeAttribute('data-bp-fold-closed')
+      }
+
       for (const toggle of document.querySelectorAll(
         '[data-slot="aui_turn-work-summary"] [data-slot="disclosure-row-toggle"][aria-expanded="true"]'
       )) {
@@ -2217,6 +2628,17 @@ return {
 
         toggle.setAttribute('data-bp-fold-closed', '')
         toggle.click()
+      }
+    }
+
+    /** Drop every transient fold mark (module teardown / fresh registration). */
+    const clearFoldClosedMarks = () => {
+      if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') {
+        return
+      }
+
+      for (const el of document.querySelectorAll('[data-bp-fold-closed]')) {
+        el.removeAttribute('data-bp-fold-closed')
       }
     }
 
@@ -2257,9 +2679,12 @@ return {
         collapseOpenWorkFolds()
       }
 
-      const focusThread = focusedThread()
+      // Even when the focused chat is idle, another visible pane may be
+      // running: keep scanning here so its grip line is discovered/mounted.
+      const turnLive = $turn.get()
+      const focusThread = turnLive ? focusedThread() : null
 
-      if ($turn.get()) {
+      if (turnLive) {
         if (focusThread) {
           const focusState = paneStates.get(focusThread)
 
@@ -2274,13 +2699,14 @@ return {
           ensureLine(target.anchor)
           paintText()
         }
-      } else {
+      } else if (line) {
         resetLine()
       }
 
-      // When the focused chat's own rich line is off, its pane falls back to
-      // the same DOM-derived line so a brief latch gap never reveals the rows.
-      paintOtherPanes($turn.get() ? focusThread : null)
+      // Only OTHER visible panes are scanned: the focused chat keeps the event-driven
+      // line, so while no turn is live its transcript pays no getClientRects/livePairIn
+      // queries here and any leftover pane state on it is dropped.
+      paintOtherPanes(turnLive ? focusThread : null)
 
       if (anyPaneLive()) {
         armTick()
@@ -2317,7 +2743,10 @@ return {
     }
 
     const anyLineDetached = () => {
-      if (line && !isAttached(line.el)) {
+      // A line explicitly unmounted by resetLine()/stopTurn() is a stale
+      // reusable object, not a lost line: only a line that is expected to be
+      // mounted but left the document needs the same-microtask repair.
+      if (line && lineMounted && !isAttached(line.el)) {
         return true
       }
 
@@ -2347,13 +2776,26 @@ return {
               return
             }
 
+            // A removed ancestor (a route unmounting mid-turn) takes the line's
+            // parent with it: the record target sits outside any chat selector,
+            // so the chat-mutation filter below would drop the batch and skip
+            // the promised same-microtask repair. The detached check is pure
+            // isConnected/parentNode reads — no selector queries — so it runs
+            // first and unrelated panels still pay nothing.
             if (anyLineDetached()) {
               paint()
 
               return
             }
 
-            if (addsAnchor(records)) {
+            if (!isChatMutationBatch(records)) {
+              return
+            }
+
+            const activeWatch =
+              $turn.get() || paneStates.size > 0 || Boolean(line && line.el && line.el.parentNode)
+
+            if (activeWatch && addsAnchor(records)) {
               paint()
 
               return
@@ -2662,22 +3104,22 @@ return {
       pinUnscoped(event)
     })
     onLive('message.interim')
-    onLive('message.delta', () => setActivity(zh('生成回复', 'Writing the reply')))
+    onLive('message.delta', () => setActivity(translate('activity.writing')))
     onLive('thinking.delta', () => setActivity(''))
     onLive('reasoning.delta')
 
-    onWaiting('approval.request', zh('等待批准', 'Waiting for approval'))
-    onWaiting('clarify.request', zh('等待你的回复', 'Waiting for your answer'))
-    onWaiting('connection.request', zh('等待确认连接', 'Waiting for connection approval'))
-    onWaiting('secret.request', zh('等待填写凭据', 'Waiting for a credential'))
-    onWaiting('sudo.request', zh('等待确认权限', 'Waiting for approval'))
-    onWaiting('vault.code.request', zh('等待验证码', 'Waiting for a code'))
-    onWaiting('vault.save_login.request', zh('等待登录信息', 'Waiting for sign-in'))
-    onWaiting('vault.unlock.request', zh('等待解锁', 'Waiting to unlock'))
+    onWaiting('approval.request', translate('activity.waitingApproval'))
+    onWaiting('clarify.request', translate('activity.waitingReply'))
+    onWaiting('connection.request', translate('activity.waitingConnection'))
+    onWaiting('secret.request', translate('activity.waitingCredential'))
+    onWaiting('sudo.request', translate('activity.waitingPermission'))
+    onWaiting('vault.code.request', translate('activity.waitingCode'))
+    onWaiting('vault.save_login.request', translate('activity.waitingSignIn'))
+    onWaiting('vault.unlock.request', translate('activity.waitingUnlock'))
 
     onLive('status.update', event => {
       if (event.payload?.kind === 'compacting') {
-        setActivity(zh('整理上下文', 'Summarizing the thread'))
+        setActivity(translate('activity.summarizing'))
       }
     })
 
@@ -2758,6 +3200,11 @@ return {
       ctx.onDispose(() => {
         disposed = true
 
+        if (i18nOwner === ctx) {
+          i18nOwner = null
+          i18nRef = null
+        }
+
         for (const off of unsubscribe) {
           off()
         }
@@ -2770,6 +3217,7 @@ return {
         if (typeof document !== 'undefined') {
           document.removeEventListener('click', blockWorkFoldToggle, true)
         }
+        clearFoldClosedMarks()
         resetLine()
         for (const [thread, state] of [...paneStates]) {
           dropPaneState(thread, state)
@@ -2785,6 +3233,7 @@ return {
     }
 
     // The plugin can be enabled mid-turn, and a session can already be busy.
+    clearFoldClosedMarks()
     collapseOpenWorkFolds()
     if (focusedLive()) {
       live()
@@ -2907,7 +3356,7 @@ const STYLE_ID = 'sidebar-toolkit-css'
 const CSS = `.portal-sidebar [data-slot='agent-heading'] .portal-agent-outline {
   display: none;
 }
-.portal-sidebar [data-slot='agent-heading'][data-outline-visible]:has(.portal-agent-collapse[aria-expanded='true']) {
+.portal-sidebar [data-slot='agent-heading'][data-outline-visible]:has(.portal-agent-collapse[aria-expanded='true']):not(:has(.portal-agent-chat:focus-visible)) {
   outline-color: color-mix(in srgb, var(--portal-text-brand) 60%, transparent);
 }
 .portal-project-chats .portal-session-item[data-stk-hidden='true'],
@@ -2992,6 +3441,11 @@ const CSS = `.portal-sidebar [data-slot='agent-heading'] .portal-agent-outline {
   .portal-session-item[data-stk-live='true'] .portal-session-row [data-slot='session-status']::after {
     animation: none;
   }
+}
+/* Renderer animations paused (hidden window): stop the live spinner with
+   core's own pause hook (lib/renderer-loop-pause.ts). */
+:root[data-renderer-animations-paused] .portal-session-item[data-stk-live='true'] .portal-session-row [data-slot='session-status']::after {
+  animation: none !important;
 }`
 
 // ── i18n ─────────────────────────────────────────────────────────────────
@@ -3042,6 +3496,7 @@ const MESSAGES = {
 }
 
 let i18nRef = null
+let i18nOwner = null
 
 const FALLBACK_STRINGS = {
   more: n => `显示更多 (${n})`,
@@ -3400,9 +3855,12 @@ function applyClipEasing(effect, frames, prefs) {
   }
 }
 
-function retargetClipAnimations(sidebar, prefs) {
+/** Snapshot running clip animations BEFORE this sweep mutates the DOM. */
+function collectClipAnimations(sidebar) {
+  const motions = []
+
   if (typeof sidebar.querySelectorAll !== 'function') {
-    return
+    return motions
   }
 
   for (const clip of sidebar.querySelectorAll(CLIP_SELECTOR)) {
@@ -3421,16 +3879,28 @@ function retargetClipAnimations(sidebar, prefs) {
         continue
       }
 
-      const frames = effect.getKeyframes()
-      const next = retargetHeightFrames(frames, clip.scrollHeight)
-
-      if (next) {
-        effect.setKeyframes(next)
-      }
-
-      applyClipEasing(effect, frames, prefs)
+      motions.push({ clip, effect })
     }
   }
+
+  return motions
+}
+
+function retargetCollectedClips(motions, prefs) {
+  for (const { clip, effect } of motions) {
+    const frames = effect.getKeyframes()
+    const next = retargetHeightFrames(frames, clip.scrollHeight)
+
+    if (next) {
+      effect.setKeyframes(next)
+    }
+
+    applyClipEasing(effect, frames, prefs)
+  }
+}
+
+function retargetClipAnimations(sidebar, prefs) {
+  retargetCollectedClips(collectClipAnimations(sidebar), prefs)
 }
 
 // ── project expand / collapse animation ─────────────────────────────────
@@ -3622,18 +4092,37 @@ const turnLatch = {
 }
 
 /** Stored session id out of a row's `data-session-key` (`[connection, profile, id]`). */
+const STORED_ID_CACHE_MAX = 1000
+const storedIdCache = new Map()
+
 function storedIdFromKey(raw) {
   if (typeof raw !== 'string' || !raw) {
     return ''
   }
 
+  const cached = storedIdCache.get(raw)
+
+  if (cached !== undefined) {
+    return cached
+  }
+
+  let id = ''
+
   try {
     const parsed = JSON.parse(raw)
 
-    return Array.isArray(parsed) && typeof parsed[2] === 'string' ? parsed[2] : ''
+    id = Array.isArray(parsed) && typeof parsed[2] === 'string' ? parsed[2] : ''
   } catch (error) {
-    return ''
+    id = ''
   }
+
+  if (storedIdCache.size >= STORED_ID_CACHE_MAX) {
+    storedIdCache.clear()
+  }
+
+  storedIdCache.set(raw, id)
+
+  return id
 }
 
 function eventStoredId(event) {
@@ -3867,50 +4356,98 @@ function coreTurnSnapshot() {
   }
 }
 
-function unitStoredIds(unit) {
-  const ids = []
-  const own = unit.getAttribute('data-session-key')
+/** All per-row DOM facts a sweep needs, fetched with ONE query per row. */
+const UNIT_INFO_SELECTOR =
+  '[data-slot="session-status"], [data-session-key], [data-working="true"], [aria-current="page"], [data-provisional="true"], [data-slot="portal-project-draft-chat"], .portal-type-slot'
 
-  if (own) {
-    const id = storedIdFromKey(own)
-
-    if (id) {
-      ids.push(id)
-    }
-  }
-
-  for (const el of unit.querySelectorAll('[data-session-key]')) {
-    const id = storedIdFromKey(el.getAttribute('data-session-key'))
-
-    if (id) {
-      ids.push(id)
-    }
-  }
-
-  return ids
+function createSweepMemo() {
+  return { units: new Map(), core: null }
 }
 
-function unitLatchedLive(unit) {
-  const ids = unitStoredIds(unit)
+function unitInfo(unit, memo) {
+  const cache = memo && memo.units ? memo.units : null
 
-  if (ids.length === 0) {
-    return false
+  if (cache && cache.has(unit)) {
+    return cache.get(unit)
   }
 
-  const core = coreTurnSnapshot()
-
-  return ids.some(id => storedTurnLive(id, turnLatch, core))
-}
-
-function readUnit(unit) {
   const row = unitRow(unit)
-  let live =
-    row.hasAttribute('data-working') ||
-    unit.hasAttribute('data-working') ||
-    Boolean(unit.querySelector('[data-working="true"]'))
+  const marks = []
+  const ids = []
+  let working = false
+  let selected = false
+  let provisional = false
+  let typeSlot = null
+  const nodes = typeof unit.querySelectorAll === 'function' ? unit.querySelectorAll(UNIT_INFO_SELECTOR) : []
+
+  for (const node of nodes) {
+    const attr = name => (typeof node.getAttribute === 'function' ? node.getAttribute(name) : null)
+    const slot = attr('data-slot')
+
+    if (slot === 'session-status') {
+      marks.push(node)
+    }
+
+    if (slot === 'portal-project-draft-chat' || attr('data-provisional') === 'true') {
+      provisional = true
+    }
+
+    if (attr('data-working') === 'true') {
+      working = true
+    }
+
+    if (attr('aria-current') === 'page') {
+      selected = true
+    }
+
+    const key = attr('data-session-key')
+
+    if (key) {
+      const id = storedIdFromKey(key)
+
+      if (id) {
+        ids.push(id)
+      }
+    }
+
+    if (
+      !typeSlot &&
+      node.classList &&
+      typeof node.classList.contains === 'function' &&
+      node.classList.contains('portal-type-slot')
+    ) {
+      typeSlot = node
+    }
+  }
+
+  const ownKey = typeof unit.getAttribute === 'function' ? unit.getAttribute('data-session-key') : null
+
+  if (ownKey) {
+    const ownId = storedIdFromKey(ownKey)
+
+    if (ownId) {
+      ids.unshift(ownId)
+    }
+  }
+
+  const storedId = ownKey ? storedIdFromKey(ownKey) : ''
+  const coreState = marks.length ? marks[0].getAttribute('data-state') || '' : ''
+  const info = { row, marks, ids, storedId, coreState, working, selected, provisional, typeSlot }
+
+  if (cache) {
+    cache.set(unit, info)
+  }
+
+  return info
+}
+
+function readUnit(unit, memo) {
+  const info = unitInfo(unit, memo)
+  const row = info.row
+  let live = row.hasAttribute('data-working') || unit.hasAttribute('data-working') || info.working
 
   if (!live) {
-    for (const mark of unit.querySelectorAll('[data-slot="session-status"]')) {
+    for (const mark of info.marks) {
       if (LIVE_STATES.has(mark.getAttribute('data-state') || '')) {
         live = true
 
@@ -3919,14 +4456,16 @@ function readUnit(unit) {
     }
   }
 
-  if (!live && unitLatchedLive(unit)) {
-    live = true
+  if (!live && info.ids.length > 0) {
+    const core = (memo && (memo.core || (memo.core = coreTurnSnapshot()))) || coreTurnSnapshot()
+
+    if (info.ids.some(id => storedTurnLive(id, turnLatch, core))) {
+      live = true
+    }
   }
 
-  const selected = Boolean(unit.querySelector('[aria-current="page"]'))
-  const provisional =
-    row.hasAttribute('data-provisional') ||
-    Boolean(unit.querySelector('[data-provisional="true"], [data-slot="portal-project-draft-chat"]'))
+  const selected = info.selected
+  const provisional = row.hasAttribute('data-provisional') || info.provisional
 
   return { live, provisional, selected }
 }
@@ -3935,20 +4474,20 @@ function readUnit(unit) {
  * Paint (or clear) the plugin's running effect on every row: only where core's
  * own mark is NOT a running state, so core's real status always wins.
  */
-function sweepLiveMarks(sidebar) {
+function sweepLiveMarks(sidebar, memo) {
   if (typeof sidebar.querySelectorAll !== 'function') {
     return
   }
 
-  const core = coreTurnSnapshot()
+  const core = (memo && (memo.core || (memo.core = coreTurnSnapshot()))) || coreTurnSnapshot()
 
   const label = translate('working')
 
   for (const item of sidebar.querySelectorAll('.portal-session-item')) {
-    const mark = item.querySelector('[data-slot="session-status"]')
-    const coreState = mark ? mark.getAttribute('data-state') || '' : ''
+    const info = unitInfo(item, memo)
+    const coreState = info.coreState
     const coreLive = LIVE_STATES.has(coreState)
-    const id = storedIdFromKey(item.getAttribute('data-session-key') || '')
+    const id = info.storedId
     const want = !coreLive && Boolean(id && storedTurnLive(id, turnLatch, core))
 
     if (want) {
@@ -3959,7 +4498,7 @@ function sweepLiveMarks(sidebar) {
       item.removeAttribute(LIVE_ATTR)
     }
 
-    const slot = item.querySelector('.portal-type-slot')
+    const slot = info.typeSlot
 
     if (!slot) {
       continue
@@ -4117,7 +4656,7 @@ function clearProject(chats) {
   }
 }
 
-function sweepProject(chats, prefs, blocked) {
+function sweepProject(chats, prefs, blocked, memo) {
   const list = chats.querySelector('.portal-session-list')
 
   if (!list || blocked || list.querySelector('[data-slot="windowed-rows"]')) {
@@ -4136,7 +4675,7 @@ function sweepProject(chats, prefs, blocked) {
 
   const key = projectKey(chats)
   const expanded = expandedProjects.has(key)
-  const plan = planProjectRows(units.map(readUnit), prefs.limit)
+  const plan = planProjectRows(units.map(unit => readUnit(unit, memo)), prefs.limit)
 
   if (expanded && plan.hiddenCount === 0) {
     expandedProjects.delete(key)
@@ -4177,9 +4716,13 @@ function sweep() {
 
   for (const sidebar of document.querySelectorAll('.portal-sidebar')) {
     const blocked = searchActive(sidebar)
+    const memo = createSweepMemo()
+    // Snapshot running clip tweens before any DOM write dirties layout; the
+    // retarget pass below reuses these effects (no post-write getAnimations()).
+    const clipMotions = collectClipAnimations(sidebar)
 
     for (const chats of sidebar.querySelectorAll('.portal-project-chats')) {
-      sweepProject(chats, prefs, blocked)
+      sweepProject(chats, prefs, blocked, memo)
 
       if (knownProjectChats.has(chats)) {
         continue
@@ -4211,9 +4754,9 @@ function sweep() {
       }
     }
 
-    sweepLiveMarks(sidebar)
+    sweepLiveMarks(sidebar, memo)
     sweepAgentArcs(sidebar, prefs)
-    retargetClipAnimations(sidebar, prefs)
+    retargetCollectedClips(clipMotions, prefs)
   }
 
   for (const key of [...projectOpenStates.keys()]) {
@@ -4382,6 +4925,7 @@ return {
 
     if (ctx.i18n) {
       i18nRef = ctx.i18n
+      i18nOwner = ctx
     }
 
     $prefs.set(readPrefs())
@@ -4649,6 +5193,11 @@ return {
           ctxRef = null
         }
 
+        if (i18nOwner === ctx) {
+          i18nOwner = null
+          i18nRef = null
+        }
+
         unsubscribe()
         disposers.forEach(dispose => {
           try {
@@ -4803,8 +5352,11 @@ const I18N_NS = 'fade'
 /** Stable element id: renaming it strands the old <style> in the document. */
 const STYLE_ID = 'chat-switch-fade-css'
 
+/** Portal shell only: the classic shell has no mask and keeps its stock behaviour. */
+const PORTAL = ":root[data-shell='portal'] "
+
 /** The transcript scroller, excluding the HUD band (core excludes it too). */
-const VIEWPORT = "[data-chat-surface] [data-slot='aui_thread-viewport']:not([data-hud-shell] *)"
+const VIEWPORT = `${PORTAL}[data-chat-surface] [data-slot='aui_thread-viewport']:not([data-hud-shell] *)`
 
 /**
  * Stamped on a surface whose switch lands on a new-chat draft (route `/`).
@@ -4814,10 +5366,14 @@ const VIEWPORT = "[data-chat-surface] [data-slot='aui_thread-viewport']:not([dat
  * is ever hidden for it.
  */
 const SKIP_ATTR = 'data-csf-skip'
-const SWITCHING = `[data-chat-surface][data-session-switching]:not([${SKIP_ATTR}]) [data-slot='aui_thread-viewport']:not([data-hud-shell] *)`
+const SWITCHING = `${PORTAL}[data-chat-surface][data-session-switching]:not([${SKIP_ATTR}]) [data-slot='aui_thread-viewport']:not([data-hud-shell] *)`
 
-/** The stamped draft surface itself: the core's portal mask must skip it too. */
-const SKIPPED = `[data-chat-surface][data-session-switching][${SKIP_ATTR}] [data-slot='aui_thread-viewport']:not([data-hud-shell] *)`
+/**
+ * The stamped draft surface itself: the core's portal mask must skip it too.
+ * The portal scope + the skip attribute make this (0,7,0), out-ranking core's
+ * portal mask rule (0,6,0) without !important.
+ */
+const SKIPPED = `${PORTAL}[data-chat-surface][data-session-switching][${SKIP_ATTR}] [data-slot='aui_thread-viewport']:not([data-hud-shell] *)`
 
 // ── i18n ─────────────────────────────────────────────────────────────────
 // Strings live in this plugin's own bundles; the app's active locale picks one.
@@ -5132,12 +5688,6 @@ return {
       document.head.appendChild(style)
     }
 
-    // The subscription fires IMMEDIATELY (nanostores), so it writes the first
-    // paint too and every save lands in the live stylesheet without a reload.
-    const unsubscribe = $prefs.subscribe(() => {
-      style.textContent = buildCss(prefs())
-    })
-
     // Stamp/unstamp a surface the frame the core arms or clears its switch
     // marker. The observer callback is a microtask of that same commit, so the
     // stamp lands before the frame paints and a draft is never hidden.
@@ -5150,6 +5700,8 @@ return {
     // loop is short and ends by itself.
     let observer = null
     let frame = 0
+    let watching = false
+    let started = false
     const canQuery = typeof document.querySelectorAll === 'function'
     const canFrame = typeof requestAnimationFrame === 'function' && typeof cancelAnimationFrame === 'function'
 
@@ -5177,32 +5729,87 @@ return {
       frame = requestAnimationFrame(tick)
     }
 
-    if (typeof MutationObserver === 'function' && canQuery) {
-      observer = new MutationObserver(records => {
-        for (const record of records) {
-          if (record.attributeName !== 'data-session-switching') {
-            continue
-          }
+    const startWatching = () => {
+      if (watching) {
+        return
+      }
 
-          syncSkipStamp(record.target)
+      started = true
 
-          if (record.target.hasAttribute('data-session-switching')) {
-            watchRoute()
-          }
+      if (typeof MutationObserver === 'function' && canQuery) {
+        if (!observer) {
+          observer = new MutationObserver(records => {
+            for (const record of records) {
+              if (record.attributeName !== 'data-session-switching') {
+                continue
+              }
+
+              syncSkipStamp(record.target)
+
+              if (record.target.hasAttribute('data-session-switching')) {
+                watchRoute()
+              }
+            }
+          })
         }
-      })
-      observer.observe(document.documentElement || document.body, {
-        subtree: true,
-        attributes: true,
-        attributeFilter: ['data-session-switching']
-      })
 
-      for (const surface of document.querySelectorAll('[data-chat-surface]')) {
-        syncSkipStamp(surface)
+        observer.observe(document.documentElement || document.body, {
+          subtree: true,
+          attributes: true,
+          attributeFilter: ['data-session-switching']
+        })
+      }
+
+      watching = true
+
+      if (canQuery) {
+        for (const surface of document.querySelectorAll('[data-chat-surface]')) {
+          syncSkipStamp(surface)
+        }
       }
 
       watchRoute()
     }
+
+    const stopWatching = () => {
+      watching = false
+      observer?.disconnect()
+
+      if (frame && canFrame) {
+        cancelAnimationFrame(frame)
+        frame = 0
+      }
+
+      if (!started) {
+        return
+      }
+
+      started = false
+
+      if (canQuery) {
+        for (const el of document.querySelectorAll(`[${SKIP_ATTR}]`)) {
+          el.removeAttribute(SKIP_ATTR)
+        }
+      }
+    }
+
+    // The subscription fires IMMEDIATELY (nanostores), so it writes the first
+    // paint too and every save lands in the live stylesheet without a reload.
+    // With durationMs = 0 the builder returns '' and the observer / per-frame
+    // route watch / skip stamp must not run at all: the feature is off and
+    // nothing needs watching. Enabling re-snaps the stamps; disabling tears
+    // the observer down and clears every stamp.
+    const unsubscribe = $prefs.subscribe(() => {
+      const nextCss = buildCss(prefs())
+
+      style.textContent = nextCss
+
+      if (nextCss) {
+        startWatching()
+      } else {
+        stopWatching()
+      }
+    })
 
     // A <style> is not a registered contribution: disabling or unloading the
     // plugin would leave it applied until the window reloads. The runtime
@@ -5212,18 +5819,8 @@ return {
       ctx.onDispose(() => {
         unsubscribe()
         style.remove()
+        stopWatching()
         observer?.disconnect()
-
-        if (frame && canFrame) {
-          cancelAnimationFrame(frame)
-          frame = 0
-        }
-
-        if (canQuery) {
-          for (const el of document.querySelectorAll(`[${SKIP_ATTR}]`)) {
-            el.removeAttribute(SKIP_ATTR)
-          }
-        }
       })
     }
   }

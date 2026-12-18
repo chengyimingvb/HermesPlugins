@@ -124,6 +124,11 @@ const DEPTH_MIN = 1
 const DEPTH_MAX = 8
 
 const clampInt = (value, min, max, fallback) => {
+  // '' / null are NOT 0: Number('') === 0 silently clamped a cleared box to the MINIMUM
+  // (poll 2s, depth 1) instead of falling back to the default. Only a real number (or a
+  // numeric string) is clamped; a blank or non-numeric entry reads as absent.
+  if (value === null || value === undefined || typeof value === 'boolean') return fallback
+  if (typeof value === 'string' && value.trim() === '') return fallback
   const n = Math.round(Number(value))
   if (!Number.isFinite(n)) return fallback
   return Math.min(max, Math.max(min, n))
@@ -261,6 +266,12 @@ const scopedTimeout = (fn, ms) => {
 const FILE_CACHE_TTL_MS = 180000
 const FILE_CACHE_MAX = 8
 const fileCache = new Map() // `${repo}\0${suffixes}` -> { files: string[], at: number }
+// Listings in flight, so two callers for the same key (opening the panel while a change
+// frame refetches) share one `git ls-files` run. `fileEpoch` is bumped by every
+// invalidation: a request that STARTED before a mutation answered with pre-mutation paths,
+// so a caller after the invalidation must launch a fresh one instead of joining it.
+const filePending = new Map() // key -> { epoch, promise }
+let fileEpoch = 0
 
 // The suffix list is part of the key: a listing filtered by '.meta' must never answer a
 // request filtered by '.asset, .meta'.
@@ -269,6 +280,7 @@ const cacheKey = (repo, suffixes) => `${repo}\u0000${suffixes.join(',')}`
 // A mutation can add or rename paths, so every suffix variant of one repo goes at once.
 // Compared on the normalised path: the event carries the backend's spelling of the root.
 function invalidateFiles(repo) {
+  fileEpoch += 1
   const wanted = normPath(repo)
   for (const key of [...fileCache.keys()]) {
     if (normPath(key.split('\u0000')[0]) === wanted) fileCache.delete(key)
@@ -865,8 +877,8 @@ function ShipSplit({ value, busy, disabled, commitDisabled, onValueChange, onTri
         align: 'end',
         className: 'min-w-44',
         children: SHIP_ACTIONS.map((id) => jsxs(DropdownMenuItem, {
-          disabled: id !== 'push' && commitDisabled,
-          onSelect: () => { onValueChange(id); onTrigger(id) },
+          disabled: disabled || (id !== 'push' && commitDisabled),
+          onSelect: () => { if (disabled) return; onValueChange(id); onTrigger(id) },
           children: [
             jsx('span', { className: 'flex-1 truncate', children: label(id) }),
             id === active
@@ -1688,7 +1700,9 @@ function GitPane() {
   const recordLog = useCallback((kind, repoPath, data, error) => {
     const steps = (data && Array.isArray(data.log)) ? data.log : []
     if (!steps.length && !error) return
-    const sm = data && data.submodules
+    // pull answers a verdict object (count / on_branch / needs_attention); commit and push
+    // answer a LIST of inner commits/pushes — reading that as the verdict printed 0 个.
+    const sm = data && data.submodules && !Array.isArray(data.submodules) ? data.submodules : null
     logSeq.current += 1
     const group = {
       id: logSeq.current,
@@ -1710,6 +1724,15 @@ function GitPane() {
   // resetPicked=false keeps the user's selection across the poll and after a commit;
   // it only resets on a workspace/repo switch.
   const refreshedAt = useRef(0)
+  // A click arriving after a mutation started (a menu opened before its rows went disabled,
+  // a stale closure) must not fire a second mutation: the rendered `disabled` can lag.
+  // `blockedRef` is the in-flight latch: run() sets it and releases it in its own finally
+  // (inside an awaited sequence like commitAndPush's runs React has not re-rendered between
+  // one run finishing and the next starting). `pendingRef` mirrors an unfinished rebase /
+  // merge / cherry-pick in the status: it refuses every mutation EXCEPT the operation's own
+  // continue/abort, which is the only way out of that state.
+  const blockedRef = useRef(false)
+  const pendingRef = useRef(false)
   // The last status this pane actually DREW (`sig`). A poll that comes back identical
   // would repaint the same rows, so the state updates are skipped and only the poll
   // cadence reads the answer; any change — a rename, a mode flip, an upstream move —
@@ -1720,13 +1743,27 @@ function GitPane() {
   // sequence they started under and drop their answer when a newer one took over (a chat
   // switched away from while a big tree was still walking, then switched back or on).
   const scanSeq = useRef(0)
+  // Which repo the pane is on (kept beside setRepo so a handler's synchronous refresh reads
+  // it before React re-renders) and the token of the newest tokenless refresh: a /status
+  // answer outside either is stale and writes nothing.
+  const repoRef = useRef('')
+  const refreshSeq = useRef(0)
   const refresh = useCallback(async (target, at, resetPicked = false, token = null) => {
     if (!target) return null
-    if (token !== null && token !== scanSeq.current) return null
-    refreshedAt.current = Date.now()
+    // A tokenless refresh (poll / event / repo row / after a mutation) owns the answer only
+    // while it is BOTH the newest refresh issued AND still for the repo the pane is on — an
+    // old /status landing after a switch used to overwrite the new repo's status, selection
+    // and chip. `scan` passes its own seq, which a newer scan invalidates. A superseded
+    // answer is `undefined` (nothing written, not a failure), a failed read is `null`.
+    // `refreshedAt` is NOT stamped here: only a pane mutation (run) or a branch switch does,
+    // or a poll in between would push an agent-side event out of its refresh window.
+    const mine = token === null ? ++refreshSeq.current : token
+    const owns = () => (token === null ? mine === refreshSeq.current : mine === scanSeq.current)
+      && normPath(target) === normPath(repoRef.current)
+    if (!owns()) return undefined
     try {
       const st = await api(`/status?repo=${enc(target)}&cwd=${enc(at || target)}`)
-      if (token !== null && token !== scanSeq.current) return null
+      if (!owns()) return undefined
       const sig = statusSig(st)
       if (!resetPicked && sig === lastSig.current) return st
       lastSig.current = sig
@@ -1745,7 +1782,7 @@ function GitPane() {
       setPicked((prev) => (resetPicked ? [...keep] : prev.filter((p) => keep.has(p))))
       return st
     } catch (err) {
-      if (token !== null && token !== scanSeq.current) return null
+      if (!owns()) return undefined
       lastSig.current = ''
       setStatus(null)
       setStatusError(err.message)
@@ -1782,6 +1819,7 @@ function GitPane() {
     // the PREVIOUS project's repo list and selection under the new chat — the poll then
     // followed that stale repo until the next switch.
     const seq = ++scanSeq.current
+    refreshSeq.current += 1
     setBusy('scan')
     try {
       const at = enc(target)
@@ -1789,6 +1827,7 @@ function GitPane() {
       const data = await api(`/repos?roots=${at}&cwd=${at}&depth=${depth}${fresh ? '&fresh=1' : ''}`)
       if (seq !== scanSeq.current) return
       let found = data.repos
+      let fallbackError = ''
       if (!found.length) {
         // Workspace is a plain subdirectory: ask which repo owns it.
         try {
@@ -1796,18 +1835,38 @@ function GitPane() {
           if (seq !== scanSeq.current) return
           found = [{ path: st.path, kind: 'main', parent: '', branch: st.branch,
             upstream: st.upstream, ahead: st.ahead, behind: st.behind, dirty: st.files.length }]
-        } catch {
+        } catch (err) {
           found = []
+          fallbackError = (err && err.message) || String(err)
         }
       }
       setRepos(found)
       const ownerKey = longestPath(found.map((r) => r.path), target)
       const owner = ownerKey ? found.find((r) => normPath(r.path) === ownerKey) : null
       const pick = owner || found.find((r) => r.kind === 'main') || found[0]
+      repoRef.current = pick ? pick.path : ''
       setRepo(pick ? pick.path : '')
-      if (pick) await refresh(pick.path, target, true, seq)
+      if (pick) {
+        await refresh(pick.path, target, true, seq)
+      } else {
+        // No repo answered: clear what the previous project painted, or a stale file list
+        // and the chip's old branch outlive the workspace this pane is now on.
+        setStatus(null)
+        setStatusError(fallbackError)
+        setPicked([])
+        $paneStatus.set(null)
+      }
     } catch (err) {
-      if (seq === scanSeq.current) console.warn('[git-ops] scan', err.message)
+      if (seq === scanSeq.current) {
+        repoRef.current = ''
+        setRepos([])
+        setRepo('')
+        setStatus(null)
+        setStatusError((err && err.message) || String(err))
+        setPicked([])
+        $paneStatus.set(null)
+        console.warn('[git-ops] scan', err.message)
+      }
     } finally {
       if (seq === scanSeq.current) setBusy('')
     }
@@ -1819,13 +1878,16 @@ function GitPane() {
   // The newest request owns the answer: a slow reply for the workspace you just left must
   // not overwrite the project the pane has already followed to.
   const projectsSeq = useRef(0)
+  // The menu-opening list read (no `at`) must not cancel an in-flight owner read for the
+  // workspace — it bumps only the LIST seq, so the owner answer still lands.
+  const ownerSeq = useRef(0)
   const loadProjects = useCallback(async (at) => {
     const seq = ++projectsSeq.current
+    const oseq = at !== undefined ? ++ownerSeq.current : 0
     try {
       const data = await api(at ? `/projects?path=${enc(at)}` : '/projects')
-      if (seq !== projectsSeq.current) return
-      setProjects(data.projects)
-      if (at !== undefined) setProjectOwner(data.active_id || '')
+      if (seq === projectsSeq.current) setProjects(data.projects)
+      if (at !== undefined && oseq === ownerSeq.current) setProjectOwner(data.active_id || '')
     } catch (err) {
       console.warn('[git-ops] projects', err.message)
     }
@@ -1889,39 +1951,78 @@ function GitPane() {
         return
       }
       loadedFor.current = target
+      // Nothing an earlier project/chat requested may paint after this point: the bumped
+      // refresh token drops in-flight /status answers, and clearing the listing + search
+      // box drops the previous repo's paths and query that used to stay on screen.
+      refreshSeq.current += 1
+      repoRef.current = ''
       setStatus(null)
       setStatusError('')
       $paneStatus.set(null)
       setPicked([])
       setRepos([])
       setRepo('')
+      diffSeq.current += 1
       setDiff(null)
       setMessage('')
+      setFileList([])
+      setSearchOpen(false)
+      setSearchTerm('')
+      setSearchSuffix('')
       setWorkspace(target || '')
       if (target) await scan(target)
     })()
     return () => { cancelled = true }
   }, [cwd, sessionKey, sessionId, scan, manual])
 
+  const filesSeq = useRef(0)
+  // A repo switch (row click / scan / workspace move) drops the previous listing and any
+  // answer still on its way; the search panel is keyed by repo, so its own scroll/fold
+  // state resets with it too.
+  useEffect(() => {
+    filesSeq.current += 1
+    setFileBusy(false)
+    setFileList([])
+  }, [repo])
   const loadFiles = useCallback(async (target) => {
     if (!target) return
     const key = cacheKey(target, suffixes)
     const cached = fileCache.get(key)
-    if (cached && Date.now() - cached.at < FILE_CACHE_TTL_MS) { setFileList(cached.files); return }
+    if (cached && Date.now() - cached.at < FILE_CACHE_TTL_MS) { setFileList(cached.files); setFileBusy(false); return }
+    const mine = ++filesSeq.current
+    const epoch = fileEpoch
     setFileBusy(true)
     try {
-      const data = await api(`/files?repo=${enc(target)}&cwd=${enc(base || target)}`)
+      let pending = filePending.get(key)
+      if (!pending || pending.epoch !== epoch) {
+        // One `git ls-files` per key: a second caller for the same listing joins this one.
+        // An invalidation bumps the epoch, so a request that started BEFORE a mutation is
+        // never reused by a caller that needs the post-mutation listing.
+        const promise = api(`/files?repo=${enc(target)}&cwd=${enc(base || target)}`)
+          .then((data) => (data.files || []))
+        pending = { epoch, promise }
+        filePending.set(key, pending)
+        promise.then(
+          () => { if (filePending.get(key) === pending) filePending.delete(key) },
+          () => { if (filePending.get(key) === pending) filePending.delete(key) }
+        )
+      }
+      const raw = await pending.promise
       // The ignored-suffix list is a preference now: Unity's .meta is the default, not a rule.
-      const paths = (data.files || [])
+      const paths = raw
         .filter((p) => !suffixes.some((suffix) => p.toLowerCase().endsWith(suffix)))
         .sort()
-      cacheFiles(key, paths)
+      if (mine !== filesSeq.current) return
+      // A listing that started before an invalidation may hold pre-mutation paths: it must
+      // not be written into the 180s cache as if it were fresh.
+      if (epoch === fileEpoch) cacheFiles(key, paths)
       setFileList(paths)
     } catch (err) {
+      if (mine !== filesSeq.current) return
       toast(t('toast.filesFailed', err.message), 'error')
       setFileList([])
     } finally {
-      setFileBusy(false)
+      if (mine === filesSeq.current) setFileBusy(false)
     }
   }, [base, suffixes, t, toast])
 
@@ -1968,13 +2069,21 @@ function GitPane() {
         return
       }
       const st = await refresh(repo, base)
+      // A superseded answer (a newer refresh owns it, or the repo moved on) is NOT a failed
+      // read: keep the current cadence instead of backing off as if git had failed.
+      if (st === undefined) {
+        if (!cancelled) schedule(tick, delay)
+        return
+      }
       // The backend's `sig` collapses thousands of paths to one comparison: an agent commit
       // flips head and resets the cadence, a no-op poll doubles the gap. Using the hash (not
       // head + file count) means a rename or a mode flip — same count, same head — also
       // resets it instead of backing the pane off to a minute of stale rows.
+      // A FAILED read backs off like an unchanged one: resetting delay to pollMs on every
+      // failure turned an unreadable repo (or a removed directory) into a fixed 2s spawn loop.
       const sig = st ? statusSig(st) : ''
-      if (st && sig === lastPolledSig) delay = Math.min(delay * 2, pollMs * 12)
-      else { delay = pollMs; if (st) lastPolledSig = sig }
+      if (st && sig !== lastPolledSig) { delay = pollMs; lastPolledSig = sig }
+      else delay = Math.min(delay * 2, pollMs * 12)
       if (!cancelled) schedule(tick, delay)
     }
     void tick()
@@ -1993,12 +2102,14 @@ function GitPane() {
       void refreshRow(change.repo)
       return
     }
+    // Our own commit/push/discard already dropped the file index and refreshed a few
+    // milliseconds ago — its own change frame, the focus poke it dispatches and the
+    // backend's broadcast all land inside this window, and each of them invalidating again
+    // made an open search panel run the same listing two or three times. Agent-side events
+    // aren't inside the window (no pane mutation ran) and still invalidate + refresh.
+    if (Date.now() - refreshedAt.current < SELF_REFRESH_MS) return
     // The repo's file index is stale from here on: a commit added or renamed paths.
     invalidateFiles(repo)
-    // Our own commit/push/discard already refreshed a few milliseconds ago — its event is the
-    // same state, so a second status call would be pure waste. Agent-side events aren't
-    // inside the window (no pane mutation ran) and still refresh the pane.
-    if (Date.now() - refreshedAt.current < SELF_REFRESH_MS) return
     // keep the user's selection across the refresh, exactly like the poll does
     void refresh(repo, base)
   }, [change.seq, change.repo, repo, base, refresh, refreshRow])
@@ -2098,6 +2209,12 @@ function GitPane() {
   }, [repo, base, browserSuffixes, prefs.editor, openDiff])
 
   const run = useCallback(async (kind, path, body, describe, notify = false, poke = true) => {
+    // Re-read the gate instead of trusting the button that called us: a dropdown item can
+    // outlive the render that disabled it, so its `disabled` prop is a stale closure.
+    if (blockedRef.current) return null
+    // An unfinished rebase/merge refuses every mutation but its own finish (continue/abort).
+    if (pendingRef.current && kind !== 'operation') return null
+    blockedRef.current = true
     setBusy(kind)
     // Own the window before the call: the mutation's event can land before this promise
     // resolves, and the refresh below covers the state either way.
@@ -2106,11 +2223,11 @@ function GitPane() {
       const data = await api(path, body)
       recordLog(kind, (body && body.repo) || repo, data, '')
       if (GIT_EVENTS.includes(kind)) {
-        // A mutation just landed in the working tree. REST emits no plugin event, so the
-        // pane raises the same signal the agent's tool calls do: the repo's cached file
-        // index is dropped and an open search panel refetches. The status refresh stays
-        // ours (every caller refreshes when this returns), so the window is re-opened to
-        // keep the change effect from paying for a second one.
+        // A mutation just landed in the working tree: drop the repo's cached file index and
+        // raise the same change signal the agent's tool calls do so an open search panel
+        // refetches. The window is re-stamped so this frame, the focus poke below and the
+        // backend's broadcast all land inside it and the change effect pays for none of
+        // them twice. The status refresh stays ours (every caller refreshes when it returns).
         invalidateFiles(repo)
         refreshedAt.current = Date.now()
         const prev = $gitChange.get()
@@ -2126,6 +2243,10 @@ function GitPane() {
       else console.warn('[git-ops]', kind, err.message)
       return null
     } finally {
+      // Release our own latch here, not on the next render: the caller's awaited follow-up
+      // (commitAndPush's submodule pushes / parent push) continues as a microtask, before
+      // React re-renders from setBusy('') — a render-only reset made run() refuse it.
+      blockedRef.current = false
       setBusy('')
     }
   }, [repo, t, toast, recordLog])
@@ -2229,6 +2350,7 @@ function GitPane() {
   const running = (status && status.operation) || ''
   const pending = BLOCKING_OPERATIONS.includes(running) ? running : ''
   const disabled = !repoReady || Boolean(busy) || Boolean(pending)
+  pendingRef.current = Boolean(pending)
   const allPicked = files.length > 0 && picked.length === files.length
   // Discard is per-file, never all-or-nothing: the backend keeps every new file (untracked,
   // or staged and never committed) and says how many, so the confirm dialog counts the same
@@ -2325,9 +2447,9 @@ function GitPane() {
               browserSuffixes,
               deleted: deletedPaths,
               files: visibleFiles,
-              filterActive: Boolean(debTerm || debSuffix),
+              filterActive: Boolean(debTerm.trim() || debSuffix.trim()),
               onOpen: openInEditor
-            })
+            }, repo)
           ] })
         })
       }),
@@ -2343,16 +2465,20 @@ function GitPane() {
         t
       }),
       jsx('div', {
-        className: 'max-h-28 shrink-0 overflow-auto rounded border',
+        className: 'max-h-32 shrink-0 overflow-auto rounded border',
         style: { ...STROKE, background: 'var(--ui-bg-tertiary)' },
         children: repos.length
           ? repos.map((r) => {
               const active = r.path === repo
               return jsx('button', {
                 type: 'button',
+                disabled: Boolean(busy) || Boolean(pending),
                 onClick: () => {
+                  if (busy || pending) return
+                  repoRef.current = r.path
                   setRepo(r.path)
                   setMessage('')
+                  diffSeq.current += 1
                   setDiff(null)
                   setPicked([])
                   setStatusError('')
@@ -2389,6 +2515,8 @@ function GitPane() {
         onSwitched: () => {
           if (!repo) return
           invalidateFiles(repo)
+          // The switch's own broadcast frame lands inside this window and is skipped there.
+          refreshedAt.current = Date.now()
           pokeCodingBar()
           void refresh(repo, base)
         }
@@ -2405,6 +2533,8 @@ function GitPane() {
         onSwitched: () => {
           if (!repo) return
           invalidateFiles(repo)
+          // The switch's own broadcast frame lands inside this window and is skipped there.
+          refreshedAt.current = Date.now()
           pokeCodingBar()
           void refresh(repo, base)
         }
@@ -2436,7 +2566,7 @@ function GitPane() {
             style: { ...STROKE, ...MUTED },
             // A failed probe is never dressed up as a clean tree.
             children: jsx('div', { className: 'p-1',
-              children: !repoReady ? t('git.noGit') : statusError || t('git.clean') })
+              children: !repoReady ? statusError || t('git.noGit') : statusError || t('git.clean') })
           }),
       jsx(Textarea, {
         value: message,
@@ -2492,7 +2622,7 @@ function GitPane() {
         : null,
       jsx(Dialog, {
         open: Boolean(diff),
-        onOpenChange: (open) => { if (!open) setDiff(null) },
+        onOpenChange: (open) => { if (!open) { diffSeq.current += 1; setDiff(null) } },
         children: jsx(DialogContent, {
           className: 'max-w-3xl',
           children: jsxs('div', {
@@ -2684,6 +2814,7 @@ function SettingsPage() {
             setDraft(clean)
             // Every cached listing was filtered by the old suffix set.
             fileCache.clear()
+            fileEpoch += 1
             host.notify({ kind: 'success', message: t('toast.prefsSaved') })
           },
           children: t('button.save')

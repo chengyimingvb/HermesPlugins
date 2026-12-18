@@ -14,16 +14,23 @@
  *   node tools/sync-desktop-plugins.mjs --watch        # re-sync on save
  *   node tools/sync-desktop-plugins.mjs --home PATH    # non-default HERMES_HOME
  *
- * The Python half is only written where a package is already installed; the app
- * re-copies `desktop/` out of that same folder (`source` in the app root's
- * `.hermes-package.json`), which is why a backend edit has to land there too.
+ * `--home` may also be a profile home (`<hermes root>/profiles/<p>`): the
+ * desktop root stays the shared `<hermes root>/desktop-plugins` (the app never
+ * reads `<profile>/desktop-plugins`), while `<home>/plugins/<id>` is that
+ * profile's package folder.
+ *
+ * A folder the app installed (`hermes plugins install`) carries a
+ * `.hermes-package.json` marker in `<desktop root>/<id>/`; its `source` is the
+ * package's own `desktop/` directory (`<...>/plugins/<id>/desktop`), which is
+ * what the app reconciles from. For such a plugin the desktop half is written
+ * to that `source` (never straight into the app-managed desktop copy), and the
+ * Python half is written to `dirname(source)` plus `<home>/plugins/<id>` when
+ * both exist and differ. An unreadable or malformed marker is an error, never a
+ * silent skip.
  *
  * Named plugins are copied in whether or not the app root already has them; the
  * no-name batch only refreshes plugins it finds there, so a stray run never
  * installs a plugin the user never asked for.
- *
- * Never touches a folder the app owns (`hermes plugins install` writes a
- * `.hermes-package.json` marker and re-copies that half on its own reconcile).
  */
 import fs from 'node:fs'
 import os from 'node:os'
@@ -35,8 +42,20 @@ import { buildVeneer, VENEER_DIR } from './veneer-bundle.mjs'
 const MARKER = '.hermes-package.json'
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const DEBOUNCE_MS = 120
+/** Same name rules as the backend's `_valid_name`; mirrors Windows folder naming. */
+const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
+const WINDOWS_DEVICE = /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|CLOCK\$|COM[0-9¹²³]|LPT[0-9¹²³])(?:\..*)?$/i
 /** Never deployed: test fixtures and byte-code caches are not part of a package. */
 const PACKAGE_SKIP = new Set(['tests', '__pycache__', 'node_modules', '.git'])
+
+function validPluginId(id) {
+  return (
+    typeof id === 'string' &&
+    ID_RE.test(id) &&
+    !/[. ]$/.test(id) &&
+    !WINDOWS_DEVICE.test(id)
+  )
+}
 
 function parseArgs(argv) {
   let home = null
@@ -58,6 +77,10 @@ function parseArgs(argv) {
     } else if (arg.startsWith('--')) {
       throw new Error(`unknown flag ${arg}`)
     } else {
+      if (!validPluginId(arg)) {
+        throw new Error(`invalid plugin id ${JSON.stringify(arg)}`)
+      }
+
       names.push(arg)
     }
   }
@@ -89,6 +112,19 @@ function isFile(target) {
   }
 }
 
+function isDir(target) {
+  try {
+    return fs.statSync(target).isDirectory()
+  } catch {
+    return false
+  }
+}
+
+/** Compare two path components with the platform's case rules. */
+function sameName(a, b) {
+  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b
+}
+
 /** Every file under `dir`, as paths relative to it. */
 function walk(dir, prefix = '') {
   const out = []
@@ -106,25 +142,88 @@ function walk(dir, prefix = '') {
   return out
 }
 
-/** Copy `desktop/` over the app root copy. Returns the files it rewrote, or a
- *  `skipped` reason for a folder the app owns. */
-function syncOne(root, id) {
-  const from = path.join(REPO, id, 'desktop')
-  const to = path.join(root, id)
+/**
+ * Read `<desktopRoot>/<id>/.hermes-package.json` and return the validated
+ * package `desktop/` folder it points at, or null when the folder is not
+ * app-managed. A missing/invalid/unreadable marker source throws: silently
+ * skipping would leave the app serving the old half.
+ */
+function markerSource(desktopRoot, id) {
+  const markerPath = path.join(desktopRoot, id, MARKER)
 
-  if (fs.existsSync(path.join(to, MARKER))) {
-    return {
-      skipped: `app-managed (${MARKER}) — the app re-copies it from \`hermes plugins install\``,
-      written: []
-    }
+  if (!fs.existsSync(markerPath)) {
+    return null
   }
 
+  let info
+
+  try {
+    info = JSON.parse(fs.readFileSync(markerPath, 'utf8'))
+  } catch (error) {
+    throw new Error(`unreadable ${MARKER}: ${error instanceof Error ? error.message : String(error)}`)
+  }
+
+  const source = info && typeof info === 'object' ? info.source : null
+
+  if (typeof source !== 'string' || !source.trim() || !path.isAbsolute(source)) {
+    throw new Error(`invalid ${MARKER}: source must be an absolute path`)
+  }
+
+  const resolved = path.resolve(source)
+  const packageDir = path.dirname(resolved)
+
+  if (
+    !sameName(path.basename(resolved), 'desktop') ||
+    !sameName(path.basename(packageDir), id) ||
+    !sameName(path.basename(path.dirname(packageDir)), 'plugins')
+  ) {
+    throw new Error(`invalid ${MARKER}: source ${resolved} is not a .../plugins/${id}/desktop path`)
+  }
+
+  if (!isDir(resolved)) {
+    throw new Error(`${MARKER}: source directory does not exist: ${resolved}`)
+  }
+
+  // The lexical path can still be a symlink or an NTFS junction pointing elsewhere.
+  // Require the REAL path to stay at `<real package>/desktop`.
+  let realResolved
+  let realPackageDir
+
+  try {
+    realResolved = fs.realpathSync(resolved)
+    realPackageDir = fs.realpathSync(packageDir)
+  } catch (error) {
+    throw new Error(
+      `${MARKER}: cannot resolve source ${resolved}: ${error instanceof Error ? error.message : String(error)}`
+    )
+  }
+
+  if (
+    !sameName(path.basename(realResolved), 'desktop') ||
+    !sameName(path.basename(realPackageDir), id) ||
+    !sameName(path.basename(path.dirname(realPackageDir)), 'plugins') ||
+    dirKey(realResolved) !== dirKey(path.join(realPackageDir, 'desktop'))
+  ) {
+    throw new Error(`${MARKER}: source ${resolved} resolves outside .../plugins/${id}/desktop: ${realResolved}`)
+  }
+
+  return resolved
+}
+
+/** Copy `desktop/` over the app-owned target copy (the marker `source` for an
+ *  app-managed plugin — never straight into `<desktop root>/<id>/`, which the
+ *  app reconciles itself from `source`). Returns the files rewritten plus the
+ *  target and marker source. */
+function syncOne(desktopRoot, id) {
+  const source = markerSource(desktopRoot, id)
+  const from = path.join(REPO, id, 'desktop')
+  const to = source ?? path.join(desktopRoot, id)
   const written = []
 
   for (const file of walk(from)) {
-    const source = path.join(from, file)
+    const fileSource = path.join(from, file)
     const target = path.join(to, file)
-    const bytes = fs.readFileSync(source)
+    const bytes = fs.readFileSync(fileSource)
 
     if (isFile(target) && fs.readFileSync(target).equals(bytes)) {
       continue
@@ -135,23 +234,62 @@ function syncOne(root, id) {
     written.push(file)
   }
 
-  return { written }
+  return { written, target: to, source }
+}
+
+/** Normalised comparison key for a directory path (case-insensitive on Windows). */
+function dirKey(dir) {
+  const resolved = path.resolve(dir)
+
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved
+}
+
+/**
+ * Installed package folders for the Python half. For an app-managed plugin the
+ * marker's package (`dirname(source)`) is the real one; `<home>/plugins/<id>`
+ * is added too when it exists and is a different folder (a default-root package
+ * beside the profile one). Deduped, and an absent folder is never created.
+ */
+function packageTargets(id, source) {
+  const targets = []
+  const seen = new Set()
+
+  const add = dir => {
+    if (!isDir(dir)) {
+      return
+    }
+
+    const key = dirKey(dir)
+
+    if (seen.has(key)) {
+      return
+    }
+
+    seen.add(key)
+    targets.push(path.resolve(dir))
+  }
+
+  if (source) {
+    add(path.dirname(source))
+  }
+
+  add(path.join(home, 'plugins', id))
+
+  return targets
 }
 
 /**
  * Copy the plugin's Python half (`__init__.py`, `plugin.yaml`, `dashboard/`,
- * `desktop/`) over the installed package at `<HERMES_HOME>/plugins/<id>/`.
+ * `desktop/`) over one installed package folder.
  *
- * The app re-copies `desktop/` out of exactly this folder — `source` in the app
- * root's `.hermes-package.json` points at `<home>/plugins/<id>/desktop` — so a
- * backend or manifest edit that never lands here is invisible to the running
- * plugin. Returns the rewritten files, or null when no package is installed
- * (nothing to update without inventing an install).
+ * The app re-copies `desktop/` out of the package folder named by `source` in
+ * the app root's `.hermes-package.json`, so a backend or manifest edit that
+ * never lands there is invisible to the running plugin. Returns the rewritten
+ * files, or null when the folder does not exist (nothing to update without
+ * inventing an install).
  */
-function syncPackage(id) {
-  const to = path.join(home, 'plugins', id)
-
-  if (!fs.existsSync(to)) {
+function syncPackage(id, to) {
+  if (!isDir(to)) {
     return null
   }
 
@@ -195,7 +333,14 @@ function rebuildVeneer() {
 rebuildVeneer()
 
 const { home, names, watch } = parseArgs(process.argv.slice(2))
-const ROOT = path.join(home, 'desktop-plugins')
+/** `--home` may be a profile home (`<root>/profiles/<p>`): the app only reads the
+ *  shared desktop-plugins root, never `<profile>/desktop-plugins`. */
+function desktopRootFor(dir) {
+  const parent = path.dirname(dir)
+  return sameName(path.basename(parent), 'profiles') ? path.dirname(parent) : dir
+}
+
+const ROOT = path.join(desktopRootFor(home), 'desktop-plugins')
 const install = names.length > 0
 const stamp = () => new Date().toTimeString().slice(0, 8)
 const ids = (install ? names : discover()).filter(id => {
@@ -224,27 +369,25 @@ function run(id, install) {
   }
 
   try {
-    const { skipped, written } = syncOne(ROOT, id)
+    const { written, target, source } = syncOne(ROOT, id)
 
     console.log(
       `${stamp()} ${id}: ${
-        skipped
-          ? `skipped — ${skipped}`
-          : written.length > 0
-            ? `synced ${written.join(', ')}`
-            : 'already current'
-      }`
+        written.length > 0 ? `synced ${written.join(', ')}` : 'already current'
+      }${source ? ` → ${target}` : ''}`
     )
 
     // The Python half: only where a package is installed, so a JS-only plugin says nothing.
-    const packaged = syncPackage(id)
+    for (const packageDir of packageTargets(id, source)) {
+      const packaged = syncPackage(id, packageDir)
 
-    if (packaged) {
-      console.log(
-        `${stamp()} ${id}: ${
-          packaged.length > 0 ? `package synced ${packaged.join(', ')}` : 'package already current'
-        }`
-      )
+      if (packaged) {
+        console.log(
+          `${stamp()} ${id}: ${
+            packaged.length > 0 ? `package synced ${packaged.join(', ')}` : 'package already current'
+          } → ${packageDir}`
+        )
+      }
     }
   } catch (error) {
     process.exitCode = 1

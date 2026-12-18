@@ -50,8 +50,11 @@ const I18N_NS = 'fade'
 /** Stable element id: renaming it strands the old <style> in the document. */
 const STYLE_ID = 'chat-switch-fade-css'
 
+/** Portal shell only: the classic shell has no mask and keeps its stock behaviour. */
+const PORTAL = ":root[data-shell='portal'] "
+
 /** The transcript scroller, excluding the HUD band (core excludes it too). */
-const VIEWPORT = "[data-chat-surface] [data-slot='aui_thread-viewport']:not([data-hud-shell] *)"
+const VIEWPORT = `${PORTAL}[data-chat-surface] [data-slot='aui_thread-viewport']:not([data-hud-shell] *)`
 
 /**
  * Stamped on a surface whose switch lands on a new-chat draft (route `/`).
@@ -61,10 +64,14 @@ const VIEWPORT = "[data-chat-surface] [data-slot='aui_thread-viewport']:not([dat
  * is ever hidden for it.
  */
 const SKIP_ATTR = 'data-csf-skip'
-const SWITCHING = `[data-chat-surface][data-session-switching]:not([${SKIP_ATTR}]) [data-slot='aui_thread-viewport']:not([data-hud-shell] *)`
+const SWITCHING = `${PORTAL}[data-chat-surface][data-session-switching]:not([${SKIP_ATTR}]) [data-slot='aui_thread-viewport']:not([data-hud-shell] *)`
 
-/** The stamped draft surface itself: the core's portal mask must skip it too. */
-const SKIPPED = `[data-chat-surface][data-session-switching][${SKIP_ATTR}] [data-slot='aui_thread-viewport']:not([data-hud-shell] *)`
+/**
+ * The stamped draft surface itself: the core's portal mask must skip it too.
+ * The portal scope + the skip attribute make this (0,7,0), out-ranking core's
+ * portal mask rule (0,6,0) without !important.
+ */
+const SKIPPED = `${PORTAL}[data-chat-surface][data-session-switching][${SKIP_ATTR}] [data-slot='aui_thread-viewport']:not([data-hud-shell] *)`
 
 // ── i18n ─────────────────────────────────────────────────────────────────
 // Strings live in this plugin's own bundles; the app's active locale picks one.
@@ -379,12 +386,6 @@ export default {
       document.head.appendChild(style)
     }
 
-    // The subscription fires IMMEDIATELY (nanostores), so it writes the first
-    // paint too and every save lands in the live stylesheet without a reload.
-    const unsubscribe = $prefs.subscribe(() => {
-      style.textContent = buildCss(prefs())
-    })
-
     // Stamp/unstamp a surface the frame the core arms or clears its switch
     // marker. The observer callback is a microtask of that same commit, so the
     // stamp lands before the frame paints and a draft is never hidden.
@@ -397,6 +398,8 @@ export default {
     // loop is short and ends by itself.
     let observer = null
     let frame = 0
+    let watching = false
+    let started = false
     const canQuery = typeof document.querySelectorAll === 'function'
     const canFrame = typeof requestAnimationFrame === 'function' && typeof cancelAnimationFrame === 'function'
 
@@ -424,32 +427,87 @@ export default {
       frame = requestAnimationFrame(tick)
     }
 
-    if (typeof MutationObserver === 'function' && canQuery) {
-      observer = new MutationObserver(records => {
-        for (const record of records) {
-          if (record.attributeName !== 'data-session-switching') {
-            continue
-          }
+    const startWatching = () => {
+      if (watching) {
+        return
+      }
 
-          syncSkipStamp(record.target)
+      started = true
 
-          if (record.target.hasAttribute('data-session-switching')) {
-            watchRoute()
-          }
+      if (typeof MutationObserver === 'function' && canQuery) {
+        if (!observer) {
+          observer = new MutationObserver(records => {
+            for (const record of records) {
+              if (record.attributeName !== 'data-session-switching') {
+                continue
+              }
+
+              syncSkipStamp(record.target)
+
+              if (record.target.hasAttribute('data-session-switching')) {
+                watchRoute()
+              }
+            }
+          })
         }
-      })
-      observer.observe(document.documentElement || document.body, {
-        subtree: true,
-        attributes: true,
-        attributeFilter: ['data-session-switching']
-      })
 
-      for (const surface of document.querySelectorAll('[data-chat-surface]')) {
-        syncSkipStamp(surface)
+        observer.observe(document.documentElement || document.body, {
+          subtree: true,
+          attributes: true,
+          attributeFilter: ['data-session-switching']
+        })
+      }
+
+      watching = true
+
+      if (canQuery) {
+        for (const surface of document.querySelectorAll('[data-chat-surface]')) {
+          syncSkipStamp(surface)
+        }
       }
 
       watchRoute()
     }
+
+    const stopWatching = () => {
+      watching = false
+      observer?.disconnect()
+
+      if (frame && canFrame) {
+        cancelAnimationFrame(frame)
+        frame = 0
+      }
+
+      if (!started) {
+        return
+      }
+
+      started = false
+
+      if (canQuery) {
+        for (const el of document.querySelectorAll(`[${SKIP_ATTR}]`)) {
+          el.removeAttribute(SKIP_ATTR)
+        }
+      }
+    }
+
+    // The subscription fires IMMEDIATELY (nanostores), so it writes the first
+    // paint too and every save lands in the live stylesheet without a reload.
+    // With durationMs = 0 the builder returns '' and the observer / per-frame
+    // route watch / skip stamp must not run at all: the feature is off and
+    // nothing needs watching. Enabling re-snaps the stamps; disabling tears
+    // the observer down and clears every stamp.
+    const unsubscribe = $prefs.subscribe(() => {
+      const nextCss = buildCss(prefs())
+
+      style.textContent = nextCss
+
+      if (nextCss) {
+        startWatching()
+      } else {
+        stopWatching()
+      }
+    })
 
     // A <style> is not a registered contribution: disabling or unloading the
     // plugin would leave it applied until the window reloads. The runtime
@@ -459,18 +517,8 @@ export default {
       ctx.onDispose(() => {
         unsubscribe()
         style.remove()
+        stopWatching()
         observer?.disconnect()
-
-        if (frame && canFrame) {
-          cancelAnimationFrame(frame)
-          frame = 0
-        }
-
-        if (canQuery) {
-          for (const el of document.querySelectorAll(`[${SKIP_ATTR}]`)) {
-            el.removeAttribute(SKIP_ATTR)
-          }
-        }
       })
     }
   }

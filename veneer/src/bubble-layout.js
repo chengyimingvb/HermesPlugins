@@ -417,15 +417,8 @@ const newestGroupOf = root => {
   return groups.length ? groups[groups.length - 1] : null
 }
 
-/**
- * Write the newest-turn stamp for one content root as a DIFFERENCE write and
- * return the group it now belongs to (null when the root has no group).
- * `animate` false (a removal-only batch) drops a stale stamp without replaying
- * the entry animation on the older row that becomes newest.
- */
-function stampNewest(root, previous, animate) {
-  const newest = newestGroupOf(root)
-
+/** Apply one newest-group difference write without touching the DOM when unchanged. */
+const stampGroup = (newest, previous, animate) => {
   if (previous && previous !== newest) {
     previous.removeAttribute(NEWEST_ATTR)
   }
@@ -444,52 +437,168 @@ function stampNewest(root, previous, animate) {
 }
 
 /**
+ * Write the newest-turn stamp for one content root as a DIFFERENCE write and
+ * return the group it now belongs to (null when the root has no group).
+ * `animate` false (a removal-only batch) drops a stale stamp without replaying
+ * the entry animation on the older row that becomes newest.
+ */
+function stampNewest(root, previous, animate) {
+  return stampGroup(newestGroupOf(root), previous, animate)
+}
+
+/**
  * A mutation only matters when it brings or removes a whole message group (or
  * a content root carrying them): streaming text inside the newest group leaves
- * the stamp alone.
+ * the stamp alone. ADDED nodes only — removed subtrees are never queried.
  */
 const carriesGroup = node =>
   node.nodeType === 1 &&
   (node.getAttribute('data-slot') === 'aui_message-group' ||
     (node.childElementCount !== 0 && Boolean(node.querySelector(GROUP_SLOT))))
 
-/** Drop the stamp from a node or any descendant leaving the document. */
-function stripStampsIn(node) {
-  if (node.nodeType !== 1) {
-    return
+/** Whether `node` is `root` or sits inside it (no selector query). */
+const isElementIn = (node, root) => {
+  if (!node || !root) {
+    return false
   }
 
-  if (node.getAttribute(NEWEST_ATTR) !== null) {
-    node.removeAttribute(NEWEST_ATTR)
+  if (node === root) {
+    return true
   }
 
-  if (node.childElementCount === 0) {
-    return
+  if (typeof root.contains === 'function') {
+    return root.contains(node)
   }
 
-  for (const el of node.querySelectorAll(`[${NEWEST_ATTR}]`)) {
-    el.removeAttribute(NEWEST_ATTR)
+  let current = node.parentNode || null
+
+  while (current) {
+    if (current === root) {
+      return true
+    }
+
+    current = current.parentNode || null
   }
+
+  return false
 }
 
-/** Whether one mutation batch added or removed a message group / content root. */
+/** Last message group inside one ADDED node (never walks removed subtrees). */
+const lastGroupIn = node => {
+  if (!node || node.nodeType !== 1) {
+    return null
+  }
+
+  if (typeof node.matches === 'function' && node.matches(GROUP_SLOT)) {
+    return node
+  }
+
+  if (
+    typeof node.getAttribute === 'function' &&
+    node.getAttribute('data-slot') === 'aui_message-group'
+  ) {
+    return node
+  }
+
+  if (node.childElementCount === 0 || typeof node.querySelectorAll !== 'function') {
+    return null
+  }
+
+  const groups = node.querySelectorAll(GROUP_SLOT)
+
+  return groups.length ? groups[groups.length - 1] : null
+}
+
+/** Content roots touched by this batch: targets already inside one, or added roots. */
+const contentRootsOf = records => {
+  const roots = new Set()
+
+  for (const record of records) {
+    const rawTarget = record?.target
+    const target = rawTarget && rawTarget.nodeType === 1 ? rawTarget : rawTarget?.parentElement
+
+    if (target && typeof target.closest === 'function') {
+      const host = target.closest(CONTENT_SLOT)
+
+      if (host) {
+        roots.add(host)
+      }
+    }
+
+    for (const node of record?.addedNodes || []) {
+      if (!node || node.nodeType !== 1) {
+        continue
+      }
+
+      if (typeof node.matches === 'function' && node.matches(CONTENT_SLOT)) {
+        roots.add(node)
+        continue
+      }
+
+      if (node.childElementCount !== 0 && typeof node.querySelectorAll === 'function') {
+        for (const inner of node.querySelectorAll(CONTENT_SLOT)) {
+          roots.add(inner)
+        }
+      }
+    }
+  }
+
+  return roots
+}
+
+/** Newest group a batch ADDED inside one root, or null when it added none. */
+const addedNewestIn = (root, records) => {
+  let candidate = null
+
+  for (const record of records) {
+    for (const node of record?.addedNodes || []) {
+      if (!node || node.nodeType !== 1 || !isElementIn(node, root)) {
+        continue
+      }
+
+      const group = lastGroupIn(node)
+
+      if (!group) {
+        continue
+      }
+
+      if (
+        candidate &&
+        typeof candidate.compareDocumentPosition === 'function' &&
+        typeof group.compareDocumentPosition === 'function' &&
+        (candidate.compareDocumentPosition(group) & 4) === 0
+      ) {
+        continue
+      }
+
+      candidate = group
+    }
+  }
+
+  return candidate
+}
+
+/**
+ * Whether one mutation batch added or removed an element. Removed nodes are
+ * never queried: a chat switch detaches the whole transcript (thousands of
+ * detached nodes), so any removed element marks the batch touched and the
+ * still-attached root decides the new newest.
+ */
 function groupBatchEffect(records) {
   let added = false
   let touched = false
 
   for (const record of records) {
-    for (const node of record.addedNodes) {
+    for (const node of record.addedNodes || []) {
       if (carriesGroup(node)) {
         touched = true
         added = true
       }
     }
 
-    if (!added) {
-      for (const node of record.removedNodes) {
-        if (carriesGroup(node)) {
-          touched = true
-        }
+    for (const node of record.removedNodes || []) {
+      if (node && node.nodeType === 1) {
+        touched = true
       }
     }
   }
@@ -652,12 +761,6 @@ export default {
       document.head.appendChild(style)
     }
 
-    // The subscription fires IMMEDIATELY (nanostores), so it writes the first
-    // paint too and every save lands in the live stylesheet without a reload.
-    const unsubscribe = $prefs.subscribe(() => {
-      style.textContent = buildCss(prefs())
-    })
-
     // ── newest-turn stamp ──────────────────────────────────────────────────
     // CSS has no cheap way to name "the last message group": `:has(~ …)` and
     // `:nth-last-child(1 of …)` both re-run a sibling match over the whole
@@ -668,11 +771,25 @@ export default {
     // MutationObserver microtask instead: before paint, so the animation still
     // starts on the mount frame, and as a DIFFERENCE write, so an unchanged
     // newest row is never re-stamped (re-adding the attribute restarts it).
-    const stamped = new WeakMap()
+    let stamped = new WeakMap()
     let observer = null
+    let observing = false
 
-    const restamp = (root, animate) => {
-      const stamp = stampNewest(root, stamped.get(root) || null, animate)
+    const hasEntryAnimation = p => enterCss(p).length > 0
+
+    const restamp = (root, animate, newest) => {
+      // A root detached within this same mutation batch is off screen: never
+      // scan its subtree (nodes without isConnected keep the old behavior).
+      if (root.isConnected === false) {
+        stamped.delete(root)
+        return
+      }
+
+      const stamp = stampGroup(
+        newest === undefined ? newestGroupOf(root) : newest,
+        stamped.get(root) || null,
+        animate
+      )
 
       if (stamp) {
         stamped.set(root, stamp)
@@ -681,33 +798,77 @@ export default {
       }
     }
 
-    if (typeof MutationObserver === 'function') {
-      observer = new MutationObserver(records => {
-        for (const record of records) {
-          for (const node of record.removedNodes) {
-            stripStampsIn(node)
+    const stopStamping = () => {
+      observing = false
+      observer?.disconnect()
+
+      for (const el of document.querySelectorAll(`[${NEWEST_ATTR}]`)) {
+        el.removeAttribute(NEWEST_ATTR)
+      }
+
+      stamped = new WeakMap()
+    }
+
+    const startStamping = () => {
+      if (observing || typeof MutationObserver !== 'function') {
+        return
+      }
+
+      if (!observer) {
+        observer = new MutationObserver(records => {
+          const { touched, added } = groupBatchEffect(records)
+
+          if (!touched) {
+            return
           }
-        }
 
-        const { touched, added } = groupBatchEffect(records)
+          for (const root of contentRootsOf(records)) {
+            const previous = stamped.get(root) || null
 
-        if (!touched) {
-          return
-        }
+            if (added) {
+              const candidate = addedNewestIn(root, records)
 
-        // Rescan every content root: a chat switch can swap or drop the whole
-        // root, whose mutation target sits outside any content slot.
-        for (const root of document.querySelectorAll(CONTENT_SLOT)) {
-          restamp(root, added || !stamped.has(root))
-        }
-      })
+              // An added group answers the newest directly (no full-transcript
+              // scan); a swapped/new root falls back to one scan of that root.
+              restamp(root, true, candidate || undefined)
+              continue
+            }
+
+            // Removal-only: never query removed subtrees. Keep the tracked
+            // newest while it is still inside the root; else scan the live root.
+            if (previous && isElementIn(previous, root)) {
+              restamp(root, false, previous)
+            } else {
+              restamp(root, false)
+            }
+          }
+        })
+      }
 
       observer.observe(document.documentElement || document.body, { childList: true, subtree: true })
+      observing = true
 
       for (const root of document.querySelectorAll(CONTENT_SLOT)) {
         restamp(root, true)
       }
     }
+
+    const syncStamping = p => {
+      if (hasEntryAnimation(p)) {
+        startStamping()
+      } else {
+        stopStamping()
+      }
+    }
+
+    // The subscription fires IMMEDIATELY (nanostores), so it writes the first
+    // paint too and every save lands in the live stylesheet without a reload.
+    // enterMs = 0 means no entry animation rules: the observer and stamping
+    // stop (and existing stamps clear); re-enabling re-snaps them.
+    const unsubscribe = $prefs.subscribe(() => {
+      style.textContent = buildCss(prefs())
+      syncStamping(prefs())
+    })
 
     // A <style> is not a registered contribution: disabling or unloading the
     // plugin would leave it applied until the window reloads. The runtime
@@ -718,6 +879,7 @@ export default {
         unsubscribe()
         style.remove()
         observer?.disconnect()
+        observing = false
 
         for (const el of document.querySelectorAll(`[${NEWEST_ATTR}]`)) {
           el.removeAttribute(NEWEST_ATTR)

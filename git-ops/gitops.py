@@ -144,7 +144,21 @@ def _absorb_state_additions(module, path, stamp):
         try:
             with open(path, encoding="utf-8") as handle:
                 source = handle.read()
-            fresh = {"__file__": path, "__name__": module.__name__}
+            # Seed the new source's globals with the live module's names, and refuse writes to
+            # names it already has: an additive edit like `ALIAS_LOCKS = REPO_LOCKS` must bind
+            # the ALREADY-SHARED object, not a fresh copy the re-executed file would create.
+            protected = {key for key in module.__dict__ if not key.startswith("__")}
+
+            class _KeepExisting(dict):
+                def __setitem__(self, key, value):
+                    if key in protected:
+                        return
+                    super().__setitem__(key, value)
+
+            fresh = _KeepExisting({key: value for key, value in module.__dict__.items()
+                                   if key != "__builtins__"})
+            fresh["__file__"] = path
+            fresh["__name__"] = module.__name__
             exec(compile(source, path, "exec"), fresh)
         except Exception as exc:  # noqa: BLE001 - a half-saved state file must not break imports
             logging.getLogger(__name__).warning("git-ops: gitops_state.py not reloadable (%s)", exc)
@@ -622,21 +636,24 @@ def _scan_roots(roots: Iterable[str], depth: int = 6) -> list[str]:
     return hits
 
 
-def _scan_cached(roots: list[str], depth: int) -> list[str]:
+def _scan_cached(roots: list[str], depth: int, fresh: bool = False) -> list[str]:
     """``_scan_roots`` memoised for SCAN_CACHE_TTL.
 
     The walk is the expensive half of a short-name resolve (4.6s on a 56-repo tree) and a
     caller repeating one repo name asks the same question every call. Staleness is bounded
     by the TTL, and a moved/deleted work tree still fails on its own ``toplevel`` check.
     The table is bounded (SCAN_CACHE_MAX): the key carries caller-supplied roots, so an
-    unpruned table was memory a REST caller could grow one ``roots=…`` at a time.
+    unpruned table was memory a REST caller could grow one ``roots=…`` at a time. ``fresh``
+    is the explicit refresh: it skips the TTL hit but still writes the new table back under
+    the same key, so the ordinary call right after sees the same fresh answer.
     """
     key = (tuple(roots), depth)
     now = time.monotonic()
-    with _SCAN_GUARD:
-        hit = _SCAN_CACHE.get(key)
-        if hit and (now - hit[0]) < SCAN_CACHE_TTL:
-            return hit[1]
+    if not fresh:
+        with _SCAN_GUARD:
+            hit = _SCAN_CACHE.get(key)
+            if hit and (now - hit[0]) < SCAN_CACHE_TTL:
+                return hit[1]
     found = _scan_roots(roots, depth)
     now = time.monotonic()
     with _SCAN_GUARD:
@@ -703,8 +720,8 @@ def scan(roots: Optional[list[str]], depth: int = 6, submodules: bool = True,
 
     # `fresh` is the manual-refresh door: the walk memo (SCAN_CACHE_TTL) exists for a
     # repeated short-name resolve, never to hide a repo the user just created from a
-    # refresh they explicitly asked for.
-    for hit in (_scan_roots(roots, depth) if fresh else _scan_cached(roots, depth)):
+    # refresh they explicitly asked for. `fresh` still writes the new table back.
+    for hit in _scan_cached(roots, depth, fresh):
         add(hit)
     for root in roots:  # a root inside a work tree still surfaces that repo
         try:
@@ -731,7 +748,8 @@ def resolve_repo(repo: Optional[str], cwd: str) -> str:
     if os.path.exists(candidate):
         return toplevel(os.path.abspath(candidate))
     wanted = repo.replace("\\", "/").strip("/")
-    matches = [p for p in _scan_cached([cwd], MAX_SCAN_DEPTH)
+    scan_root = os.path.abspath(os.path.expanduser(cwd))
+    matches = [p for p in _scan_cached([scan_root], MAX_SCAN_DEPTH)
                if p.replace("\\", "/").endswith("/" + wanted) or os.path.basename(p) == wanted]
     if len(matches) <= 1:
         tops = sorted({toplevel(m) for m in matches})
@@ -1441,18 +1459,23 @@ def _refuse_index_extras(top: str, paths: list[str], files: list[dict],
             + " — unstage them (git restore --staged <path>) or add them to paths")
 
 
-def _inside_submodule(top: str, path: str) -> bool:
+def _inside_submodule(top: str, path: str, subs: Optional[list[str]] = None) -> bool:
     """True when ``path`` lies inside a submodule work tree — not at its gitlink root."""
     normalised = path.replace("\\", "/").rstrip("/")
-    return any(normalised.startswith(sub.rstrip("/") + "/") for sub in _submodule_paths(top))
+    if subs is None:
+        subs = _submodule_paths(top)
+    return any(normalised.startswith(sub.rstrip("/") + "/") for sub in subs)
 
 
 def _add_refusal(top: str, paths: list[str], err: GitOpsError) -> GitOpsError:
     """git's own "Pathspec ... is in submodule 'x'" names no way out; say the actionable one.
 
     Every other add failure is returned untouched, so the caller can re-raise it as it came.
+    The submodule list is read ONCE for the whole selection: per path it spawned one
+    ``git config --file .gitmodules`` even in a repo that has no .gitmodules at all.
     """
-    nested = [p for p in paths if _inside_submodule(top, p)]
+    subs = _submodule_paths(top)
+    nested = [p for p in paths if _inside_submodule(top, p, subs)]
     if not nested:
         return err
     return GitOpsError(
@@ -1493,6 +1516,7 @@ def _stage(top: str, paths: list[str], files: Optional[list[dict]] = None) -> li
         try:
             _ok(top, "add", "--", *addable)
         except GitOpsError as err:
+            _rollback_failed_add(top, files)
             refusal = _add_refusal(top, addable, err)
             if refusal is err:
                 raise
@@ -1525,6 +1549,35 @@ def _stage(top: str, paths: list[str], files: Optional[list[dict]] = None) -> li
             "selected paths carry a change the index does not hold: "
             + ", ".join(unstaged))
     return staged
+
+
+def _rollback_failed_add(top: str, files: list[dict]) -> None:
+    """Undo the partial staging a failed ``git add`` leaves behind.
+
+    ``git add`` stages every valid pathspec before failing on an ignored/bad one, so the
+    commit is refused while the index keeps those paths. Only the failure path pays: read
+    the staged list now, keep whatever was staged BEFORE (the status snapshot's index
+    column), and unstage the rest — ``reset --`` with a commit, ``rm --cached`` on an unborn
+    HEAD (where some git versions cannot reset a path). Best effort: the caller re-raises
+    the original add refusal.
+    """
+    def was_staged(entry: dict) -> bool:
+        return entry.get("code", "")[:1] not in (" ", ".", "?", "!")
+
+    pre_staged = {p for entry in files if was_staged(entry)
+                  for p in (entry.get("path"), entry.get("from")) if p}
+    try:
+        newly = [p for p in _staged_paths(top) if p not in pre_staged]
+        if not newly:
+            return
+        unborn = _run(["rev-parse", "--verify", "-q", "HEAD"], cwd=top).returncode != 0
+        for start in range(0, len(newly), RESTORE_BATCH):
+            batch = newly[start:start + RESTORE_BATCH]
+            args = (["rm", "--cached", "-q", "--", *batch] if unborn
+                    else ["reset", "-q", "--", *batch])
+            _run(args, cwd=top, timeout=GIT_TIMEOUT["commit"])
+    except Exception:  # noqa: BLE001 - the original refusal is what the caller must see
+        pass
 
 
 def _preflight(top: str, paths: list[str], files: list[dict]) -> None:
@@ -1917,7 +1970,11 @@ def log(repo: str, limit: int = 20, cwd: str = ".") -> dict:
     limit = max(1, min(int(limit or 20), 200))
     out = _ok(top, "log", f"-{limit}", "--date=short", "--format=%h%x1f%ad%x1f%s")
     commits = []
-    for line in out.splitlines():
+    # `split("\n")`, never `splitlines()`: Python also breaks at U+0085/U+2028/U+2029, which a
+    # commit subject may legally carry, and that tore one record in two (dropping its tail).
+    for line in out.split("\n"):
+        if not line:
+            continue
         parts = line.split("\x1f")
         if len(parts) == 3:
             commits.append({"sha": parts[0], "date": parts[1], "subject": parts[2]})
@@ -2150,7 +2207,9 @@ def _submodule_branches(top: str) -> dict[str, str]:
                  'printf "%s|%s\\n" "$displaypath" "$(git symbolic-ref -q --short HEAD || echo DETACHED)"'],
                 cwd=top, timeout=GIT_TIMEOUT["pull"])
     branches: dict[str, str] = {}
-    for line in proc.stdout.splitlines():
+    # split("\n") only: a submodule path may hold U+2028/U+0085/U+2029, which splitlines()
+    # would tear into two records and truncate the path.
+    for line in proc.stdout.split("\n"):
         path, _, branch = line.partition("|")
         if path.strip():
             branches[path.strip().replace("\\", "/")] = branch.strip() or "DETACHED"
@@ -2159,7 +2218,10 @@ def _submodule_branches(top: str) -> dict[str, str]:
 
 def _submodule_paths(top: str) -> list[str]:
     """Every submodule path in .gitmodules (-z: git must not quote a path holding spaces)."""
-    proc = _run(["config", "-z", "--file", os.path.join(top, ".gitmodules"),
+    gitmodules = os.path.join(top, ".gitmodules")
+    if not os.path.isfile(gitmodules):
+        return []  # no file, no submodules: never spawn `git config` for it
+    proc = _run(["config", "-z", "--file", gitmodules,
                  "--get-regexp", r"^submodule\..*\.path$"], cwd=top,
                 timeout=GIT_TIMEOUT["pull"])
     paths: list[str] = []
@@ -2191,7 +2253,10 @@ def _sync_submodules(top: str) -> Optional[dict]:
         if sub.returncode != 0:
             raise GitOpsError("pull landed but submodule update failed: "
                               + _failure(sub, "git submodule update failed"))
-    after = _ok(top, "submodule", "status", "--recursive").strip().splitlines()
+    # split("\n") only (like _branch_list): a submodule path holding U+2028/U+0085/U+2029 must
+    # stay one record, and only the trailing blank line is dropped (no whitespace strip, which
+    # would eat the first line's leading status marker).
+    after = [ln for ln in _ok(top, "submodule", "status", "--recursive").split("\n") if ln.strip()]
     return {"count": len(after),
             # '+' = the submodule is ahead/behind its gitlink: expected on a kept branch.
             "needs_attention": [ln for ln in after if ln[:1] in ("-", "U", "+")],
@@ -2305,9 +2370,24 @@ def pull_many(roots: list[str], cwd: str, mode: str = "ff", submodules: bool = T
     deadline answered "ran out of budget". Each repo keeps its own lock; workers carry the
     caller's budget and a per-task trace collector, whose entries merge back in repo order.
     """
-    # Discovery is not the pull: its ref probes would bury the commands that moved something.
+    # Discovery is only a walk + filesystem kind: `_probe` status runs were thrown away, and
+    # its git calls would bury the commands that moved something in the trace. The depth clamp
+    # and empty-roots refusal stay the same as scan().
     with _muted():
-        listing = scan(roots, int(depth or 6), True)["repos"]  # scan clamps the depth once
+        roots = [os.path.abspath(os.path.expanduser(r)) for r in (roots or [])]
+        if not roots:
+            raise GitOpsError("no roots to scan")
+        depth = max(0, min(int(depth or 6), MAX_SCAN_DEPTH))
+        tops: dict[str, str] = {}
+        for hit in _scan_cached(roots, depth):
+            tops.setdefault(os.path.normcase(_canon(hit)), _canon(hit))
+        for root in roots:  # a root inside a work tree still surfaces that repo
+            try:
+                top = toplevel(root)
+            except GitOpsError:
+                continue
+            tops.setdefault(os.path.normcase(_canon(top)), _canon(top))
+        listing = [{"path": path, **_kind(path)} for path in sorted(tops.values())]
     subs = {r["path"] for r in listing if r["kind"] == "submodule"}
     waves = (sorted(r["path"] for r in listing if r["kind"] == "main"), sorted(subs))
     outer = getattr(_TRACE, "entries", None)  # the calling thread's collector, if traced()

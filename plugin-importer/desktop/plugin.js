@@ -61,7 +61,7 @@ const MESSAGES = {
       current: '已是最新',
       missing: '无',
       enableFailed: 'Python 半边启用失败',
-      gatewayNotReloaded: 'Python 半边已写入启用配置；运行中的网关未确认重载，重启网关后生效。',
+      gatewayNotReloaded: 'Python 半边已更新；运行中的网关未确认重载，重启网关后生效。',
       desktopDisabled: '桌面半边曾被手动关闭，请在 Capabilities ▸ Plugins 重新打开',
       inPlace: '已在目标位置，跳过复制',
       ignored: '忽略（无 plugin.yaml）'
@@ -103,7 +103,7 @@ const MESSAGES = {
       current: 'already current',
       missing: 'none',
       enableFailed: 'Failed to enable Python half',
-      gatewayNotReloaded: 'Python half enabled in config; the running gateway did not confirm a reload — restart the gateway to apply.',
+      gatewayNotReloaded: 'Python half updated; the running gateway did not confirm a reload — restart the gateway to apply.',
       desktopDisabled: 'desktop half was switched off manually — turn it back on in Capabilities ▸ Plugins',
       inPlace: 'already in place, copy skipped',
       ignored: 'Ignored (no plugin.yaml)'
@@ -223,7 +223,7 @@ function ResultView({ result }) {
             children: `${t('result.enableFailed')}: ${failed.map(f => `${f.name} (${f.error})`).join('; ')}`
           })
         : null,
-      enable && Array.isArray(enable.enabled) && enable.enabled.length > 0 && !enable.gateway_reloaded
+      enable && enable.reload_needed !== false && Array.isArray(enable.enabled) && enable.enabled.length > 0 && !enable.gateway_reloaded
         ? jsx('div', {
             className: 'text-xs',
             style: MUTED,

@@ -40,21 +40,141 @@
 
 import { useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
-import { atom, host, useValue, Button, Input } from '@hermes/plugin-sdk'
+import { atom, host, usePluginI18n, useValue, Button, Input } from '@hermes/plugin-sdk'
 
 const ID = 'bubble-process'
+/** Merged veneer bundle: messages live under the veneer plugin, namespaced per module. */
+const VENEER_ID = 'veneer'
+const I18N_NS = 'process'
 
-const isChinese = () => {
-  const fromDom = typeof document === 'undefined' ? '' : document.documentElement.lang || ''
-  const fromNavigator = typeof navigator === 'undefined' ? '' : navigator.language || ''
-  return (fromDom || fromNavigator).toLowerCase().startsWith('zh')
+// ── i18n ─────────────────────────────────────────────────────────────────
+// Strings live in this module's own bundles; the app's active locale picks
+// one, re-rendering the settings page on a switch.
+
+const MESSAGES = {
+  zh: {
+    settings: {
+      intro: '按配置（profile）保存，保存后立即生效；恢复默认可随时退回。',
+      toolRows: '隐藏工具调用行',
+      coreRow: '隐藏核心的气泡下状态行',
+      lineHeightPx: '行高度（px）',
+      gapPx: '与正文的间距（px）',
+      settleMs: '回合结束后收起延迟（ms）',
+      range: (min, max) => `允许范围 ${min}–${max}，超出会被夹到边界`
+    },
+    button: { save: '保存', reset: '恢复默认' },
+    toast: { saved: '已保存' },
+    line: {
+      working: '处理中',
+      step: n => `第 ${n} 步`,
+      stepTimer: n => `本步 ${n}s`
+    },
+    activity: {
+      writing: '生成回复',
+      summarizing: '整理上下文',
+      waitingApproval: '等待批准',
+      waitingReply: '等待你的回复',
+      waitingConnection: '等待确认连接',
+      waitingCredential: '等待填写凭据',
+      waitingPermission: '等待确认权限',
+      waitingCode: '等待验证码',
+      waitingSignIn: '等待登录信息',
+      waitingUnlock: '等待解锁'
+    }
+  },
+  en: {
+    settings: {
+      intro: 'Saved per profile and applied immediately; Reset restores the defaults.',
+      toolRows: 'Hide tool call rows',
+      coreRow: "Hide core's activity row under the bubble",
+      lineHeightPx: 'Line height (px)',
+      gapPx: 'Gap below the text (px)',
+      settleMs: 'Hold the line after the turn ends (ms)',
+      range: (min, max) => `Range ${min}–${max}; out-of-range values are clamped`
+    },
+    button: { save: 'Save', reset: 'Reset' },
+    toast: { saved: 'Saved' },
+    line: {
+      working: 'Working',
+      step: n => `Step ${n}`,
+      stepTimer: n => `${n}s step`
+    },
+    activity: {
+      writing: 'Writing the reply',
+      summarizing: 'Summarizing the thread',
+      waitingApproval: 'Waiting for approval',
+      waitingReply: 'Waiting for your answer',
+      waitingConnection: 'Waiting for connection approval',
+      waitingCredential: 'Waiting for a credential',
+      waitingPermission: 'Waiting for approval',
+      waitingCode: 'Waiting for a code',
+      waitingSignIn: 'Waiting for sign-in',
+      waitingUnlock: 'Waiting to unlock'
+    }
+  }
 }
 
-const zh = (zhText, enText) => (isChinese() ? zhText : enText)
+let i18nRef = null
+let i18nOwner = null
 
-// Resolved per render/write, not at module scope: the app can switch locale
-// live, and a module-level DOM read breaks any non-browser loader (the harness).
-const label = () => zh('处理中', 'Working')
+const resolveMessage = (locale, key) => {
+  let node = locale
+
+  for (const part of key.split('.')) {
+    if (!node || typeof node !== 'object') {
+      return undefined
+    }
+
+    node = node[part]
+  }
+
+  return node
+}
+
+// Without a plugin i18n runtime (older host / headless), an English host
+// document gets the en bundle; no document keeps the neutral zh fallback.
+const fallbackMessages = () => {
+  if (typeof document !== 'undefined' && document && document.documentElement) {
+    const lang =
+      typeof document.documentElement.getAttribute === 'function'
+        ? document.documentElement.getAttribute('lang')
+        : ''
+
+    if (typeof lang === 'string' && lang && !/^zh/i.test(lang)) {
+      return MESSAGES.en
+    }
+  }
+
+  return MESSAGES.zh
+}
+
+/** Static DOM copy (the status line, wait labels) has no React hook. */
+function translate(key, ...args) {
+  const runtime = i18nRef
+  const fullKey = `${I18N_NS}.${key}`
+
+  if (runtime && typeof runtime.t === 'function') {
+    try {
+      const out = runtime.t(fullKey, ...args)
+
+      if (typeof out === 'string' && out && out !== fullKey && out !== key) {
+        return out
+      }
+    } catch (error) {
+      // fall through to the built-in copy
+    }
+  }
+
+  const fallback = resolveMessage(fallbackMessages(), key)
+
+  if (typeof fallback === 'function') {
+    return fallback(...args)
+  }
+
+  return typeof fallback === 'string' ? fallback : key
+}
+
+const label = () => translate('line.working')
 
 /**
  * What the turn is doing RIGHT NOW, derived from gateway events. Only neutral
@@ -407,6 +527,8 @@ const CHECK_ROW_STYLE = { display: 'flex', alignItems: 'center', gap: 8 }
 const CHECKBOX_STYLE = { width: 14, height: 14, flex: '0 0 auto' }
 
 function SettingsPage() {
+  const rawT = usePluginI18n(VENEER_ID)
+  const t = (key, ...args) => rawT(`${I18N_NS}.${key}`, ...args)
   const settings = useValue($prefs)
   const [draft, setDraft] = useState(settings)
   const set = key => event => setDraft(previous => ({ ...previous, [key]: event.target.value }))
@@ -432,7 +554,7 @@ function SettingsPage() {
         jsx(Input, { type: 'number', min, max, value: draft[key], onChange: set(key) }),
         jsx('span', {
           style: HINT_STYLE,
-          children: zh(`允许范围 ${min}–${max}，超出会被夹到边界`, `Range ${min}–${max}; out-of-range values are clamped`)
+          children: t('settings.range', min, max)
         })
       ]
     })
@@ -442,28 +564,25 @@ function SettingsPage() {
     children: [
       jsx('div', {
         style: HINT_STYLE,
-        children: zh(
-          '按配置（profile）保存，保存后立即生效；恢复默认可随时退回。',
-          'Saved per profile and applied immediately; Reset restores the defaults.'
-        )
+        children: t('settings.intro')
       }),
-      checkbox('toolRows', zh('隐藏工具调用行', 'Hide tool call rows')),
-      checkbox('coreRow', zh('隐藏核心的气泡下状态行', 'Hide core\'s activity row under the bubble')),
+      checkbox('toolRows', t('settings.toolRows')),
+      checkbox('coreRow', t('settings.coreRow')),
       number(
         'lineHeightPx',
-        zh('行高度（px）', 'Line height (px)'),
+        t('settings.lineHeightPx'),
         LINE_HEIGHT_MIN_PX,
         LINE_HEIGHT_MAX_PX
       ),
       number(
         'gapPx',
-        zh('与正文的间距（px）', 'Gap below the text (px)'),
+        t('settings.gapPx'),
         GAP_MIN_PX,
         GAP_MAX_PX
       ),
       number(
         'settleMs',
-        zh('回合结束后收起延迟（ms）', 'Hold the line after the turn ends (ms)'),
+        t('settings.settleMs'),
         SETTLE_MIN_MS,
         SETTLE_MAX_MS
       ),
@@ -474,15 +593,15 @@ function SettingsPage() {
             size: 'sm',
             onClick: () => {
               setDraft(savePrefs(draft))
-              host.notify({ kind: 'success', message: zh('已保存', 'Saved') })
+              host.notify({ kind: 'success', message: t('toast.saved') })
             },
-            children: zh('保存', 'Save')
+            children: t('button.save')
           }),
           jsx(Button, {
             size: 'sm',
             variant: 'secondary',
             onClick: () => setDraft(savePrefs(PREF_DEFAULTS)),
-            children: zh('恢复默认', 'Reset')
+            children: t('button.reset')
           })
         ]
       })
@@ -494,15 +613,26 @@ export default {
   id: ID,
   name: 'Bubble process',
   description: 'Hides tool + reasoning rows across the transcript and mounts one neutral status line (timers only) under the live bubble; the settled work line stays a read-only time readout.',
+  messages: MESSAGES,
   settings: SettingsPage,
   register(ctx) {
     store = ctx.storage
+
+    if (ctx.i18n) {
+      i18nRef = ctx.i18n
+      i18nOwner = ctx
+    }
+
     $prefs.set(readPrefs())
 
     let styleEl = null
     let unsubscribePrefs = null
     let disposed = false
     let line = null
+    // Whether `line` is intended to be mounted in its anchor right now. The
+    // element object survives resetLine()/stopTurn() for reuse, so an idle
+    // reset line is stale state, not a detachment that needs repairing.
+    let lineMounted = false
     let tickArmed = false
     let repaintPending = false
     let lastFoldSweep = 0
@@ -556,12 +686,12 @@ export default {
       setText(line.label, text)
 
       const step = $step.get()
-      const stepText = step > 0 ? zh(`第 ${step} 步`, `Step ${step}`) : ''
+      const stepText = step > 0 ? translate('line.step', step) : ''
       setText(line.step, stepText)
 
       const since = $stepSince.get()
       const stepSeconds = since ? turnSeconds(since) : 0
-      setText(line.stepTimer, since ? zh(`本步 ${stepSeconds}s`, `${stepSeconds}s step`) : '')
+      setText(line.stepTimer, since ? translate('line.stepTimer', stepSeconds) : '')
 
       const aria = [text, stepText].filter(Boolean).join(' · ')
 
@@ -576,6 +706,30 @@ export default {
       if (line?.el.parentNode) {
         line.el.parentNode.removeChild(line.el)
       }
+
+      lineMounted = false
+    }
+
+    /** The focused chat surface chosen from layout attributes only (no getClientRects). */
+    const focusedSurface = () => {
+      if (typeof document === 'undefined') {
+        return null
+      }
+
+      const stored = host.state.focusedStoredSessionId?.get?.() ?? null
+      const tileAnchor = stored ? `session-tile:${stored}` : null
+      const surfaces = [...document.querySelectorAll('[data-chat-surface]')]
+
+      if (surfaces.length === 0) {
+        return null
+      }
+
+      return (
+        (tileAnchor && surfaces.find(s => s.getAttribute('data-session-anchor') === tileAnchor)) ||
+        surfaces.find(s => s.getAttribute('data-session-anchor') === 'workspace') ||
+        surfaces.find(s => !s.hasAttribute('data-chat-unfocused')) ||
+        null
+      )
     }
 
     /** The visible thread that belongs to the focused chat. */
@@ -584,16 +738,10 @@ export default {
         return null
       }
 
-      const stored = host.state.focusedStoredSessionId?.get?.() ?? null
-      const tileAnchor = stored ? `session-tile:${stored}` : null
-      let surfaces = [...document.querySelectorAll('[data-chat-surface]')]
+      const surface = focusedSurface()
 
-      if (surfaces.length > 0) {
-        const surface =
-          (tileAnchor && surfaces.find(s => s.getAttribute('data-session-anchor') === tileAnchor)) ||
-          surfaces.find(s => s.getAttribute('data-session-anchor') === 'workspace') ||
-          surfaces.find(s => !s.hasAttribute('data-chat-unfocused'))
-        const candidate = surface?.querySelector(THREAD_SLOT) || null
+      if (surface) {
+        const candidate = surface.querySelector(THREAD_SLOT) || null
 
         if (candidate && candidate.getClientRects().length > 0) {
           return candidate
@@ -744,6 +892,8 @@ export default {
       if (line.el.parentNode !== anchor) {
         anchor.appendChild(line.el)
       }
+
+      lineMounted = true
     }
 
     /** Whether the node is still in the document's own tree. */
@@ -769,6 +919,59 @@ export default {
       return false
     }
 
+    const CHAT_MUTATION_SELECTOR =
+      '[data-chat-surface], [data-slot="thread"], [data-slot="aui_turn-pair"], [data-slot="aui_assistant-message-content"]'
+
+    /**
+     * Does this batch touch a chat surface / transcript at all? Unrelated DOM
+     * churn (menus, sidebar, settings panels) must never reach the transcript
+     * scans in paint(). Added subtrees are queried once; removed roots are
+     * matched only at the root — their detached descendants are never walked.
+     */
+    const isChatMutationBatch = records =>
+      records.some(record => {
+        const rawTarget = record?.target
+        const target = rawTarget && rawTarget.nodeType === 1 ? rawTarget : rawTarget?.parentElement
+
+        if (target && typeof target.closest === 'function' && target.closest(CHAT_MUTATION_SELECTOR)) {
+          return true
+        }
+
+        for (const node of record?.addedNodes || []) {
+          if (!node || node.nodeType !== 1) {
+            continue
+          }
+
+          if (typeof node.matches === 'function' && node.matches(CHAT_MUTATION_SELECTOR)) {
+            return true
+          }
+
+          if (
+            node.childElementCount !== 0 &&
+            typeof node.querySelector === 'function' &&
+            node.querySelector(CHAT_MUTATION_SELECTOR)
+          ) {
+            return true
+          }
+        }
+
+        for (const node of record?.removedNodes || []) {
+          if (
+            node &&
+            node.nodeType === 1 &&
+            typeof node.matches === 'function' &&
+            node.matches(CHAT_MUTATION_SELECTOR)
+          ) {
+            return true
+          }
+        }
+
+        return false
+      })
+
+    const ANCHOR_SELECTOR =
+      '[data-slot="aui_assistant-message-content"], [data-slot="aui_turn-pair"]'
+
     /** Did this mutation batch mount a new turn pair / assistant content block? */
     const addsAnchor = records =>
       records.some(record => {
@@ -783,6 +986,10 @@ export default {
             continue
           }
 
+          if (typeof node.matches === 'function' && node.matches(ANCHOR_SELECTOR)) {
+            return true
+          }
+
           const slot = typeof node.getAttribute === 'function' ? node.getAttribute('data-slot') : null
 
           if (slot === 'aui_assistant-message-content' || slot === 'aui_turn-pair') {
@@ -791,7 +998,8 @@ export default {
 
           if (
             typeof node.querySelector === 'function' &&
-            node.querySelector('[data-slot="aui_assistant-message-content"]')
+            node.childElementCount !== 0 &&
+            node.querySelector(ANCHOR_SELECTOR)
           ) {
             return true
           }
@@ -827,7 +1035,7 @@ export default {
 
     const paintPaneText = state => {
       const text = label()
-      const stepText = state.step > 0 ? zh(`第 ${state.step} 步`, `Step ${state.step}`) : ''
+      const stepText = state.step > 0 ? translate('line.step', state.step) : ''
       setText(state.line.label, text)
       setText(state.line.step, stepText)
       setText(state.line.stepTimer, '')
@@ -858,6 +1066,15 @@ export default {
         tickArmed = false
 
         if (disposed || !anyPaneLive()) {
+          return
+        }
+
+        // A hidden window still needs the chain armed (the timers read right
+        // again on return), but writing text paints nothing visible and costs
+        // layout on every second in the background.
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+          armTick()
+
           return
         }
 
@@ -894,9 +1111,32 @@ export default {
       }
 
       const settle = prefs().settleMs
+      // Focused chat keeps the event-driven line; identify its surface from
+      // attributes only so an idle repaint never pays getClientRects/livePairIn
+      // on the focused transcript.
+      let focusedOwner = null
+
+      if (!skipThread) {
+        const surface = focusedSurface()
+        focusedOwner = surface && typeof surface.contains === 'function' ? surface : null
+      }
 
       for (const thread of document.querySelectorAll(THREAD_SLOT)) {
         if (thread === skipThread) {
+          continue
+        }
+
+        if (focusedOwner && focusedOwner.contains(thread)) {
+          // A pane that was non-focused a moment ago may still hold a fallback line: the
+          // focused thread keeps the event-driven line only, so drop that state here —
+          // otherwise it (and the 1s tick, anyPaneLive) outlives the focus switch while
+          // the chat is idle.
+          const stale = paneStates.get(thread)
+
+          if (stale) {
+            dropPaneState(thread, stale)
+          }
+
           continue
         }
 
@@ -994,6 +1234,15 @@ export default {
         return
       }
 
+      // A mark left behind once React reports the fold closed (aria-expanded
+      // flipped to false) is stale: clear it so a later open fold is never
+      // skipped as already-collapsed.
+      for (const stale of document.querySelectorAll(
+        '[data-bp-fold-closed]:not([aria-expanded="true"])'
+      )) {
+        stale.removeAttribute('data-bp-fold-closed')
+      }
+
       for (const toggle of document.querySelectorAll(
         '[data-slot="aui_turn-work-summary"] [data-slot="disclosure-row-toggle"][aria-expanded="true"]'
       )) {
@@ -1003,6 +1252,17 @@ export default {
 
         toggle.setAttribute('data-bp-fold-closed', '')
         toggle.click()
+      }
+    }
+
+    /** Drop every transient fold mark (module teardown / fresh registration). */
+    const clearFoldClosedMarks = () => {
+      if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') {
+        return
+      }
+
+      for (const el of document.querySelectorAll('[data-bp-fold-closed]')) {
+        el.removeAttribute('data-bp-fold-closed')
       }
     }
 
@@ -1043,9 +1303,12 @@ export default {
         collapseOpenWorkFolds()
       }
 
-      const focusThread = focusedThread()
+      // Even when the focused chat is idle, another visible pane may be
+      // running: keep scanning here so its grip line is discovered/mounted.
+      const turnLive = $turn.get()
+      const focusThread = turnLive ? focusedThread() : null
 
-      if ($turn.get()) {
+      if (turnLive) {
         if (focusThread) {
           const focusState = paneStates.get(focusThread)
 
@@ -1060,13 +1323,14 @@ export default {
           ensureLine(target.anchor)
           paintText()
         }
-      } else {
+      } else if (line) {
         resetLine()
       }
 
-      // When the focused chat's own rich line is off, its pane falls back to
-      // the same DOM-derived line so a brief latch gap never reveals the rows.
-      paintOtherPanes($turn.get() ? focusThread : null)
+      // Only OTHER visible panes are scanned: the focused chat keeps the event-driven
+      // line, so while no turn is live its transcript pays no getClientRects/livePairIn
+      // queries here and any leftover pane state on it is dropped.
+      paintOtherPanes(turnLive ? focusThread : null)
 
       if (anyPaneLive()) {
         armTick()
@@ -1103,7 +1367,10 @@ export default {
     }
 
     const anyLineDetached = () => {
-      if (line && !isAttached(line.el)) {
+      // A line explicitly unmounted by resetLine()/stopTurn() is a stale
+      // reusable object, not a lost line: only a line that is expected to be
+      // mounted but left the document needs the same-microtask repair.
+      if (line && lineMounted && !isAttached(line.el)) {
         return true
       }
 
@@ -1133,13 +1400,26 @@ export default {
               return
             }
 
+            // A removed ancestor (a route unmounting mid-turn) takes the line's
+            // parent with it: the record target sits outside any chat selector,
+            // so the chat-mutation filter below would drop the batch and skip
+            // the promised same-microtask repair. The detached check is pure
+            // isConnected/parentNode reads — no selector queries — so it runs
+            // first and unrelated panels still pay nothing.
             if (anyLineDetached()) {
               paint()
 
               return
             }
 
-            if (addsAnchor(records)) {
+            if (!isChatMutationBatch(records)) {
+              return
+            }
+
+            const activeWatch =
+              $turn.get() || paneStates.size > 0 || Boolean(line && line.el && line.el.parentNode)
+
+            if (activeWatch && addsAnchor(records)) {
               paint()
 
               return
@@ -1448,22 +1728,22 @@ export default {
       pinUnscoped(event)
     })
     onLive('message.interim')
-    onLive('message.delta', () => setActivity(zh('生成回复', 'Writing the reply')))
+    onLive('message.delta', () => setActivity(translate('activity.writing')))
     onLive('thinking.delta', () => setActivity(''))
     onLive('reasoning.delta')
 
-    onWaiting('approval.request', zh('等待批准', 'Waiting for approval'))
-    onWaiting('clarify.request', zh('等待你的回复', 'Waiting for your answer'))
-    onWaiting('connection.request', zh('等待确认连接', 'Waiting for connection approval'))
-    onWaiting('secret.request', zh('等待填写凭据', 'Waiting for a credential'))
-    onWaiting('sudo.request', zh('等待确认权限', 'Waiting for approval'))
-    onWaiting('vault.code.request', zh('等待验证码', 'Waiting for a code'))
-    onWaiting('vault.save_login.request', zh('等待登录信息', 'Waiting for sign-in'))
-    onWaiting('vault.unlock.request', zh('等待解锁', 'Waiting to unlock'))
+    onWaiting('approval.request', translate('activity.waitingApproval'))
+    onWaiting('clarify.request', translate('activity.waitingReply'))
+    onWaiting('connection.request', translate('activity.waitingConnection'))
+    onWaiting('secret.request', translate('activity.waitingCredential'))
+    onWaiting('sudo.request', translate('activity.waitingPermission'))
+    onWaiting('vault.code.request', translate('activity.waitingCode'))
+    onWaiting('vault.save_login.request', translate('activity.waitingSignIn'))
+    onWaiting('vault.unlock.request', translate('activity.waitingUnlock'))
 
     onLive('status.update', event => {
       if (event.payload?.kind === 'compacting') {
-        setActivity(zh('整理上下文', 'Summarizing the thread'))
+        setActivity(translate('activity.summarizing'))
       }
     })
 
@@ -1544,6 +1824,11 @@ export default {
       ctx.onDispose(() => {
         disposed = true
 
+        if (i18nOwner === ctx) {
+          i18nOwner = null
+          i18nRef = null
+        }
+
         for (const off of unsubscribe) {
           off()
         }
@@ -1556,6 +1841,7 @@ export default {
         if (typeof document !== 'undefined') {
           document.removeEventListener('click', blockWorkFoldToggle, true)
         }
+        clearFoldClosedMarks()
         resetLine()
         for (const [thread, state] of [...paneStates]) {
           dropPaneState(thread, state)
@@ -1571,6 +1857,7 @@ export default {
     }
 
     // The plugin can be enabled mid-turn, and a session can already be busy.
+    clearFoldClosedMarks()
     collapseOpenWorkFolds()
     if (focusedLive()) {
       live()

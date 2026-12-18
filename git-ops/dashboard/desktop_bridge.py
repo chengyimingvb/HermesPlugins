@@ -20,6 +20,8 @@ import subprocess
 # outlives the request. On posix these names do not exist and the flags degrade to 0.
 DETACHED = (getattr(subprocess, "DETACHED_PROCESS", 0)
             | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+DEVNULL = getattr(subprocess, "DEVNULL", None)
 
 
 def tgit_exe() -> str:
@@ -236,30 +238,43 @@ def vswhere_exe() -> str | None:
     return None
 
 
+_DEVENV_CACHE: dict = {}
+
+
 def devenv_exe() -> str | None:
     """Visual Studio's IDE binary, or ``None`` so the caller opens VS Code instead.
 
     Several versions may be installed and any drive may hold them (``C:\\Program
     Files`` 2022 and ``D:\\Program Files`` 2026 here), so no path is guessed: vswhere's
     ``-latest`` names the newest instance that has the core editor, and its
-    ``installationPath`` is the only anchor needed.
+    ``installationPath`` is the only anchor needed. vswhere is a synchronous child process,
+    so the answer is memoised per vswhere path (including "nothing installed"); an exception
+    is not cached, since a transient failure can recover on the next call.
     """
     if os.name != "nt":
         return None  # Visual Studio ships for Windows only
     where = vswhere_exe()
+    if where in _DEVENV_CACHE:
+        return _DEVENV_CACHE[where]
     if not where:
+        _DEVENV_CACHE[where] = None
         return None
     try:
         proc = subprocess.run([where, "-latest", "-products", "*", "-property",
                                "installationPath"],
-                              capture_output=True, text=True, timeout=20)
+                              capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", timeout=20, stdin=DEVNULL,
+                              creationflags=NO_WINDOW)
     except (OSError, subprocess.SubprocessError):
-        return None  # a blocked or corrupt vswhere is no Visual Studio either
+        return None  # a blocked or corrupt vswhere is no Visual Studio either; not cached
     lines = (proc.stdout or "").strip().splitlines()
     if not lines:
+        _DEVENV_CACHE[where] = None
         return None  # no instance answers: an empty install, not a path
     candidate = os.path.join(lines[0].strip(), "Common7", "IDE", "devenv.exe")
-    return candidate if os.path.isfile(candidate) else None
+    found = candidate if os.path.isfile(candidate) else None
+    _DEVENV_CACHE[where] = found
+    return found
 
 
 def spawn_editor(exe: str, args: list[str], cwd: str, front: bool,

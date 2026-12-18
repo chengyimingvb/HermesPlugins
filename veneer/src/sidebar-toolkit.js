@@ -113,7 +113,7 @@ const STYLE_ID = 'sidebar-toolkit-css'
 const CSS = `.portal-sidebar [data-slot='agent-heading'] .portal-agent-outline {
   display: none;
 }
-.portal-sidebar [data-slot='agent-heading'][data-outline-visible]:has(.portal-agent-collapse[aria-expanded='true']) {
+.portal-sidebar [data-slot='agent-heading'][data-outline-visible]:has(.portal-agent-collapse[aria-expanded='true']):not(:has(.portal-agent-chat:focus-visible)) {
   outline-color: color-mix(in srgb, var(--portal-text-brand) 60%, transparent);
 }
 .portal-project-chats .portal-session-item[data-stk-hidden='true'],
@@ -198,6 +198,11 @@ const CSS = `.portal-sidebar [data-slot='agent-heading'] .portal-agent-outline {
   .portal-session-item[data-stk-live='true'] .portal-session-row [data-slot='session-status']::after {
     animation: none;
   }
+}
+/* Renderer animations paused (hidden window): stop the live spinner with
+   core's own pause hook (lib/renderer-loop-pause.ts). */
+:root[data-renderer-animations-paused] .portal-session-item[data-stk-live='true'] .portal-session-row [data-slot='session-status']::after {
+  animation: none !important;
 }`
 
 // ── i18n ─────────────────────────────────────────────────────────────────
@@ -248,6 +253,7 @@ const MESSAGES = {
 }
 
 let i18nRef = null
+let i18nOwner = null
 
 const FALLBACK_STRINGS = {
   more: n => `显示更多 (${n})`,
@@ -606,9 +612,12 @@ function applyClipEasing(effect, frames, prefs) {
   }
 }
 
-function retargetClipAnimations(sidebar, prefs) {
+/** Snapshot running clip animations BEFORE this sweep mutates the DOM. */
+function collectClipAnimations(sidebar) {
+  const motions = []
+
   if (typeof sidebar.querySelectorAll !== 'function') {
-    return
+    return motions
   }
 
   for (const clip of sidebar.querySelectorAll(CLIP_SELECTOR)) {
@@ -627,16 +636,28 @@ function retargetClipAnimations(sidebar, prefs) {
         continue
       }
 
-      const frames = effect.getKeyframes()
-      const next = retargetHeightFrames(frames, clip.scrollHeight)
-
-      if (next) {
-        effect.setKeyframes(next)
-      }
-
-      applyClipEasing(effect, frames, prefs)
+      motions.push({ clip, effect })
     }
   }
+
+  return motions
+}
+
+function retargetCollectedClips(motions, prefs) {
+  for (const { clip, effect } of motions) {
+    const frames = effect.getKeyframes()
+    const next = retargetHeightFrames(frames, clip.scrollHeight)
+
+    if (next) {
+      effect.setKeyframes(next)
+    }
+
+    applyClipEasing(effect, frames, prefs)
+  }
+}
+
+function retargetClipAnimations(sidebar, prefs) {
+  retargetCollectedClips(collectClipAnimations(sidebar), prefs)
 }
 
 // ── project expand / collapse animation ─────────────────────────────────
@@ -828,18 +849,37 @@ const turnLatch = {
 }
 
 /** Stored session id out of a row's `data-session-key` (`[connection, profile, id]`). */
+const STORED_ID_CACHE_MAX = 1000
+const storedIdCache = new Map()
+
 function storedIdFromKey(raw) {
   if (typeof raw !== 'string' || !raw) {
     return ''
   }
 
+  const cached = storedIdCache.get(raw)
+
+  if (cached !== undefined) {
+    return cached
+  }
+
+  let id = ''
+
   try {
     const parsed = JSON.parse(raw)
 
-    return Array.isArray(parsed) && typeof parsed[2] === 'string' ? parsed[2] : ''
+    id = Array.isArray(parsed) && typeof parsed[2] === 'string' ? parsed[2] : ''
   } catch (error) {
-    return ''
+    id = ''
   }
+
+  if (storedIdCache.size >= STORED_ID_CACHE_MAX) {
+    storedIdCache.clear()
+  }
+
+  storedIdCache.set(raw, id)
+
+  return id
 }
 
 function eventStoredId(event) {
@@ -1073,50 +1113,98 @@ function coreTurnSnapshot() {
   }
 }
 
-function unitStoredIds(unit) {
-  const ids = []
-  const own = unit.getAttribute('data-session-key')
+/** All per-row DOM facts a sweep needs, fetched with ONE query per row. */
+const UNIT_INFO_SELECTOR =
+  '[data-slot="session-status"], [data-session-key], [data-working="true"], [aria-current="page"], [data-provisional="true"], [data-slot="portal-project-draft-chat"], .portal-type-slot'
 
-  if (own) {
-    const id = storedIdFromKey(own)
-
-    if (id) {
-      ids.push(id)
-    }
-  }
-
-  for (const el of unit.querySelectorAll('[data-session-key]')) {
-    const id = storedIdFromKey(el.getAttribute('data-session-key'))
-
-    if (id) {
-      ids.push(id)
-    }
-  }
-
-  return ids
+function createSweepMemo() {
+  return { units: new Map(), core: null }
 }
 
-function unitLatchedLive(unit) {
-  const ids = unitStoredIds(unit)
+function unitInfo(unit, memo) {
+  const cache = memo && memo.units ? memo.units : null
 
-  if (ids.length === 0) {
-    return false
+  if (cache && cache.has(unit)) {
+    return cache.get(unit)
   }
 
-  const core = coreTurnSnapshot()
-
-  return ids.some(id => storedTurnLive(id, turnLatch, core))
-}
-
-function readUnit(unit) {
   const row = unitRow(unit)
-  let live =
-    row.hasAttribute('data-working') ||
-    unit.hasAttribute('data-working') ||
-    Boolean(unit.querySelector('[data-working="true"]'))
+  const marks = []
+  const ids = []
+  let working = false
+  let selected = false
+  let provisional = false
+  let typeSlot = null
+  const nodes = typeof unit.querySelectorAll === 'function' ? unit.querySelectorAll(UNIT_INFO_SELECTOR) : []
+
+  for (const node of nodes) {
+    const attr = name => (typeof node.getAttribute === 'function' ? node.getAttribute(name) : null)
+    const slot = attr('data-slot')
+
+    if (slot === 'session-status') {
+      marks.push(node)
+    }
+
+    if (slot === 'portal-project-draft-chat' || attr('data-provisional') === 'true') {
+      provisional = true
+    }
+
+    if (attr('data-working') === 'true') {
+      working = true
+    }
+
+    if (attr('aria-current') === 'page') {
+      selected = true
+    }
+
+    const key = attr('data-session-key')
+
+    if (key) {
+      const id = storedIdFromKey(key)
+
+      if (id) {
+        ids.push(id)
+      }
+    }
+
+    if (
+      !typeSlot &&
+      node.classList &&
+      typeof node.classList.contains === 'function' &&
+      node.classList.contains('portal-type-slot')
+    ) {
+      typeSlot = node
+    }
+  }
+
+  const ownKey = typeof unit.getAttribute === 'function' ? unit.getAttribute('data-session-key') : null
+
+  if (ownKey) {
+    const ownId = storedIdFromKey(ownKey)
+
+    if (ownId) {
+      ids.unshift(ownId)
+    }
+  }
+
+  const storedId = ownKey ? storedIdFromKey(ownKey) : ''
+  const coreState = marks.length ? marks[0].getAttribute('data-state') || '' : ''
+  const info = { row, marks, ids, storedId, coreState, working, selected, provisional, typeSlot }
+
+  if (cache) {
+    cache.set(unit, info)
+  }
+
+  return info
+}
+
+function readUnit(unit, memo) {
+  const info = unitInfo(unit, memo)
+  const row = info.row
+  let live = row.hasAttribute('data-working') || unit.hasAttribute('data-working') || info.working
 
   if (!live) {
-    for (const mark of unit.querySelectorAll('[data-slot="session-status"]')) {
+    for (const mark of info.marks) {
       if (LIVE_STATES.has(mark.getAttribute('data-state') || '')) {
         live = true
 
@@ -1125,14 +1213,16 @@ function readUnit(unit) {
     }
   }
 
-  if (!live && unitLatchedLive(unit)) {
-    live = true
+  if (!live && info.ids.length > 0) {
+    const core = (memo && (memo.core || (memo.core = coreTurnSnapshot()))) || coreTurnSnapshot()
+
+    if (info.ids.some(id => storedTurnLive(id, turnLatch, core))) {
+      live = true
+    }
   }
 
-  const selected = Boolean(unit.querySelector('[aria-current="page"]'))
-  const provisional =
-    row.hasAttribute('data-provisional') ||
-    Boolean(unit.querySelector('[data-provisional="true"], [data-slot="portal-project-draft-chat"]'))
+  const selected = info.selected
+  const provisional = row.hasAttribute('data-provisional') || info.provisional
 
   return { live, provisional, selected }
 }
@@ -1141,20 +1231,20 @@ function readUnit(unit) {
  * Paint (or clear) the plugin's running effect on every row: only where core's
  * own mark is NOT a running state, so core's real status always wins.
  */
-function sweepLiveMarks(sidebar) {
+function sweepLiveMarks(sidebar, memo) {
   if (typeof sidebar.querySelectorAll !== 'function') {
     return
   }
 
-  const core = coreTurnSnapshot()
+  const core = (memo && (memo.core || (memo.core = coreTurnSnapshot()))) || coreTurnSnapshot()
 
   const label = translate('working')
 
   for (const item of sidebar.querySelectorAll('.portal-session-item')) {
-    const mark = item.querySelector('[data-slot="session-status"]')
-    const coreState = mark ? mark.getAttribute('data-state') || '' : ''
+    const info = unitInfo(item, memo)
+    const coreState = info.coreState
     const coreLive = LIVE_STATES.has(coreState)
-    const id = storedIdFromKey(item.getAttribute('data-session-key') || '')
+    const id = info.storedId
     const want = !coreLive && Boolean(id && storedTurnLive(id, turnLatch, core))
 
     if (want) {
@@ -1165,7 +1255,7 @@ function sweepLiveMarks(sidebar) {
       item.removeAttribute(LIVE_ATTR)
     }
 
-    const slot = item.querySelector('.portal-type-slot')
+    const slot = info.typeSlot
 
     if (!slot) {
       continue
@@ -1323,7 +1413,7 @@ function clearProject(chats) {
   }
 }
 
-function sweepProject(chats, prefs, blocked) {
+function sweepProject(chats, prefs, blocked, memo) {
   const list = chats.querySelector('.portal-session-list')
 
   if (!list || blocked || list.querySelector('[data-slot="windowed-rows"]')) {
@@ -1342,7 +1432,7 @@ function sweepProject(chats, prefs, blocked) {
 
   const key = projectKey(chats)
   const expanded = expandedProjects.has(key)
-  const plan = planProjectRows(units.map(readUnit), prefs.limit)
+  const plan = planProjectRows(units.map(unit => readUnit(unit, memo)), prefs.limit)
 
   if (expanded && plan.hiddenCount === 0) {
     expandedProjects.delete(key)
@@ -1383,9 +1473,13 @@ function sweep() {
 
   for (const sidebar of document.querySelectorAll('.portal-sidebar')) {
     const blocked = searchActive(sidebar)
+    const memo = createSweepMemo()
+    // Snapshot running clip tweens before any DOM write dirties layout; the
+    // retarget pass below reuses these effects (no post-write getAnimations()).
+    const clipMotions = collectClipAnimations(sidebar)
 
     for (const chats of sidebar.querySelectorAll('.portal-project-chats')) {
-      sweepProject(chats, prefs, blocked)
+      sweepProject(chats, prefs, blocked, memo)
 
       if (knownProjectChats.has(chats)) {
         continue
@@ -1417,9 +1511,9 @@ function sweep() {
       }
     }
 
-    sweepLiveMarks(sidebar)
+    sweepLiveMarks(sidebar, memo)
     sweepAgentArcs(sidebar, prefs)
-    retargetClipAnimations(sidebar, prefs)
+    retargetCollectedClips(clipMotions, prefs)
   }
 
   for (const key of [...projectOpenStates.keys()]) {
@@ -1588,6 +1682,7 @@ export default {
 
     if (ctx.i18n) {
       i18nRef = ctx.i18n
+      i18nOwner = ctx
     }
 
     $prefs.set(readPrefs())
@@ -1853,6 +1948,11 @@ export default {
 
         if (ctxRef === ctx) {
           ctxRef = null
+        }
+
+        if (i18nOwner === ctx) {
+          i18nOwner = null
+          i18nRef = null
         }
 
         unsubscribe()

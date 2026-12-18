@@ -50,13 +50,16 @@ def _gitops_hot():
         logger.warning("git-ops: gitops.py not reloadable yet (%s); keeping the loaded module", exc)
         return gitops
     keep = {name: getattr(gitops, name) for name in _GITOPS_STATE if hasattr(gitops, name)}
+    reloaded = False
     try:
         importlib.reload(gitops)
+        reloaded = True
     except Exception as exc:  # noqa: BLE001 - an import-time error must not disable the tools
         logger.warning("git-ops: gitops.py reload failed (%s); keeping the loaded module", exc)
     for name, value in keep.items():
         setattr(gitops, name, value)
-    logger.info("git-ops: reloaded gitops.py")
+    if reloaded:
+        logger.info("git-ops: reloaded gitops.py")
     return gitops
 
 # ── change notifications ─────────────────────────────────────────────────
