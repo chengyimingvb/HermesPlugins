@@ -54,11 +54,15 @@
  *    the turn is still running (a lost busy claim, a reconnect downgrade or an
  *    id the dot map cannot match). The plugin latches every turn opened by a
  *    gateway event (or core's busy flag) and closes it only when the turn
- *    completes (`message.complete`), the session is reclaimed or the gateway
- *    re-readies. For a row that latch knows is live while the row's own mark is
- *    not, the sweep stamps `data-stk-live` on the row and a CSS rule paints the
- *    running spinner and "处理中" label in core's tokens; core's own running
- *    state is never overwritten and takes over again the moment it reports it.
+ *    completes (`message.complete`), the session is reclaimed, the gateway
+ *    re-readies, or it has been quiet for IDLE_CLOSE_MS while core does not
+ *    claim that runtime busy (the idle fallback for a close frame that never
+ *    arrived). Replayed frames (reconnect catch-up) may close but never open a
+ *    latch: they are history, and opening on one painted an ended conversation
+ *    as running. For a row that latch knows is live while the row's own mark
+ *    is not, the sweep stamps `data-stk-live` on the row and a CSS rule paints
+ *    the running spinner and "处理中" label in core's tokens; core's own
+ *    running state is never overwritten and takes over the moment it reports it.
  *    `session.info` `running: false` is deliberately NOT a close signal — a
  *    false report mid-turn is the case this exists for; it still keeps core's
  *    busy flag authoritative while true.
@@ -150,6 +154,7 @@ const CSS = `.portal-sidebar [data-slot='agent-heading'] .portal-agent-outline {
 .portal-session-item[data-stk-live='true'] .portal-session-row [data-slot='session-status']::after {
   content: '';
   display: block;
+  flex: none;
   box-sizing: border-box;
   width: 0.6875rem;
   height: 0.6875rem;
@@ -495,6 +500,19 @@ const expandedProjects = new Set()
 const CLIP_SELECTOR = '.portal-agent-body-clip, .portal-machine-agents-clip'
 let ctxRef = null
 
+/** Run `fn` after `ms` on the plugin host's timer when it has one. */
+function scopedTimeout(fn, ms) {
+  const owner = ctxRef
+
+  if (owner && typeof owner.setTimeout === 'function') {
+    return owner.setTimeout(fn, ms)
+  }
+
+  const id = setTimeout(fn, ms)
+
+  return () => clearTimeout(id)
+}
+
 /**
  * Core's expand tween is computed in `PortalDisclosure`'s layout effect — before
  * this plugin's observer microtask has folded the freshly mounted rows — so its
@@ -740,10 +758,14 @@ function unitRow(unit) {
 // ── live-turn latch (gateway events) ─────────────────────────────────────
 // Core's sidebar status can fall back to idle/unread while a turn is still
 // running (a lost busy claim, a reconnect downgrade, an id the dot map could
-// not match). The latch holds the turn open from its first live signal until
-// `message.complete`, `session.reclaimed` or `gateway.ready`; `session.info`
+// not match). The latch holds the turn open from its first LIVE signal until
+// `message.complete`, `session.reclaimed`, `gateway.ready`, or IDLE_CLOSE_MS of
+// quiet while core does not mark that runtime busy. `session.info`
 // `running: false` is deliberately NOT a close signal (a false report mid-turn
-// is exactly the case here), while `running: true` opens the latch.
+// is exactly the case here), while `running: true` opens the latch. Replayed
+// frames (reconnect catch-up, stream rewind) are history: they close but never
+// open a latch, or an ended conversation painted 处理中 when the viewer
+// re-attached to it.
 
 const LIVE_ATTR = 'data-stk-live'
 const LIVE_LABEL_ATTR = 'data-stk-live-label'
@@ -757,7 +779,20 @@ const TURN_ACTIVITY_EVENTS = [
   'sudo.request', 'vault.code.request', 'vault.save_login.request', 'vault.unlock.request'
 ]
 
-const turnLatch = { liveRuntime: new Set(), storedByRuntime: new Map() }
+/**
+ * Quiet window after which a latched runtime closes when core does not claim
+ * it busy. Core's own silence watchdog uses the same 5 minutes; a live turn
+ * that goes quiet (a long tool emits nothing between tool.start and
+ * tool.complete) still has core's busy flag, so it is spared and the window
+ * restarts instead of the row dropping its spinner mid-work.
+ */
+const IDLE_CLOSE_MS = 5 * 60 * 1000
+
+const turnLatch = {
+  /** Runtime session id → time of its last live frame; a key is a latched turn. */
+  live: new Map(),
+  storedByRuntime: new Map()
+}
 
 /** Stored session id out of a row's `data-session-key` (`[connection, profile, id]`). */
 function storedIdFromKey(raw) {
@@ -791,17 +826,17 @@ function eventStoredId(event) {
 }
 
 /** Apply one gateway event to a latch; true when it changed (the caller repaints). */
-function applyTurnEvent(event, latch) {
+function applyTurnEvent(event, latch, now = Date.now()) {
   if (!event || typeof event.type !== 'string') {
     return false
   }
 
   if (event.type === 'gateway.ready') {
-    if (latch.liveRuntime.size === 0) {
+    if (latch.live.size === 0) {
       return false
     }
 
-    latch.liveRuntime.clear()
+    latch.live.clear()
 
     return true
   }
@@ -820,31 +855,82 @@ function applyTurnEvent(event, latch) {
     changed = true
   }
 
-  if (TURN_ACTIVITY_EVENTS.includes(event.type)) {
-    if (!latch.liveRuntime.has(runtime)) {
-      latch.liveRuntime.add(runtime)
-      changed = true
-    }
-
-    return changed
-  }
-
   if (event.type === 'message.complete' || event.type === 'session.reclaimed') {
-    if (latch.liveRuntime.delete(runtime)) {
+    // A replayed close still closes: closing is safe (core's busy flag takes
+    // over) and this is how a close missed while the socket was down lands.
+    if (latch.live.delete(runtime)) {
       changed = true
     }
 
     return changed
   }
 
-  if (event.type === 'session.info' && event.payload && event.payload.running === true) {
-    if (!latch.liveRuntime.has(runtime)) {
-      latch.liveRuntime.add(runtime)
-      changed = true
+  const activity = TURN_ACTIVITY_EVENTS.includes(event.type)
+  const running = event.type === 'session.info' && event.payload && event.payload.running === true
+
+  if (!activity && !running) {
+    return changed
+  }
+
+  // Replayed frames are history this viewer did not see live (reconnect
+  // catch-up, rewind): they must never open a latch on an ended conversation.
+  if (event.replayed) {
+    return changed
+  }
+
+  if (!latch.live.has(runtime)) {
+    changed = true
+  }
+
+  latch.live.set(runtime, now)
+
+  return changed
+}
+
+/** When a turn latched at `at` goes idle; the idle-close window's ONE rule. */
+const idleDeadline = at => at + IDLE_CLOSE_MS
+
+/**
+ * Close latches quiet for IDLE_CLOSE_MS that core does not claim busy: the
+ * fallback for a turn whose close frame never arrived (a lost `message.complete`
+ * on a socket that never reconnected). A runtime core still reports busy is
+ * spared and its window restarts, so a long silent tool keeps its spinner.
+ */
+function expireIdleTurns(latch, core, now = Date.now()) {
+  let changed = false
+  const busy = core && core.busyByRuntime
+
+  for (const [runtime, at] of [...latch.live]) {
+    if (now < idleDeadline(at)) {
+      continue
     }
+
+    if (busy && typeof busy === 'object' && busy[runtime]) {
+      latch.live.set(runtime, now)
+
+      continue
+    }
+
+    latch.live.delete(runtime)
+    changed = true
   }
 
   return changed
+}
+
+/** Nearest idle-close deadline among the latched turns (0 when none). */
+function nextIdleDeadline(latch) {
+  let next = 0
+
+  for (const at of latch.live.values()) {
+    const deadline = idleDeadline(at)
+
+    if (at > 0 && (next === 0 || deadline < next)) {
+      next = deadline
+    }
+  }
+
+  return next
 }
 
 /**
@@ -862,7 +948,7 @@ function storedTurnLive(storedId, latch, core) {
     return true
   }
 
-  for (const runtime of latch.liveRuntime) {
+  for (const runtime of latch.live.keys()) {
     if (runtime === storedId || latch.storedByRuntime.get(runtime) === storedId) {
       return true
     }
@@ -977,6 +1063,7 @@ function sweepLiveMarks(sidebar) {
   }
 
   const core = coreTurnSnapshot()
+
   const label = translate('working')
 
   for (const item of sidebar.querySelectorAll('.portal-session-item')) {
@@ -1199,6 +1286,12 @@ function sweep() {
     return
   }
 
+  // Expire quiet latches here, not inside the per-sidebar paint: the
+  // recheck timer armed at the end of this sweep must always find a due
+  // deadline consumed, or it re-arms at 0 ms and spins (no sidebar is
+  // mounted in some shells).
+  expireIdleTurns(turnLatch, coreTurnSnapshot())
+
   const prefs = $prefs.get()
 
   for (const sidebar of document.querySelectorAll('.portal-sidebar')) {
@@ -1240,6 +1333,51 @@ function sweep() {
     sweepAgentArcs(sidebar, prefs)
     retargetClipAnimations(sidebar, prefs)
   }
+
+  armIdleRecheck()
+}
+
+// Idle close: the latch otherwise only closes on an event, so a turn whose
+// close frame never arrived would paint 处理中 until the next reconnect. One
+// timer wakes the sweep at the nearest deadline, where expireIdleTurns drops
+// a quiet runtime core does not claim busy.
+let idleRecheck = null
+let idleRecheckDue = 0
+
+function cancelIdleRecheck() {
+  if (idleRecheck) {
+    idleRecheck()
+    idleRecheck = null
+  }
+
+  idleRecheckDue = 0
+}
+
+function armIdleRecheck() {
+  const next = nextIdleDeadline(turnLatch)
+
+  // Every sweep calls this: leave the armed timer alone while the nearest
+  // deadline has not moved, instead of cancelling and re-arming it on every
+  // throttled sidebar mutation.
+  if (idleRecheck && next === idleRecheckDue) {
+    return
+  }
+
+  cancelIdleRecheck()
+
+  if (next === 0) {
+    return
+  }
+
+  idleRecheckDue = next
+
+  // The floor keeps a deadline that was somehow missed from re-arming at 0 ms;
+  // the sweep it wakes expires the latch before re-arming.
+  idleRecheck = scopedTimeout(() => {
+    idleRecheck = null
+    idleRecheckDue = 0
+    sweep()
+  }, Math.max(1000, next - Date.now()))
 }
 
 /**
@@ -1375,18 +1513,6 @@ export default {
     }
 
     style.textContent = CSS
-
-    const scopedTimeout = (fn, ms) => {
-      const owner = ctxRef
-
-      if (owner && typeof owner.setTimeout === 'function') {
-        return owner.setTimeout(fn, ms)
-      }
-
-      const id = setTimeout(fn, ms)
-
-      return () => clearTimeout(id)
-    }
 
     // Chats already on screen must not replay their entrance tween on load or
     // hot reload; only nodes first seen by a later sweep animate. Seeded
@@ -1658,8 +1784,9 @@ export default {
           el.remove()
         }
 
-        turnLatch.liveRuntime.clear()
+        turnLatch.live.clear()
         turnLatch.storedByRuntime.clear()
+        cancelIdleRecheck()
 
         for (const entry of [...projectMotions]) {
           try {

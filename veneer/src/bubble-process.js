@@ -1,20 +1,25 @@
 /**
- * Bubble process — collapse the running turn's process under the assistant
- * bubble into ONE live line.
+ * Bubble process — keep the agent's intermediate process out of the transcript.
  *
  * While the agent works, the transcript shows every thought and tool call as
- * its own row under the bubble. This plugin hides the live turn's rows and
- * mounts a single status row inside the live bubble: a steady square, the
- * latest activity label (from gateway events) and a per-turn timer. Once the
- * turn settles the core folds the work into its own "Worked for Xs" line, the
- * plugin's line goes away, and settled history keeps its normal unfold.
+ * its own row under the bubble. This plugin hides those rows for the WHOLE
+ * transcript, not only the running turn: core folds a settled turn away only
+ * inside its response section, and a history window that starts mid-turn
+ * renders its leading message with no fold at all, so a live-scoped rule
+ * flashes the rows whenever the reader pages back. It also mounts one NEUTRAL
+ * status row inside the live bubble: a steady square, a generic label
+ * (处理中 / Writing the reply / a wait state — never a tool name, command or
+ * preview text) and timers. Once the turn settles core folds the work into its
+ * own "Worked for Xs" line; that line stays as a read-only time readout (its
+ * handle is removed and the fold is kept shut), so no process row ever shows.
  *
  * Placement: a plugin-owned DOM node appended inside the live turn's last
  * `[data-slot="aui_assistant-message-content"]` (falling back to the turn pair
- * before any assistant message mounts). The live turn pair is tagged
- * `data-bp-live`; the injected stylesheet hides tool rows and core's own
- * under-bubble activity rows only INSIDE that tag, so history and other chats
- * are untouched.
+ * before any assistant message mounts) of the focused thread. A prompt sent
+ * while a turn is running mounts a fresh pair that holds only its user bubble,
+ * so the live pair is the newest one holding assistant markup — never blindly
+ * the newest pair — and the status line stays on the running turn until the
+ * new reply mounts its own content.
  *
  * Why DOM and not a slot: the SDK exposes no seam under the bubble
  * (`transcript.directives` needs the model to emit `::name{…}`), and core's
@@ -49,11 +54,12 @@ const zh = (zhText, enText) => (isChinese() ? zhText : enText)
 
 // Resolved per render/write, not at module scope: the app can switch locale
 // live, and a module-level DOM read breaks any non-browser loader (the harness).
-const label = () => zh('思考中', 'Thinking')
+const label = () => zh('处理中', 'Working')
 
 /**
- * What the turn is doing RIGHT NOW, derived from gateway events. '' means "no
- * specific activity" and the line falls back to 思考中.
+ * What the turn is doing RIGHT NOW, derived from gateway events. Only neutral
+ * states are ever written here ('' falls back to 处理中): a tool name, command,
+ * path or preview is process detail this plugin exists to keep off screen.
  */
 const $activity = atom('')
 
@@ -69,9 +75,6 @@ const $step = atom(0)
 
 /** Start time of the tool call running now (0 when none is narrating). */
 const $stepSince = atom(0)
-
-/** Progress detail of the running tool (`42%` / a progress message). */
-const $progress = atom('')
 
 // ── preferences (ctx.storage) ────────────────────────────────────────────
 // Edited on the Veneer settings page, persisted per profile. Read
@@ -154,14 +157,14 @@ const prefs = () => $prefs.get()
 /** Debounce for the repaint when the transcript mutates mid-turn. */
 const REPAINT_MS = 200
 
-/** Attribute on the live turn pair; scopes every hide rule to the running turn. */
-const LIVE_ATTR = 'bp-live'
-
 /** Attribute on the plugin-owned line node (CSS hook / diagnostics / tests). */
 const LINE_ATTR = 'bubble-process-line'
 
 /** Element id of the injected stylesheet. */
 const STYLE_ID = 'bubble-process-css'
+
+/** The transcript column — the one scope every transcript hide rule uses. */
+const THREAD_SLOT = '[data-slot="thread"]'
 
 /**
  * The line's own look, aligned with core's scaffold rows and, under the Portal
@@ -214,19 +217,14 @@ const lineCss = p => {
   '  color: var(--conversation-scaffold-meta, var(--ui-text-tertiary));\n' +
   '}\n' +
   `[data-${LINE_ATTR}] [data-bp-meta],\n` +
-  `[data-${LINE_ATTR}] [data-bp-steptimer],\n` +
-  `[data-${LINE_ATTR}] [data-bp-progress] {\n` +
+  `[data-${LINE_ATTR}] [data-bp-steptimer] {\n` +
   '  flex: 0 0 auto;\n' +
   '  font-size: calc(0.625rem * var(--conversation-meta-scale, 1));\n' +
   '  font-variant-numeric: tabular-nums;\n' +
   '  color: var(--conversation-scaffold-meta, var(--ui-text-tertiary));\n' +
   '}\n' +
-  `[data-${LINE_ATTR}] [data-bp-progress] {\n` +
-  '  color: var(--conversation-scaffold-text, var(--ui-text-secondary));\n' +
-  '}\n' +
   `[data-${LINE_ATTR}] [data-bp-meta]:empty,\n` +
-  `[data-${LINE_ATTR}] [data-bp-steptimer]:empty,\n` +
-  `[data-${LINE_ATTR}] [data-bp-progress]:empty {\n` +
+  `[data-${LINE_ATTR}] [data-bp-steptimer]:empty {\n` +
   '  display: none;\n' +
   '}\n' +
   '@keyframes bubble-process-spin { to { transform: rotate(360deg); } }\n' +
@@ -263,7 +261,7 @@ const lineCss = p => {
   '  font-size: var(--portal-type-meta-size, 0.75rem);\n' +
   '  color: var(--portal-text-brand, var(--ui-accent));\n' +
   '}\n' +
-  `:root[data-shell="portal"] [data-${LINE_ATTR}] :is([data-bp-meta], [data-bp-steptimer], [data-bp-progress]) {\n` +
+  `:root[data-shell="portal"] [data-${LINE_ATTR}] :is([data-bp-meta], [data-bp-steptimer]) {\n` +
   '  font-family: var(--portal-font-signal, inherit);\n' +
   '  font-size: var(--portal-type-meta-size, 0.75rem);\n' +
   '}\n' +
@@ -281,102 +279,42 @@ const lineCss = p => {
 const buildCss = p => {
   let css = ''
 
-  // Live turn only: settled turns fold on their own and history can still be
-  // unfolded row by row, so neither is touched. Approval cards and the
-  // changed-files card are other slots and stay.
+  // Scoped to the transcript column, not to the running turn: a settled turn
+  // folds its rows only inside a response section, and a history window whose
+  // first message lands mid-turn renders them with no fold at all (the rows
+  // flash while paging back). The `[data-slot="thread"]` scope keeps other
+  // surfaces that reuse the tool-block slot (the agents fleet view) intact;
+  // approval / clarify / artifact cards are other slots and stay.
   if (p.toolRows) {
-    css += `[data-${LIVE_ATTR}] [data-slot="tool-block"] { display: none !important; }\n`
-    // Thinking headers/body are the same kind of process row under the bubble
-    // (core's "思考了 1 秒" line). The plugin's line already narrates 思考中.
-    css +=
-      `[data-${LIVE_ATTR}] [data-slot="aui_thinking-disclosure"],\n` +
-      `[data-${LIVE_ATTR}] [data-slot="aui_thinking-snippet"] { display: none !important; }\n`
+    css += `${THREAD_SLOT} [data-slot="tool-block"] { display: none !important; }\n`
   }
 
   // Core's under-bubble status row and the pre-first-token loading row are the
-  // second narrator of the same wait; the plugin's line replaces them. Scoped
-  // to the live turn pair so no other chat loses its rows.
+  // second narrator of the same wait; the plugin's line replaces them.
   if (p.coreRow) {
     css +=
-      `[data-${LIVE_ATTR}] [data-slot="aui_turn-activity"],\n` +
-      `[data-${LIVE_ATTR}] [data-slot="aui_response-loading"] { display: none !important; }\n`
+      `${THREAD_SLOT} [data-slot="aui_turn-activity"],\n` +
+      `${THREAD_SLOT} [data-slot="aui_response-loading"] { display: none !important; }\n`
   }
 
-  // A settled turn folds into one "Worked for 12s" line. Keep its time readout
-  // visible, but drop the handle: the line is read-only so the process never
-  // unfolds (blockWorkFoldToggle also swallows a keyboard activation).
+  // Reasoning rows never show, at any time, whatever the prefs say.
   css +=
-    `[data-slot="aui_turn-work-summary"] { pointer-events: none; cursor: default; }\n` +
-    `[data-slot="aui_turn-work-summary"] [data-slot="disclosure-row-toggle"] > span:last-child { display: none !important; }\n`
+    `${THREAD_SLOT} [data-slot="aui_thinking-disclosure"],\n` +
+    `${THREAD_SLOT} [data-slot="aui_thinking-snippet"] { display: none !important; }\n`
+
+  // A settled turn folds into one "Worked for Xs" line. Keep its time readout
+  // visible, but drop the handle: the line is read-only and blockWorkFoldToggle
+  // swallows a keyboard activation, so the process never unfolds. Scoped like
+  // the hides above, so no other surface loses its own fold.
+  css +=
+    `${THREAD_SLOT} [data-slot="aui_turn-work-summary"] { pointer-events: none; cursor: default; }\n` +
+    `${THREAD_SLOT} [data-slot="aui_turn-work-summary"] [data-slot="disclosure-row-toggle"] > span:last-child { display: none !important; }\n`
 
   return css + lineCss(p)
 }
 
 /** The SDK re-exports nanostores' own `atom`, whose `set` skips an identical value. */
 const setActivityAtom = next => $activity.set(next)
-
-/** Last path segment of the tool's target, for "Editing plugin.js". */
-const baseName = path => {
-  if (typeof path !== 'string' || !path) {
-    return ''
-  }
-
-  const parts = path.split(/[\\/]/).filter(Boolean)
-  return parts[parts.length - 1] || ''
-}
-
-/** One-line clip for concrete detail (command, query, pattern, preview). */
-const clip = (text, max = 44) => {
-  if (typeof text !== 'string') {
-    return ''
-  }
-
-  const flat = text.replace(/\s+/g, ' ').trim()
-
-  return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat
-}
-
-/** Verb + target per tool family. Unknown tools keep their raw name. */
-const describeTool = payload => {
-  const name = String(payload?.name || '')
-  const args = payload?.args || {}
-  const file = baseName(args.path || args.file_path || args.filename || payload?.preview || '')
-  const detail = text => {
-    const part = clip(text)
-
-    return part ? ` · ${part}` : ''
-  }
-
-  switch (name) {
-    case 'patch':
-    case 'edit_file':
-    case 'write_file':
-    case 'multi_edit':
-      return file ? zh(`编辑 ${file}`, `Editing ${file}`) : zh('编辑文件', 'Editing files')
-    case 'read_file':
-    case 'read_multiple_files':
-      return file ? zh(`读取 ${file}`, `Reading ${file}`) : zh('读取文件', 'Reading files')
-    case 'terminal':
-      return zh(`执行命令${detail(args.command || payload?.preview)}`, `Running a command${detail(args.command || payload?.preview)}`)
-    case 'search_files':
-    case 'grep':
-    case 'glob':
-      return zh(`搜索代码${detail(args.pattern || args.query)}`, `Searching the code${detail(args.pattern || args.query)}`)
-    case 'web_search':
-      return zh(`查阅资料${detail(args.query)}`, `Looking things up${detail(args.query)}`)
-    case 'web_extract':
-      return zh(`读取网页${detail(args.url || args.urls)}`, `Reading a page${detail(args.url || args.urls)}`)
-    case 'todo':
-    case 'todo_list':
-      return zh('整理待办', 'Updating the todo list')
-    case 'delegate_task':
-      return zh(`分派子任务${detail(args.description || args.goal)}`, `Delegating work${detail(args.description || args.goal)}`)
-    case 'browser_exec':
-      return zh(`操作浏览器${detail(payload?.preview)}`, `Driving the browser${detail(payload?.preview)}`)
-    default:
-      return name ? zh(`调用 ${name}${detail(payload?.preview)}`, `Running ${name}${detail(payload?.preview)}`) : ''
-  }
-}
 
 /** Portal (new UI) live glyph: the same arc spinner core's wait row draws. */
 function makeSpinGlyph() {
@@ -442,16 +380,13 @@ function makeLine() {
   stepTimerEl.setAttribute('data-bp-steptimer', '')
   stepTimerEl.setAttribute('aria-hidden', 'true')
 
-  const progressEl = document.createElement('span')
-  progressEl.setAttribute('data-bp-progress', '')
-
   const timerEl = document.createElement('span')
   timerEl.setAttribute('data-bp-timer', '')
   timerEl.setAttribute('aria-hidden', 'true')
 
-  el.append(glyphCell, labelEl, stepEl, stepTimerEl, progressEl, timerEl)
+  el.append(glyphCell, labelEl, stepEl, stepTimerEl, timerEl)
 
-  return { el, label: labelEl, step: stepEl, stepTimer: stepTimerEl, progress: progressEl, timer: timerEl }
+  return { el, label: labelEl, step: stepEl, stepTimer: stepTimerEl, timer: timerEl }
 }
 
 function turnSeconds(since) {
@@ -512,7 +447,7 @@ function SettingsPage() {
           'Saved per profile and applied immediately; Reset restores the defaults.'
         )
       }),
-      checkbox('toolRows', zh('隐藏运行中的工具行', 'Hide the live turn\'s tool rows')),
+      checkbox('toolRows', zh('隐藏工具调用行', 'Hide tool call rows')),
       checkbox('coreRow', zh('隐藏核心的气泡下状态行', 'Hide core\'s activity row under the bubble')),
       number(
         'lineHeightPx',
@@ -558,7 +493,7 @@ function SettingsPage() {
 export default {
   id: ID,
   name: 'Bubble process',
-  description: 'Collapses the running turn into one live status line under the assistant bubble (action, step, timers, progress) and hides its tool and thinking rows — knobs on the Veneer settings page.',
+  description: 'Hides tool + reasoning rows across the transcript and mounts one neutral status line (timers only) under the live bubble; the settled work line stays a read-only time readout.',
   settings: SettingsPage,
   register(ctx) {
     store = ctx.storage
@@ -568,7 +503,6 @@ export default {
     let unsubscribePrefs = null
     let disposed = false
     let line = null
-    let liveMarked = null
     let tickArmed = false
     let repaintPending = false
     let turnStartedAt = 0
@@ -606,15 +540,6 @@ export default {
       paintText()
     }
 
-    const setProgress = next => {
-      if ($progress.get() === next) {
-        return
-      }
-
-      $progress.set(next)
-      paintText()
-    }
-
     const setText = (el, text) => {
       if (el.textContent !== text) {
         el.textContent = text
@@ -637,10 +562,7 @@ export default {
       const stepSeconds = since ? turnSeconds(since) : 0
       setText(line.stepTimer, since ? zh(`本步 ${stepSeconds}s`, `${stepSeconds}s step`) : '')
 
-      const progress = $progress.get()
-      setText(line.progress, progress)
-
-      const aria = [text, stepText, progress].filter(Boolean).join(' · ')
+      const aria = [text, stepText].filter(Boolean).join(' · ')
 
       if (line.el.getAttribute('aria-label') !== aria) {
         line.el.setAttribute('aria-label', aria)
@@ -652,26 +574,6 @@ export default {
     const resetLine = () => {
       if (line?.el.parentNode) {
         line.el.parentNode.removeChild(line.el)
-      }
-    }
-
-    /** Only the rich (focused-chat) line's mark: other panes keep their own. */
-    const clearLive = () => {
-      if (liveMarked) {
-        liveMarked.removeAttribute(`data-${LIVE_ATTR}`)
-        liveMarked = null
-      }
-    }
-
-    const clearAllLive = () => {
-      clearLive()
-
-      if (typeof document === 'undefined') {
-        return
-      }
-
-      for (const el of document.querySelectorAll(`[data-${LIVE_ATTR}]`)) {
-        el.removeAttribute(`data-${LIVE_ATTR}`)
       }
     }
 
@@ -690,7 +592,7 @@ export default {
           (tileAnchor && surfaces.find(s => s.getAttribute('data-session-anchor') === tileAnchor)) ||
           surfaces.find(s => s.getAttribute('data-session-anchor') === 'workspace') ||
           surfaces.find(s => !s.hasAttribute('data-chat-unfocused'))
-        const candidate = surface?.querySelector('[data-slot="thread"]') || null
+        const candidate = surface?.querySelector(THREAD_SLOT) || null
 
         if (candidate && candidate.getClientRects().length > 0) {
           return candidate
@@ -699,7 +601,7 @@ export default {
 
       let thread = null
 
-      for (const candidate of document.querySelectorAll('[data-slot="thread"]')) {
+      for (const candidate of document.querySelectorAll(THREAD_SLOT)) {
         if (candidate.getClientRects().length === 0) {
           continue
         }
@@ -750,7 +652,65 @@ export default {
       return contents[contents.length - 1] || pair
     }
 
-    /** The focused thread's newest turn pair + line anchor. */
+    /** Marks that make a pair busy on their own; an activity row counts too,
+     *  unless it is core's sr-only mirror. One query covers all of them. */
+    const BUSY_MARK_SELECTOR =
+      '[data-message-streaming="true"], [data-slot="aui_response-loading"], [data-slot="tool-progress"]'
+
+    /** Does this pair show live work from its own DOM? Streaming is only one
+     *  sign: between model outputs a tool runs or an approval waits with no
+     *  streaming attribute, and the running turn is still the one to anchor. */
+    const pairIsBusy = pair => {
+      const mark = pair.querySelector(`${BUSY_MARK_SELECTOR}, [data-slot="aui_turn-activity"]`)
+
+      if (!mark) {
+        return false
+      }
+
+      if (!String(mark.className || '').includes('sr-only')) {
+        return true
+      }
+
+      // The first match was core's screen-reader mirror: another mark decides.
+      return Boolean(pair.querySelector(BUSY_MARK_SELECTOR))
+    }
+
+    /**
+     * The pair a live turn's work is in: the newest pair that holds assistant
+     * markup. A prompt sent while a turn is still running mounts a fresh pair
+     * carrying only its user bubble — the running turn is one pair back, and
+     * resolving to the empty pair would move the status line off it. With no
+     * assistant bubble mounted yet (a fresh turn) the newest pair is the turn.
+     * The scan stops at the newest pair that holds assistant markup: an answer
+     * older than the one on screen cannot belong to a running turn, so a stale
+     * marker on it never pulls the line off the new prompt.
+     */
+    const livePairIn = thread => {
+      const pairs = thread.querySelectorAll('[data-slot="aui_turn-pair"]')
+      const last = pairs[pairs.length - 1]
+
+      if (!last) {
+        return null
+      }
+
+      if (last.querySelector('[data-slot="aui_assistant-message-content"]')) {
+        return last
+      }
+
+      for (let i = pairs.length - 2; i >= 0; i--) {
+        if (pairIsBusy(pairs[i])) {
+          return pairs[i]
+        }
+
+        if (pairs[i].querySelector('[data-slot="aui_assistant-message-content"]')) {
+          break
+        }
+      }
+
+      return last
+    }
+
+    /** The focused thread's live turn pair + line anchor. */
     const resolveLive = (thread = null) => {
       if (typeof document === 'undefined') {
         return null
@@ -762,29 +722,13 @@ export default {
         return null
       }
 
-      const pairs = target.querySelectorAll('[data-slot="aui_turn-pair"]')
-      const pair = pairs[pairs.length - 1]
+      const pair = livePairIn(target)
 
       if (!pair) {
         return null
       }
 
-      const contents = pair.querySelectorAll('[data-slot="aui_assistant-message-content"]')
-      const anchor = pickAnchor(pair, line)
-
-      return { thread: target, pair, anchor }
-    }
-
-    const markLive = pair => {
-      if (liveMarked && liveMarked !== pair) {
-        liveMarked.removeAttribute(`data-${LIVE_ATTR}`)
-      }
-
-      liveMarked = pair
-
-      if (!pair.hasAttribute(`data-${LIVE_ATTR}`)) {
-        pair.setAttribute(`data-${LIVE_ATTR}`, '')
-      }
+      return { thread: target, pair, anchor: pickAnchor(pair, line) }
     }
 
     const ensureLine = anchor => {
@@ -860,14 +804,12 @@ export default {
     const anyPaneLive = () => $turn.get() || paneStates.size > 0
 
     const paintPaneText = state => {
-      const text = state.label || label()
+      const text = label()
       const stepText = state.step > 0 ? zh(`第 ${state.step} 步`, `Step ${state.step}`) : ''
-      const progress = state.progress || ''
       setText(state.line.label, text)
       setText(state.line.step, stepText)
       setText(state.line.stepTimer, '')
-      setText(state.line.progress, progress)
-      const aria = [text, stepText, progress].filter(Boolean).join(' · ')
+      const aria = [text, stepText].filter(Boolean).join(' · ')
 
       if (state.line.el.getAttribute('aria-label') !== aria) {
         state.line.el.setAttribute('aria-label', aria)
@@ -906,70 +848,11 @@ export default {
       }, 1000)
     }
 
-    /** Does this thread look busy from its own DOM (no session id needed)? */
-    const threadIsRunning = thread => {
-      if (typeof document === 'undefined' || thread.getClientRects().length === 0) {
-        return false
-      }
-
-      if (thread.querySelector('[data-message-streaming="true"]')) {
-        return true
-      }
-
-      const pairs = thread.querySelectorAll('[data-slot="aui_turn-pair"]')
-      const pair = pairs[pairs.length - 1]
-
-      if (!pair) {
-        return false
-      }
-
-      if (pair.querySelector('[data-slot="aui_response-loading"]')) {
-        return true
-      }
-
-      const act = pair.querySelector('[data-slot="aui_turn-activity"]')
-
-      if (act && !String(act.className || '').includes('sr-only')) {
-        return true
-      }
-
-      return Boolean(pair.querySelector('[data-slot="tool-progress"]'))
-    }
-
-    /** Label / step / progress for a non-focused running pane, from its DOM. */
-    const readPaneContent = pair => {
-      let text = ''
-      const summary = pair.querySelector('[data-tool-summary]')
-
-      if (summary) {
-        const title = summary.querySelector('.tool-summary-title') || summary
-        text = clip(title.textContent || '', 44)
-      }
-
-      if (!text) {
-        const titles = pair.querySelectorAll('[data-slot="tool-title"]')
-        const last = titles[titles.length - 1]
-        text = last ? clip(last.textContent || '', 44) : ''
-      }
-
-      if (!text) {
-        text = zh('思考中', 'Thinking')
-      }
-
-      const progressEl = pair.querySelector('[data-slot="tool-progress"]')
-
-      return {
-        text,
-        step: pair.querySelectorAll('[data-tool-row]').length,
-        progress: progressEl ? clip(progressEl.textContent || '', 28) : ''
-      }
-    }
+    /** Step count for a non-focused running pane. The line stays neutral: no
+     *  tool name, command or preview text is read out of the pane's DOM. */
+    const paneStep = pair => pair.querySelectorAll('[data-tool-row]').length
 
     const dropPaneState = (thread, state) => {
-      if (state.pair?.hasAttribute(`data-${LIVE_ATTR}`)) {
-        state.pair.removeAttribute(`data-${LIVE_ATTR}`)
-      }
-
       if (state.line?.el.parentNode) {
         state.line.el.parentNode.removeChild(state.line.el)
       }
@@ -978,10 +861,10 @@ export default {
     }
 
     /**
-     * Every OTHER visible chat pane that is running gets its own line and
-     * `data-bp-live` mark. Focused chat keeps the event-derived rich line;
-     * these panes are read from their own DOM (labels, step count, progress)
-     * because gateway events carry runtime session ids the DOM does not.
+     * Every OTHER visible chat pane that is running gets its own line.
+     * Focused chat keeps the event-driven line; these panes read the step
+     * count from their own DOM because gateway events carry runtime session
+     * ids the DOM does not.
      */
     const paintOtherPanes = skipThread => {
       if (typeof document === 'undefined') {
@@ -990,7 +873,7 @@ export default {
 
       const settle = prefs().settleMs
 
-      for (const thread of document.querySelectorAll('[data-slot="thread"]')) {
+      for (const thread of document.querySelectorAll(THREAD_SLOT)) {
         if (thread === skipThread) {
           continue
         }
@@ -1005,7 +888,8 @@ export default {
           continue
         }
 
-        const running = threadIsRunning(thread)
+        const pair = thread.getClientRects().length > 0 ? livePairIn(thread) : null
+        const running = Boolean(pair) && pairIsBusy(pair)
         let state = paneStates.get(thread)
 
         if (!running) {
@@ -1034,20 +918,11 @@ export default {
           continue
         }
 
-        const pairs = thread.querySelectorAll('[data-slot="aui_turn-pair"]')
-        const pair = pairs[pairs.length - 1]
-
-        if (!pair) {
-          continue
-        }
-
         if (!state) {
           state = {
             pair: null,
             line: null,
-            label: '',
             step: 0,
-            progress: '',
             startedAt: Date.now(),
             lastSeenAt: Date.now(),
             sweepArmed: false
@@ -1059,18 +934,10 @@ export default {
         state.lastSeenAt = Date.now()
 
         if (state.pair && state.pair !== pair) {
-          if (state.pair.hasAttribute(`data-${LIVE_ATTR}`)) {
-            state.pair.removeAttribute(`data-${LIVE_ATTR}`)
-          }
-
           state.startedAt = Date.now()
         }
 
         state.pair = pair
-
-        if (!pair.hasAttribute(`data-${LIVE_ATTR}`)) {
-          pair.setAttribute(`data-${LIVE_ATTR}`, '')
-        }
 
         const anchor = pickAnchor(pair, state.line)
 
@@ -1082,10 +949,7 @@ export default {
           anchor.appendChild(state.line.el)
         }
 
-        const content = readPaneContent(pair)
-        state.label = content.text
-        state.step = content.step
-        state.progress = content.progress
+        state.step = paneStep(pair)
         paintPaneText(state)
       }
 
@@ -1097,10 +961,10 @@ export default {
     }
 
     /**
-     * The settled "Worked for Xs" line is a read-only time readout now, so its
-     * fold must never be open. A fold left open (a stored open state, or one
+     * The settled "Worked for Xs" line is a read-only time readout, so its
+     * fold must never be open: a fold left open (a stored open state, or one
      * opened before the stylesheet loaded) would show its process rows with no
-     * handle to close it, so click its toggle shut once. The data mark stops a
+     * handle to close them. Click its toggle shut once; the data mark stops a
      * second click before React has updated the toggle's aria-expanded.
      */
     const collapseOpenWorkFolds = () => {
@@ -1164,12 +1028,10 @@ export default {
         const target = resolveLive(focusThread)
 
         if (target) {
-          markLive(target.pair)
           ensureLine(target.anchor)
           paintText()
         }
       } else {
-        clearLive()
         resetLine()
       }
 
@@ -1371,13 +1233,11 @@ export default {
         $turn.set(false)
       }
 
-      clearLive()
       resetLine()
       turnStartedAt = 0
       $activity.set('')
       $step.set(0)
       $stepSince.set(0)
-      $progress.set('')
     }
 
     const armClose = (ms = prefs().settleMs) => {
@@ -1428,7 +1288,6 @@ export default {
         $activity.set('')
         $step.set(0)
         $stepSince.set(0)
-        $progress.set('')
         $turn.set(true)
         paint()
       }
@@ -1473,7 +1332,6 @@ export default {
         turnStartedAt = Date.now()
         $step.set(0)
         $stepSince.set(0)
-        $progress.set('')
       }
 
       wasFocusedBusy = busyNow
@@ -1528,17 +1386,13 @@ export default {
         live()
         $step.set($step.get() + 1)
         $stepSince.set(Date.now())
-        $progress.set('')
-        setActivity(describeTool(event.payload))
+        setActivity('')
         paintText()
       }
     })
 
-    onLive('tool.generating', event => {
-      const name = String(event?.payload?.name || '')
-
-      setActivity(name ? zh(`准备 ${name}`, `Preparing ${name}`) : zh('准备工具参数', 'Preparing a tool call'))
-    })
+    // Refreshes the latch only: naming the tool being prepared is process detail.
+    onLive('tool.generating')
 
     ctx.onEvent('tool.complete', event => {
       if (event.replayed) {
@@ -1552,24 +1406,13 @@ export default {
 
         live()
         $stepSince.set(0)
-        $progress.set('')
         setActivity('')
         paintText()
       }
     })
 
-    onLive('tool.progress', event => {
-      const payload = event?.payload || {}
-      const pct =
-        typeof payload.percent === 'number'
-          ? Math.round(payload.percent)
-          : typeof payload.progress === 'number' && typeof payload.total === 'number' && payload.total > 0
-            ? Math.round((payload.progress / payload.total) * 100)
-            : null
-      const message = clip(payload.message || '', 28)
-
-      setProgress([message, pct != null ? `${pct}%` : ''].filter(Boolean).join(' '))
-    })
+    // Refreshes the latch only: progress percent / message text stays off the line.
+    onLive('tool.progress')
     onLive('message.start', event => {
       pinUnscoped(event)
     })
@@ -1686,7 +1529,6 @@ export default {
         for (const [thread, state] of [...paneStates]) {
           dropPaneState(thread, state)
         }
-        clearAllLive()
         if (styleEl) {
           styleEl.remove()
         }

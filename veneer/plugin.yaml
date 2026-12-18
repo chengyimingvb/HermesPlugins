@@ -1,5 +1,5 @@
 name: veneer
-version: "0.2.5"
+version: "0.2.8"
 description: >-
   One appearance bundle for the Hermes desktop UI, assembled from four
   factory-scoped modules (bubble-layout, bubble-process, sidebar-toolkit,
@@ -10,7 +10,9 @@ description: >-
   the veneer plugin's storage, with a one-time fallback to the legacy standalone
   plugin's stored prefs. Defaults: bubble-layout tints the user bubble with 2%
   accent and adds a newest-turn entry animation (260 ms, 10 px rise, snap
-  easing; 0 turns it off); bubble-process line height 16 px, gap 12 px;
+  easing; 0 turns it off); bubble-process line height 16 px, gap 12 px, one
+  neutral status line (no tool names or commands), tool + reasoning rows hidden
+  across the transcript and the settled work line read-only (time only);
   sidebar-toolkit fold limit 5, agent arc on, project expand-collapse tween
   180 ms linear, and Agent card expand / collapse easing overrides
   (cubic-bezier(0.45, 0, 0.55, 1) and ease-in, core timings unchanged);

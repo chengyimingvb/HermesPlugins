@@ -1839,46 +1839,50 @@ function bubbleProcessChecks() {
   const source = fs.readFileSync(file, 'utf8')
 
   // 1) CSS contract: every hide rule is scoped to the live turn pair.
-  const cssBlock = extract(source, ['const lineCss = p =>', 'const setActivityAtom'])
+  const cssBlock = extract(source, ['const THREAD_SLOT =', 'const setActivityAtom'])
   if (!cssBlock) {
     fail('could not extract buildCss from bubble-process')
   } else {
     const api = new Function(
-      `const LIVE_ATTR = 'bp-live'
-const LINE_ATTR = 'bubble-process-line'
+      `const LINE_ATTR = 'bubble-process-line'
 ${cssBlock}
 return { buildCss }`
     )()
     const all = api.buildCss({ toolRows: true, coreRow: true, settleMs: 3000 })
+    const summaryReadonly = '[data-slot="aui_turn-work-summary"] { pointer-events: none; cursor: default; }'
     check(
-      'tool rows are hidden only inside the live turn pair',
-      all.includes('[data-bp-live] [data-slot="tool-block"] { display: none !important; }') &&
-        !/^\[data-slot="tool-block"\]/m.test(all)
+      'tool rows are hidden across the transcript column, never on other pages',
+      all.includes('[data-slot="thread"] [data-slot="tool-block"] { display: none !important; }') &&
+        !/^\[data-slot="tool-block"\]/m.test(all) &&
+        !all.includes('bp-live')
     )
     check(
-      'core activity and loading rows are hidden inside the live pair',
-      all.includes('[data-bp-live] [data-slot="aui_turn-activity"]') &&
-        all.includes('[data-bp-live] [data-slot="aui_response-loading"]')
+      'core activity and loading rows are hidden across the transcript',
+      all.includes('[data-slot="thread"] [data-slot="aui_turn-activity"]') &&
+        all.includes('[data-slot="thread"] [data-slot="aui_response-loading"]')
     )
     check(
-      'thinking rows are hidden inside the live pair too',
-      all.includes('[data-bp-live] [data-slot="aui_thinking-disclosure"]') &&
-        all.includes('[data-bp-live] [data-slot="aui_thinking-snippet"]')
-    )
-    const none = api.buildCss({ toolRows: false, coreRow: false, settleMs: 3000 })
-    check(
-      'with both hides off no live-scoped hide rule is emitted',
-      !none.includes('[data-bp-live] [data-slot="tool-block"]') &&
-        !none.includes('[data-bp-live] [data-slot="aui_turn-activity"]')
+      'reasoning rows are hidden across the transcript, whatever the prefs say',
+      all.includes('[data-slot="thread"] [data-slot="aui_thinking-disclosure"]') &&
+        all.includes('[data-slot="thread"] [data-slot="aui_thinking-snippet"]') &&
+        !all.includes('[data-bp-live]')
     )
     check(
       'the settled work line keeps its time readout but loses the unfold handle',
-      all.includes('[data-slot="aui_turn-work-summary"] { pointer-events: none; cursor: default; }') &&
+      all.includes(summaryReadonly) &&
         all.includes(
           '[data-slot="aui_turn-work-summary"] [data-slot="disclosure-row-toggle"] > span:last-child { display: none !important; }'
         ) &&
-        !all.includes('[data-slot="aui_turn-work-summary"] { display: none') &&
-        none.includes('[data-slot="aui_turn-work-summary"] { pointer-events: none; cursor: default; }')
+        !all.includes('[data-slot="aui_turn-work-summary"] { display: none')
+    )
+    const none = api.buildCss({ toolRows: false, coreRow: false, settleMs: 3000 })
+    check(
+      'with both prefs off no hide rule for tool rows / core rows is emitted',
+      !none.includes('tool-block') && !none.includes('aui_turn-activity')
+    )
+    check(
+      'the reasoning hide and the read-only work line stay on with both prefs off',
+      none.includes('[data-slot="thread"] [data-slot="aui_thinking-disclosure"]') && none.includes(summaryReadonly)
     )
     check(
       'line geometry defaults (12px gap, 16px min-height) are written into the CSS',
@@ -1911,39 +1915,71 @@ return { buildCss }`
     check('the line carries the scaffold mark core fades on', source.includes("setAttribute('data-conversation-scaffold', '')"))
   }
 
-  // 2) Tool → label mapping (same families as turn-indicator).
+  // 2) The label stays neutral: no tool name, command or preview may reach
+  //    the line (the removed describeTool mapping must not come back).
   const helpers = extract(source, ['const isChinese = () =>', 'const $activity'])
-  const verbsStart = source.indexOf('const baseName = path =>')
-  const verbsEnd = source.indexOf('function makeSpinGlyph', verbsStart)
-  const verbs = verbsStart >= 0 && verbsEnd > verbsStart ? source.slice(verbsStart, verbsEnd) : null
-  if (!helpers || !verbs) {
-    fail('could not extract describeTool from bubble-process')
+  const plainSource = stripJsComments(source)
+  if (!helpers) {
+    fail('could not extract the locale helpers from bubble-process')
   } else {
-    const api = new Function(
-      `const document = { documentElement: { lang: 'zh-CN' } }
-const navigator = { language: 'zh-CN' }
+    const make = lang =>
+      new Function(
+        `const document = { documentElement: { lang: '${lang}' } }
+const navigator = { language: '${lang}' }
 ${helpers}
-${verbs}
-return { describeTool, baseName, label }`
-    )()
-    check('patch a/b/c.js → 编辑 c.js', api.describeTool({ name: 'patch', args: { path: 'a/b/c.js' } }) === '编辑 c.js')
-    check('terminal → 执行命令', api.describeTool({ name: 'terminal', args: {} }) === '执行命令')
+return { label, zh }`
+      )()
+    check('the idle label is the neutral 处理中', make('zh-CN').label() === '处理中')
+    check('the English label is neutral too', make('en-US').label() === 'Working')
     check(
-      'terminal shows the command detail',
-      api.describeTool({ name: 'terminal', args: { command: 'npm test -- --watch' } }) === '执行命令 · npm test -- --watch'
+      'gateway states use generic wait labels, never tool detail',
+      plainSource.includes("onLive('message.delta', () => setActivity(zh('生成回复', 'Writing the reply')))") &&
+        plainSource.includes("setActivity(zh('整理上下文', 'Summarizing the thread'))") &&
+        plainSource.includes("onWaiting('approval.request', zh('等待批准', 'Waiting for approval'))")
     )
     check(
-      'search shows the pattern detail',
-      api.describeTool({ name: 'search_files', args: { pattern: 'bubble-process' } }) === '搜索代码 · bubble-process'
+      'reasoning deltas refresh only the latch — the handler prints no text',
+      plainSource.includes("onLive('reasoning.delta')\n") && !plainSource.includes("onLive('reasoning.delta',")
     )
-    check(
-      'unknown tool keeps its name plus preview detail',
-      api.describeTool({ name: 'x_tool', args: {}, preview: 'first line\nsecond' }) === '调用 x_tool · first line second'
-    )
-    check('empty payload names no tool', api.describeTool({}) === '')
-    check('idle label', api.label() === '思考中')
-    check('long detail is clipped', api.describeTool({ name: 'terminal', args: { command: 'x'.repeat(100) } }).length < 60)
   }
+  check(
+    'no tool name / command / preview mapping survives in the module',
+    !plainSource.includes('describeTool') &&
+      !plainSource.includes('baseName') &&
+      !plainSource.includes('clip(') &&
+      !plainSource.includes('执行命令') &&
+      !plainSource.includes('搜索代码') &&
+      !plainSource.includes('思考中') &&
+      !plainSource.includes('$progress') &&
+      !plainSource.includes('setProgress') &&
+      !plainSource.includes('data-bp-progress') &&
+      !plainSource.includes('tool-summary-title') &&
+      !plainSource.includes('clearLive') &&
+      !plainSource.includes('markLive') &&
+      !plainSource.includes('readPaneContent') &&
+      !plainSource.includes('LIVE_ATTR') &&
+      !plainSource.includes('state.label') &&
+      !plainSource.includes('state.progress')
+  )
+  check(
+    'tool.generating and tool.progress only refresh the latch — no handler prints text',
+    plainSource.includes("onLive('tool.generating')\n") &&
+      plainSource.includes("onLive('tool.progress')\n") &&
+      !plainSource.includes("onLive('tool.generating',") &&
+      !plainSource.includes("onLive('tool.progress',")
+  )
+  const toolStart = extract(plainSource, [
+    "ctx.onEvent('tool.start', event => {",
+    "ctx.onEvent('tool.complete', event => {"
+  ])
+  check(
+    'a tool.start clears the neutral label instead of naming the tool',
+    Boolean(toolStart) &&
+      toolStart.includes("setActivity('')") &&
+      !/setActivity\((?!'')/.test(toolStart) &&
+      !/\$activity\.set\(/.test(toolStart) &&
+      !/setActivity\([^)]*payload/.test(source)
+  )
 
   // 3) Prefs coercion.
   const prefBlock = extract(source, ["const PREF_KEY = 'prefs'", 'const $prefs = atom(PREF_DEFAULTS)'])
@@ -2006,7 +2042,6 @@ const $activity = { get: () => __activity, set: value => { __activity = value } 
 const $turn = { get: () => __turn, set: value => { __turn = value } }
 const $step = { set: () => {}, get: () => 0 }
 const $stepSince = { set: () => {} }
-const $progress = { set: () => {} }
 const stateAtom = get => ({ get, subscribe: () => () => {} })
 const host = { state: {
   busy: stateAtom(() => __busy),
@@ -2015,7 +2050,6 @@ const host = { state: {
   focusedSessionId: stateAtom(() => __focused)
 } }
 const scheduleTimeout = (fn, ms) => { __timers.push({ at: __now + ms, fn }) }
-const clearLive = () => {}
 const resetLine = () => {}
 const paint = () => { __paints += 1 }
 let turnStartedAt = 0
@@ -2168,6 +2202,129 @@ return { live, bumpPending, resetPending, focusedLive, pinUnscoped, tick, state:
     check('a programmatic click still closes the fold', !untrusted.prevented && !untrusted.stopped)
     const elsewhere = ev(true, false)
     check('clicks elsewhere are untouched', !elsewhere.prevented && !elsewhere.stopped)
+  }
+
+  // 5) A message sent mid-turn mounts a fresh pair holding only its user
+  //    bubble while the running message is still pending (core keeps that
+  //    section unfolded). The status line must stay anchored to the running
+  //    turn, never jump under the just-sent prompt.
+  const pairBlock = extract(source, ['const contentHasVisible = ', 'const ensureLine = '])
+  if (!pairBlock) {
+    fail('could not extract the live-pair helpers from bubble-process')
+  } else {
+    const mkPair = ({ content = false, streaming = false, activity = '', loading = false, progress = false }) => {
+      const state = { content, streaming, activity, loading, progress }
+      const contentNode = { children: [], getClientRects: () => [{}] }
+      const marks = {
+        '[data-message-streaming="true"]': () => (state.streaming ? {} : null),
+        '[data-slot="aui_response-loading"]': () => (state.loading ? {} : null),
+        '[data-slot="tool-progress"]': () => (state.progress ? {} : null),
+        '[data-slot="aui_turn-activity"]': () => (state.activity ? { className: state.activity } : null)
+      }
+      const set = key => value => {
+        state[key] = value
+      }
+
+      return {
+        setContent: set('content'),
+        setStreaming: set('streaming'),
+        setActivity: set('activity'),
+        setLoading: set('loading'),
+        setProgress: set('progress'),
+        querySelectorAll: sel => (sel.includes('aui_assistant-message-content') && state.content ? [contentNode] : []),
+        querySelector: sel => {
+          if (sel.includes('aui_assistant-message-content')) {
+            return state.content ? contentNode : null
+          }
+
+          // A comma-separated selector (pairIsBusy's mark query) matches on
+          // the first listed part that is set.
+          for (const part of sel.split(',')) {
+            const make = marks[part.trim()]
+            const node = make ? make() : null
+
+            if (node) {
+              return node
+            }
+          }
+
+          return null
+        }
+      }
+    }
+    const thread = {
+      pairs: [],
+      querySelectorAll(sel) {
+        return sel === '[data-slot="aui_turn-pair"]' ? this.pairs : []
+      }
+    }
+    const api = new Function(
+      'document',
+      `let line = null
+${pairBlock}
+return { resolveLive }`
+    )({})
+
+    const running = mkPair({ content: true, streaming: true })
+    thread.pairs = [running]
+    check('a running turn resolves to its own turn pair', api.resolveLive(thread).pair === running)
+
+    const midRun = mkPair({ content: false, streaming: false })
+    thread.pairs = [running, midRun]
+    const holding = api.resolveLive(thread)
+    check(
+      'a prompt-only pair mounted mid-turn never takes the line off the running turn',
+      holding.pair === running && holding.anchor !== midRun
+    )
+
+    // Between model outputs the running pair is not streaming: a tool executes
+    // or an approval waits. It is still the running turn and must keep the line.
+    running.setStreaming(false)
+    running.setActivity('meta')
+    const busyHold = api.resolveLive(thread)
+    check(
+      'a busy non-streaming running pair still keeps the line when a prompt lands mid-turn',
+      busyHold.pair === running && busyHold.anchor !== midRun
+    )
+
+    // An sr-only activity row is core's screen-reader mirror, not a live mark.
+    running.setActivity('sr-only')
+    check('an sr-only activity row does not keep a pair busy', api.resolveLive(thread).pair === midRun)
+
+    // Loading row and tool-progress each mark a busy pair on their own, with no
+    // assistant content on it and a prompt-only pair mounted after it.
+    for (const [mark, set] of [
+      ['loading', 'setLoading'],
+      ['tool-progress', 'setProgress']
+    ]) {
+      const busy = mkPair({ content: true })
+      busy[set](true)
+      thread.pairs = [busy, mkPair({})]
+      check(
+        `a ${mark} row alone keeps the running pair when a prompt lands mid-turn`,
+        api.resolveLive(thread).pair === busy
+      )
+      busy[set](false)
+      check(`without the ${mark} row the pair reads as settled`, api.resolveLive(thread).pair === thread.pairs[1])
+    }
+
+    // The scan reaches past a second prompt-only pair, not just one pair back.
+    const twoBack = mkPair({ content: true, activity: 'meta' })
+    thread.pairs = [twoBack, mkPair({}), mkPair({})]
+    check('a busy pair two pairs back still keeps the line', api.resolveLive(thread).pair === twoBack)
+
+    const settledOld = mkPair({ content: true })
+    thread.pairs = [settledOld, midRun]
+    check('once the old turn settles the newest pair is the turn again', api.resolveLive(thread).pair === midRun)
+
+    midRun.setContent(true)
+    midRun.setStreaming(true)
+    check('a reply mounting in the newest pair keeps it as the live pair', api.resolveLive(thread).pair === midRun)
+
+    check(
+      'the per-pair live marker is gone: the hides live in CSS for the whole transcript',
+      !plainSource.includes('bp-live') && plainSource.includes('const pair = livePairIn(target)')
+    )
   }
 }
 
@@ -2407,13 +2564,15 @@ function sidebarToolkitChecks() {
   // Live-turn latch: the pure event → latch logic the sweep's live hold rests on.
   const latchBlock = extract(source, ['const LIVE_ATTR =', 'function readUnit('])
   const latchApi = latchBlock
-    ? new Function(`${latchBlock}\nreturn { TURN_ACTIVITY_EVENTS, storedIdFromKey, applyTurnEvent, storedTurnLive, turnLatch }`)()
+    ? new Function(
+        `${latchBlock}\nreturn { IDLE_CLOSE_MS, TURN_ACTIVITY_EVENTS, storedIdFromKey, applyTurnEvent, expireIdleTurns, nextIdleDeadline, storedTurnLive, turnLatch }`
+      )()
     : null
 
   check('live-turn latch block extracted', Boolean(latchApi))
   if (latchApi) {
     const key = id => JSON.stringify(['', 'default', id])
-    const fresh = () => ({ liveRuntime: new Set(), storedByRuntime: new Map() })
+    const fresh = () => ({ live: new Map(), storedByRuntime: new Map() })
 
     check(
       'row key parser reads the stored id out of data-session-key',
@@ -2428,7 +2587,7 @@ function sidebarToolkitChecks() {
       check(
         'message.start opens the latch once',
         latchApi.applyTurnEvent(start, latch) === true &&
-          latch.liveRuntime.has('rt-1') &&
+          latch.live.has('rt-1') &&
           latchApi.applyTurnEvent(start, latch) === false
       )
     }
@@ -2437,7 +2596,7 @@ function sidebarToolkitChecks() {
 
       latchApi.applyTurnEvent({ type: 'session.info', session_id: 'rt-2', payload: { running: true, stored_session_id: 'stored-2' } }, latch)
 
-      check('session.info maps runtime to stored id and running:true opens', latch.liveRuntime.has('rt-2') && latch.storedByRuntime.get('rt-2') === 'stored-2')
+      check('session.info maps runtime to stored id and running:true opens', latch.live.has('rt-2') && latch.storedByRuntime.get('rt-2') === 'stored-2')
 
       const hold = { focusedStored: '', focusedBusy: false, busyByRuntime: null }
 
@@ -2447,12 +2606,12 @@ function sidebarToolkitChecks() {
 
       check(
         'session.info running:false does NOT close the latch (the mid-turn false report is the case it covers)',
-        latch.liveRuntime.has('rt-2') && latchApi.storedTurnLive('stored-2', latch, hold) === true
+        latch.live.has('rt-2') && latchApi.storedTurnLive('stored-2', latch, hold) === true
       )
 
       latchApi.applyTurnEvent({ type: 'message.complete', session_id: 'rt-2' }, latch)
 
-      check('message.complete closes the latch', !latch.liveRuntime.has('rt-2') && latchApi.storedTurnLive('stored-2', latch, hold) === false)
+      check('message.complete closes the latch', !latch.live.has('rt-2') && latchApi.storedTurnLive('stored-2', latch, hold) === false)
     }
     {
       const latch = fresh()
@@ -2460,7 +2619,67 @@ function sidebarToolkitChecks() {
       latchApi.applyTurnEvent({ type: 'tool.start', session_id: 'rt-3' }, latch)
       latchApi.applyTurnEvent({ type: 'gateway.ready' }, latch)
 
-      check('gateway.ready closes every open latch', latch.liveRuntime.size === 0)
+      check('gateway.ready closes every open latch', latch.live.size === 0)
+    }
+    {
+      const latch = fresh()
+
+      latchApi.applyTurnEvent({ type: 'message.start', session_id: 'rt-5', replayed: true }, latch)
+
+      check(
+        'a replayed activity frame never opens a latch (catch-up history is not a live turn)',
+        latch.live.size === 0
+      )
+
+      latchApi.applyTurnEvent({ type: 'session.info', session_id: 'rt-5', payload: { running: true }, replayed: true }, latch)
+
+      check('a replayed session.info running:true does not open either', !latch.live.has('rt-5'))
+
+      latchApi.applyTurnEvent({ type: 'tool.start', session_id: 'rt-6' }, latch, 5000)
+
+      const closedReplay = latchApi.applyTurnEvent({ type: 'message.complete', session_id: 'rt-6', replayed: true }, latch)
+
+      check(
+        'a replayed close still closes (a close missed while offline lands on replay)',
+        closedReplay === true && !latch.live.has('rt-6')
+      )
+    }
+    {
+      const latch = fresh()
+      const start = 1000
+
+      latchApi.applyTurnEvent({ type: 'tool.start', session_id: 'rt-7' }, latch, start)
+
+      check('a live frame records its activity time', latch.live.get('rt-7') === start)
+
+      const coreIdle = { focusedStored: '', focusedBusy: false, busyByRuntime: { 'rt-7': false } }
+
+      check(
+        'an idle latch stays open inside IDLE_CLOSE_MS',
+        latchApi.expireIdleTurns(latch, coreIdle, start + latchApi.IDLE_CLOSE_MS - 1) === false &&
+          latch.live.has('rt-7')
+      )
+
+      const sparedAt = start + latchApi.IDLE_CLOSE_MS + 1
+      const coreBusy = { focusedStored: '', focusedBusy: false, busyByRuntime: { 'rt-7': true } }
+
+      check(
+        'an idle latch core still reports busy is spared and its window restarts',
+        latchApi.expireIdleTurns(latch, coreBusy, sparedAt) === false &&
+          latch.live.has('rt-7') &&
+          latch.live.get('rt-7') === sparedAt
+      )
+
+      check(
+        'an idle latch core does not report busy closes after IDLE_CLOSE_MS',
+        latchApi.expireIdleTurns(latch, coreIdle, sparedAt + latchApi.IDLE_CLOSE_MS + 1) === true &&
+          !latch.live.has('rt-7')
+      )
+      check(
+        'the nearest idle deadline is the earliest latched timestamp + IDLE_CLOSE_MS',
+        latchApi.nextIdleDeadline({ live: new Map([['a', 4000], ['b', 1000]]) }) === 1000 + latchApi.IDLE_CLOSE_MS &&
+          latchApi.nextIdleDeadline({ live: new Map() }) === 0
+      )
     }
     {
       const latch = fresh()

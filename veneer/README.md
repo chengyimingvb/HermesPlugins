@@ -7,7 +7,7 @@ Hermes 桌面端的**外观综合插件**：把原本四个独立插件（`bubbl
 | 子开关（命名空间） | 原插件 | 参数区块 |
 |---|---|---|
 | `layout` | `bubble-layout` | 气泡铺满对话列 / 底色混色 / 最新消息出现动画 |
-| `process` | `bubble-process` | 运行中一轮折叠成一行状态 |
+| `process` | `bubble-process` | 不显示工具 / 命令等中间过程：运行中折叠成一行中性状态，结束后保留只读的「已工作 x 分 x 秒」时间行，工具行 / 思考行整段对话都不显示 |
 | `sidebar` | `sidebar-toolkit` | 描边 / 旧对话折叠 / 运行流光 / 项目展开收起动画 / Agent 展开收起曲线 |
 | `fade` | `chat-switch-fade` | 切换对话淡入 |
 
