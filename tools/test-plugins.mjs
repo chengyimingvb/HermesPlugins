@@ -1298,7 +1298,13 @@ async function gitopsPaneLoopChecks() {
     setters.setRepos([{ path: root, kind: 'main' }])
     setters.setRepo(root)
   }
-  const host = { request: async () => { await sleep(1); return { cwd: sessionCwd } } }
+  const infoCwds = new Map()
+  const host = {
+    request: async (method, params) => {
+      await sleep(1)
+      return { cwd: infoCwds.has(params.session_id) ? infoCwds.get(params.session_id) : sessionCwd }
+    }
+  }
   const cwdCache = { current: new Map() }
   const loadedFor = { current: '' }
   // The picker's hand-picked project: one state the effect and the label both read.
@@ -1383,6 +1389,24 @@ async function gitopsPaneLoopChecks() {
     afterSession === 1 && S.workspace === 'C:/ws/three' && manualVal === null,
     `session=${afterSession} workspace=${S.workspace} manual=${JSON.stringify(manualVal)}`)
 
+  // 同一会话换工作区（改目录 / agent 迁移）：旧的 cwdCache 不能压过实时 cwd，否则面板停在旧项目。
+  infoCwds.set('s4', 'C:/ws/four')
+  props = { cwd: 'C:/ws/four', sessionKey: 's4', sessionId: 's4' }
+  wake()
+  await settle()
+  const afterMove = scans - afterMount - afterSwitch - afterSame - afterPick - afterSession
+  check('a focused session whose workspace moved follows the new cwd',
+    afterMove === 1 && S.workspace === 'C:/ws/four', `move=${afterMove} workspace=${S.workspace}`)
+
+  // 切到没有工作区的会话（detached）：core 在 cwd 里保留上一个会话的路径，session.info 的空 cwd
+  // 必须清掉面板，而不是继续显示刚离开的项目。
+  infoCwds.set('s5', '')
+  props = { cwd: 'C:/ws/four', sessionKey: 's5', sessionId: 's5' }
+  wake()
+  await settle()
+  check('a detached chat clears the previous project', S.workspace === '',
+    `workspace=${S.workspace}`)
+
   // Poll gate: a hidden pane schedules nothing and asks git for nothing; a visible one runs its
   // first tick at once. The module's own scopedTimeout/statusSig are replaced by stubs.
   const pollRun = (paneVisible) => {
@@ -1417,6 +1441,159 @@ async function gitopsPaneLoopChecks() {
   // must fall back to visible or every poll would be off for good.
   check('the poll gate falls back to visible on an older host',
     /useValue\(PANE_VISIBLE\) \|\| typeof host\.paneVisibility !== 'function'/.test(source))
+}
+
+// ── 2g-2. git-ops · newest-answer ownership for scan / refresh / project list ──
+/**
+ * The pane must only paint the NEWEST answer. A /repos walk for the chat you already
+ * switched away from can answer after the new chat's scan (a big tree takes seconds) and
+ * used to repaint the previous project's repo list and selected repo under the new chat —
+ * the poll then followed that stale repo until the next switch. `scan` and `refresh` carry
+ * a sequence, `loadProjects` its own, and a superseded answer writes nothing. Driven from
+ * the shipped source with a fake api whose latency is per workspace.
+ */
+async function gitopsScanOwnershipChecks() {
+  console.log('\n[logic] git-ops · newest-answer ownership (shipped source)')
+
+  const source = fs.readFileSync(path.join(REPO, 'git-ops', 'desktop', 'plugin.js'), 'utf8')
+  const sliceDecl = (start, endMark) => {
+    const at = source.indexOf(start)
+
+    if (at < 0) {
+      return null
+    }
+
+    const end = source.indexOf(endMark, at)
+
+    return end < 0 ? null : source.slice(at, end + endMark.length)
+  }
+  const refreshSrc = sliceDecl('  const refresh = useCallback(async (target, at, resetPicked = false, token = null) => {', '\n  }, [])\n')
+  const scanSrc = sliceDecl('  const scan = useCallback(async (root, fresh = false) => {', '\n  }, [prefs.scanDepth, refresh])\n')
+  const projectsSrc = sliceDecl('  const loadProjects = useCallback(async (at) => {', '\n  }, [])\n')
+
+  if (!refreshSrc || !scanSrc || !projectsSrc) {
+    fail('could not extract refresh / scan / loadProjects from the plugin source')
+
+    return
+  }
+
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+  const build = ({ repoDelays = {}, projectDelays = {} } = {}) => {
+    const S = { status: null, statusError: '', picked: [], repos: [], repo: '', busy: '',
+      projects: [], projectOwner: 'stale' }
+    const refs = { refreshedAt: { current: 0 }, lastSig: { current: '' }, scanSeq: { current: 0 },
+      projectsSeq: { current: 0 } }
+    const logs = []
+    const api = async (url) => {
+      logs.push(url)
+
+      if (url.startsWith('/repos?')) {
+        const roots = decodeURIComponent(/roots=([^&]+)/.exec(url)[1])
+        await sleep(repoDelays[roots] ?? 1)
+
+        return { repos: [{ path: roots, kind: 'main', parent: '', branch: 'main',
+          upstream: '', ahead: 0, behind: 0, dirty: 0 }] }
+      }
+
+      if (url.startsWith('/status?')) {
+        const repo = decodeURIComponent(/repo=([^&]+)/.exec(url)[1])
+        await sleep(1)
+
+        return { path: repo, branch: 'main', upstream: '', ahead: 0, behind: 0, files: [],
+          sig: `sig:${repo}` }
+      }
+
+      if (url.startsWith('/projects')) {
+        const match = /path=([^&]+)/.exec(url)
+        const path = match ? decodeURIComponent(match[1]) : ''
+        await sleep(projectDelays[path] ?? 1)
+
+        return { projects: [{ id: `id:${path}`, name: path, path, folders: [path] }],
+          active_id: path ? `id:${path}` : '' }
+      }
+
+      throw new Error(`unexpected api ${url}`)
+    }
+    const setter = (key) => (value) => {
+      S[key] = typeof value === 'function' ? value(S[key]) : value
+    }
+    const apiObj = new Function(
+      'api', 'enc', 'prefs', 'clampInt', 'DEPTH_MIN', 'DEPTH_MAX', 'PREF_DEFAULTS',
+      'longestPath', 'normPath', 'statusSig', 'foldRow', 'refreshedAt', 'lastSig', 'scanSeq',
+      'setStatus', 'setStatusError', 'setPicked', 'setRepos', 'setRepo', '$paneStatus',
+      'setBusy', 'projectsSeq', 'setProjects', 'setProjectOwner', 'useCallback', 'console',
+      `${refreshSrc}\n${scanSrc}\n${projectsSrc}\nreturn { refresh, scan, loadProjects }`
+    )(
+      api, encodeURIComponent, { scanDepth: 6 },
+      (value, min, max, fallback) => {
+        const n = Math.round(Number(value))
+
+        return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback
+      },
+      1, 8, { scanDepth: 6 },
+      (paths, at) => {
+        const target = String(at || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+        let match = ''
+
+        for (const raw of paths) {
+          const path = String(raw || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+
+          if (path && (target === path || target.startsWith(path + '/')) && path.length > match.length) {
+            match = path
+          }
+        }
+
+        return match
+      },
+      (p) => String(p || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase(),
+      (st) => st.sig || `${st.head || ''}|${(st.files || []).length}`,
+      (row, st) => ({ ...row, branch: st.branch, upstream: st.upstream, ahead: st.ahead,
+        behind: st.behind, dirty: (st.files || []).length }),
+      refs.refreshedAt, refs.lastSig, refs.scanSeq,
+      setter('status'), setter('statusError'), setter('picked'), setter('repos'), setter('repo'),
+      { set() {} },
+      setter('busy'), refs.projectsSeq, setter('projects'), setter('projectOwner'),
+      (fn) => fn, { warn() {} }
+    )
+
+    return { S, logs, refs, ...apiObj }
+  }
+
+  // 慢的旧扫描不能覆盖新项目：切走的那次 /repos 晚到后，repos/repo 必须仍停在新项目上。
+  {
+    const p = build({ repoDelays: { '/w/old': 120, '/w/new': 1 } })
+    const stale = p.scan('/w/old')
+    await sleep(10)
+    await p.scan('/w/new')
+    await stale
+    check('a superseded scan writes nothing after the new project painted',
+      p.S.repo === '/w/new' && p.S.repos.length === 1 && p.S.repos[0].path === '/w/new',
+      `repo=${p.S.repo} repos=${JSON.stringify(p.S.repos.map((r) => r.path))}`)
+    check('busy ends empty after a superseded scan settles', p.S.busy === '', `busy=${p.S.busy}`)
+  }
+
+  // scan 发给 refresh 的代次：跨了代次的 /status 答案不得写状态。
+  {
+    const p = build()
+    p.refs.scanSeq.current = 1
+    const stale = p.refresh('/w/a', '/w/a', true, 1)
+    p.refs.scanSeq.current = 2
+    const res = await stale
+    check('a refresh superseded while its /status was in flight writes no status',
+      res === null && p.S.status === null && p.S.statusError === '',
+      `res=${JSON.stringify(res)} status=${JSON.stringify(p.S.status)}`)
+  }
+
+  // 项目表同样以最新请求为准：快的旧回复不能把 owner 盖回去。
+  {
+    const p = build({ projectDelays: { '/w/old': 80, '/w/new': 1 } })
+    const stale = p.loadProjects('/w/old')
+    await sleep(10)
+    await p.loadProjects('/w/new')
+    await stale
+    check('a superseded project-list read does not overwrite the newer owner',
+      p.S.projectOwner === 'id:/w/new', `owner=${p.S.projectOwner}`)
+  }
 }
 
 // ── 2e. bubble-layout: the injected CSS contract + fill preferences ─────────
@@ -4673,6 +4850,7 @@ if (targets.includes('git-ops')) {
   gitopsSearchExpandChecks()
   await gitopsBrowserChecks()
   await gitopsPaneLoopChecks()
+  await gitopsScanOwnershipChecks()
 }
 
 console.log(`\n${failures === 0 ? 'ALL PASS' : `${failures} FAILURE(S)`}`)

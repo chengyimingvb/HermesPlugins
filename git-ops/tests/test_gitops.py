@@ -2154,6 +2154,36 @@ class GitOpsTests(unittest.TestCase):
             setattr(plugin, "_GITOPS_PATH", real_path)
             plugin._gitops_mtime[0] = real_mtime
 
+    def test_reload_absorbs_new_state_names_without_a_restart(self):
+        """gitops_state.py 新增的属性要补进已加载的 state 模块：热重载 gitops.py 不能 500 到重启。"""
+        sandbox = Path(tempfile.mkdtemp(prefix="gitops-state-"))
+        saved = sys.modules.pop("hermes_gitops_state", None)
+        try:
+            shutil.copyfile(PLUGIN_DIR / "gitops.py", sandbox / "gitops.py")
+            state = sandbox / "gitops_state.py"
+            shutil.copyfile(PLUGIN_DIR / "gitops_state.py", state)
+            spec = importlib.util.spec_from_file_location("gitops_state_probe_a", sandbox / "gitops.py")
+            first = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(first)
+            shared = sys.modules["hermes_gitops_state"]
+            locks = shared.REPO_LOCKS
+            self.assertFalse(hasattr(shared, "EXTRA_GUARD"))
+            state.write_text(state.read_text(encoding="utf-8") + "\nEXTRA_GUARD = object()\n",
+                             encoding="utf-8")
+            os.utime(state, ns=(state.stat().st_atime_ns, state.stat().st_mtime_ns + 1_000_000_000))
+            spec = importlib.util.spec_from_file_location("gitops_state_probe_b", sandbox / "gitops.py")
+            second = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(second)
+            self.assertTrue(hasattr(shared, "EXTRA_GUARD"), "新增的 state 名字必须补进已在用的 state 模块")
+            self.assertIs(shared.REPO_LOCKS, locks, "既有锁表必须是同一对象，不能随热重载换新")
+            self.assertIs(second._SHARED, shared)
+            self.assertIs(second._TOPLEVEL_GUARD, shared.TOPLEVEL_GUARD)
+        finally:
+            sys.modules.pop("hermes_gitops_state", None)
+            if saved is not None:
+                sys.modules["hermes_gitops_state"] = saved
+            shutil.rmtree(sandbox, ignore_errors=True)
+
     # ── regression: the four bugs a full read found ────────────────────────
 
     def test_a_conflicted_git_am_is_named_and_aborted_with_its_own_command(self):

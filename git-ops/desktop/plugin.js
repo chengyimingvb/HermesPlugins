@@ -1716,11 +1716,17 @@ function GitPane() {
   // changes the hash and lands as usual.
   const lastSig = useRef('')
   useEffect(() => { lastSig.current = '' }, [repo])
-  const refresh = useCallback(async (target, at, resetPicked = false) => {
+  // Newest-first ownership of what the pane draws: `scan` and `refresh` capture the
+  // sequence they started under and drop their answer when a newer one took over (a chat
+  // switched away from while a big tree was still walking, then switched back or on).
+  const scanSeq = useRef(0)
+  const refresh = useCallback(async (target, at, resetPicked = false, token = null) => {
     if (!target) return null
+    if (token !== null && token !== scanSeq.current) return null
     refreshedAt.current = Date.now()
     try {
       const st = await api(`/status?repo=${enc(target)}&cwd=${enc(at || target)}`)
+      if (token !== null && token !== scanSeq.current) return null
       const sig = statusSig(st)
       if (!resetPicked && sig === lastSig.current) return st
       lastSig.current = sig
@@ -1739,6 +1745,7 @@ function GitPane() {
       setPicked((prev) => (resetPicked ? [...keep] : prev.filter((p) => keep.has(p))))
       return st
     } catch (err) {
+      if (token !== null && token !== scanSeq.current) return null
       lastSig.current = ''
       setStatus(null)
       setStatusError(err.message)
@@ -1770,16 +1777,23 @@ function GitPane() {
   const scan = useCallback(async (root, fresh = false) => {
     const target = (root || '').trim()
     if (!target) return
+    // Only the newest scan may write the pane: the /repos walk of the chat you already
+    // switched away from can answer second (a big tree takes seconds), and used to repaint
+    // the PREVIOUS project's repo list and selection under the new chat — the poll then
+    // followed that stale repo until the next switch.
+    const seq = ++scanSeq.current
     setBusy('scan')
     try {
       const at = enc(target)
       const depth = clampInt(prefs.scanDepth, DEPTH_MIN, DEPTH_MAX, PREF_DEFAULTS.scanDepth)
       const data = await api(`/repos?roots=${at}&cwd=${at}&depth=${depth}${fresh ? '&fresh=1' : ''}`)
+      if (seq !== scanSeq.current) return
       let found = data.repos
       if (!found.length) {
         // Workspace is a plain subdirectory: ask which repo owns it.
         try {
           const st = await api(`/status?repo=${at}&cwd=${at}`)
+          if (seq !== scanSeq.current) return
           found = [{ path: st.path, kind: 'main', parent: '', branch: st.branch,
             upstream: st.upstream, ahead: st.ahead, behind: st.behind, dirty: st.files.length }]
         } catch {
@@ -1791,20 +1805,25 @@ function GitPane() {
       const owner = ownerKey ? found.find((r) => normPath(r.path) === ownerKey) : null
       const pick = owner || found.find((r) => r.kind === 'main') || found[0]
       setRepo(pick ? pick.path : '')
-      if (pick) await refresh(pick.path, target, true)
+      if (pick) await refresh(pick.path, target, true, seq)
     } catch (err) {
-      console.warn('[git-ops] scan', err.message)
+      if (seq === scanSeq.current) console.warn('[git-ops] scan', err.message)
     } finally {
-      setBusy('')
+      if (seq === scanSeq.current) setBusy('')
     }
   }, [prefs.scanDepth, refresh])
 
   // Hermes projects (name + folders) for the picker — read when the workspace moves and each
   // time the menu opens, so a project created elsewhere appears without a pane reload. The
   // workspace read also asks which live project owns it; the menu-open read skips that.
+  // The newest request owns the answer: a slow reply for the workspace you just left must
+  // not overwrite the project the pane has already followed to.
+  const projectsSeq = useRef(0)
   const loadProjects = useCallback(async (at) => {
+    const seq = ++projectsSeq.current
     try {
       const data = await api(at ? `/projects?path=${enc(at)}` : '/projects')
+      if (seq !== projectsSeq.current) return
       setProjects(data.projects)
       if (at !== undefined) setProjectOwner(data.active_id || '')
     } catch (err) {
@@ -1837,13 +1856,24 @@ function GitPane() {
       if (manual) target = manual.path
       else if (sessionKey) {
         const cached = cwdCache.current.get(sessionKey)
-        if (cached) target = cached
+        // The cached path is an answer only while it still IS the live workspace. A chat
+        // whose folder moved (a workspace pick, the agent relocating) carries a new `cwd`;
+        // an old cache entry used to outrank it and pinned the pane to the previous project.
+        if (cached && cached === cwd) target = cached
         else if (sessionId) {
           try {
             const info = await host.request('session.info', { session_id: sessionId })
-            if (info && info.cwd) {
-              cwdCache.current.set(sessionKey, info.cwd)
-              target = info.cwd
+            if (info && typeof info.cwd === 'string') {
+              if (info.cwd) {
+                cwdCache.current.set(sessionKey, info.cwd)
+                target = info.cwd
+              } else {
+                // A session with no workspace (detached): core leaves the previous chat's
+                // path in `cwd` on this switch, so that empty answer must clear the pane
+                // instead of keeping the project the user just left.
+                cwdCache.current.delete(sessionKey)
+                target = ''
+              }
             }
           } catch (err) {
             console.warn('[git-ops] session.info', err && err.message)

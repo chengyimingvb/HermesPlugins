@@ -14,6 +14,7 @@ import contextlib
 import hashlib
 import importlib.util
 import json
+import logging
 import os
 import re
 import shutil
@@ -112,23 +113,73 @@ SECRET_INLINE = re.compile(
 # it by path for hot reload), and two tables would let a pane commit and an agent commit take
 # different locks for one work tree. The names below stay module attributes so callers,
 # tests and the hot-reload preservation in __init__ keep working; they are aliases, not copies.
+def _state_file_stamp(path):
+    """(mtime_ns, size) of gitops_state.py, or None when it cannot be stat'ed."""
+    try:
+        st = os.stat(path)
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def _absorb_state_additions(module, path, stamp):
+    """Add names a NEWER gitops_state.py defines to the state module already in use.
+
+    gitops.py is re-executed on every edit (``plugin_api`` by mtime, the package by
+    ``_gitops_hot``) while the state module lives once per process: a hot reload that
+    ADDED a name (TOPLEVEL_GUARD) made the re-executed gitops.py read an attribute the
+    already-loaded state module did not have, and every REST route answered 500 until the
+    gateway restarted. Names the live module lacks are taken from the new file, so an
+    additive edit now applies without a restart. A name the live module already has keeps
+    its object: other loaded copies of gitops.py hold aliases to those locks / tables, and
+    replacing them would split the one table this module exists to share — a CHANGED
+    existing definition still needs a gateway restart.
+    """
+    if stamp is None or getattr(module, "_GITOPS_STATE_STAMP", None) == stamp:
+        return
+    lock = module.__dict__.setdefault("_GITOPS_STATE_LOCK", threading.Lock())
+    with lock:
+        if getattr(module, "_GITOPS_STATE_STAMP", None) == stamp:
+            return
+        try:
+            with open(path, encoding="utf-8") as handle:
+                source = handle.read()
+            fresh = {"__file__": path, "__name__": module.__name__}
+            exec(compile(source, path, "exec"), fresh)
+        except Exception as exc:  # noqa: BLE001 - a half-saved state file must not break imports
+            logging.getLogger(__name__).warning("git-ops: gitops_state.py not reloadable (%s)", exc)
+            return
+        added = sorted(key for key in fresh if not key.startswith("__") and key not in module.__dict__)
+        for key in added:
+            setattr(module, key, fresh[key])
+        setattr(module, "_GITOPS_STATE_STAMP", stamp)
+        if added:
+            logging.getLogger(__name__).info("git-ops: shared state gained %s from gitops_state.py",
+                                             ", ".join(added))
+
+
 def _shared_state():
     """The process-wide state module, found in ``sys.modules`` or built exactly once.
 
     The insert is atomic and happens AFTER the file ran, so a racing first import cannot
     leave two states: the loser's module object is dropped and the winner's returned. No
-    mutable table exists before that point, so discarding it is safe.
+    mutable table exists before that point, so discarding it is safe. A module loaded
+    before a gitops_state.py edit gains the file's NEW names on the next gitops.py load
+    (``_absorb_state_additions``) — an additive state edit stops needing a restart.
     """
     name = "hermes_gitops_state"
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gitops_state.py")
+    stamp = _state_file_stamp(path)
     found = sys.modules.get(name)
     if found is not None:
+        _absorb_state_additions(found, path, stamp)
         return found
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gitops_state.py")
     spec = importlib.util.spec_from_file_location(name, path)
     if spec is None or spec.loader is None:  # the file vanished: fail loud, never run half a core
         raise RuntimeError(f"git-ops shared state is missing: {path}")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    setattr(module, "_GITOPS_STATE_STAMP", stamp)
     return sys.modules.setdefault(name, module)
 
 
