@@ -1119,6 +1119,97 @@ async function gitopsBrowserChecks() {
   }
 }
 
+// ── 2f-1. git-ops · open-folder button (shipped source) ──────────────────────
+/**
+ * The button beside Refresh opens the selected repo's folder: the renderer OS door gets the
+ * bare absolute directory (shell.openPath opens it), never a `file:` URL (which only reveals
+ * the item in its parent here). A host without that door, an empty path, a throwing shell or
+ * a refused open answers false so the pane can report a toast instead of failing silently.
+ */
+async function gitopsOpenFolderChecks() {
+  console.log('\n[logic] git-ops · open-folder button (shipped source)')
+
+  const source = fs.readFileSync(path.join(REPO, 'git-ops', 'desktop', 'plugin.js'), 'utf8')
+  const code = stripJsComments(source)
+  const open = extract(source, ['async function openDirectory(path) {', '\n// ── scoped timers'])
+
+  if (!open) {
+    fail('could not extract openDirectory from the plugin source')
+
+    return
+  }
+
+  const state = { opened: [], threw: false, answer: true }
+  const osCtx = {
+    os: {
+      openExternal: async url => {
+        state.opened.push(url)
+        if (state.threw) throw new Error('no shell')
+
+        return state.answer
+      }
+    }
+  }
+  let built = null
+  try {
+    built = new Function(
+      `let ctxRef = null\n${open}\nreturn { openDirectory, setCtx: next => { ctxRef = next } }`
+    )()
+  } catch (error) {
+    fail(`openDirectory slice did not evaluate: ${error.message}`)
+  }
+
+  if (built) {
+    const { openDirectory, setCtx } = built
+    const sep = String.fromCharCode(92)
+    const winDir = ['D:', 'GitGame', 'NationalHistory'].join(sep)
+
+    setCtx(osCtx)
+    check('a selected repo directory is handed to the OS door', (await openDirectory(winDir)) === true,
+      JSON.stringify(state.opened))
+    check('the path is bare, never a file: URL', state.opened[0] === winDir && !/^file:/i.test(state.opened[0]),
+      state.opened[0])
+    state.opened.length = 0
+    check('surrounding whitespace is stripped', (await openDirectory('  /home/me/repo  ')) === true
+      && state.opened[0] === '/home/me/repo', state.opened[0])
+    state.opened.length = 0
+    check('an empty path is refused without a call', (await openDirectory('')) === false
+      && (await openDirectory(null)) === false && state.opened.length === 0)
+
+    setCtx(null)
+    check('no OS door answers false', (await openDirectory(winDir)) === false)
+    setCtx({ os: {} })
+    check('a host without openExternal answers false', (await openDirectory(winDir)) === false)
+
+    setCtx(osCtx)
+    state.threw = true
+    check('a throwing shell answers false', (await openDirectory(winDir)) === false)
+    state.threw = false
+    state.answer = false
+    check('a refused open answers false', (await openDirectory(winDir)) === false)
+  }
+
+  check('the button opens the selected repo and disables without one',
+    /const openRepoFolder = useCallback\(async \(\) => \{[\s\S]{0,220}openDirectory\(repo\)[\s\S]{0,140}\}, \[repo, t, toast\]\)/.test(code)
+      && code.includes('onClick: () => void openRepoFolder(),')
+      && code.includes('title: repoReady ? t(\'tip.openFolder\', repo) : undefined,')
+      && code.includes("children: t('button.openFolder')"))
+  check('a failed open reports a toast instead of failing silently',
+    code.includes("if (!await openDirectory(repo)) toast(t('toast.folderFailed', repo), 'error')"))
+
+  {
+    const enAt = source.indexOf('\n  en: {')
+    const zh = enAt < 0 ? '' : source.slice(source.indexOf('  zh: {'), enAt)
+    const en = enAt < 0 ? '' : source.slice(enAt)
+
+    for (const [label, bundle] of [['zh', zh], ['en', en]]) {
+      check(`the ${label} bundle carries the open-folder labels`,
+        /\bopenFolder: '/.test(bundle) && /\bopenFolder: \(path\) =>/.test(bundle)
+          && /\bfolderFailed: \(path\) =>/.test(bundle))
+    }
+  }
+}
+
 /** The two copy buttons (changed-file rows and the search tree) reveal from React state, so the
  *  hit area follows the fade. A CSS-only reveal is what silently broke them: `group-hover:` is not
  *  an emitted utility for a plugin, so the button looked right, faded in, and never took a click
@@ -7646,6 +7737,7 @@ if (targets.includes('git-ops')) {
   gitopsCopyChecks()
   gitopsSearchExpandChecks()
   await gitopsBrowserChecks()
+  await gitopsOpenFolderChecks()
   await gitopsPaneLoopChecks()
   await gitopsScanOwnershipChecks()
   await gitopsFixRegressionChecks()

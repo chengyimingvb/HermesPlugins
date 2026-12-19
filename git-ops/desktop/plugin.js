@@ -248,6 +248,22 @@ async function openInBrowser(repo, path) {
   }
 }
 
+/** Open one directory with the OS file manager. Bare absolute path → the app's local-path
+ *  door (shell.openPath on the desktop's own machine); a `file:` URL only reveals the item in
+ *  its parent here. False when this host has no OS door, the path is empty or the shell
+ *  refused/threw — the caller reports the failure. */
+async function openDirectory(path) {
+  const bridgeOs = ctxRef && ctxRef.os
+  const target = String(path || '').trim()
+  if (!bridgeOs || typeof bridgeOs.openExternal !== 'function' || !target) return false
+  try {
+    return await bridgeOs.openExternal(target)
+  } catch (err) {
+    console.warn('[git-ops] openDirectory', err && err.message)
+    return false
+  }
+}
+
 // ── scoped timers ────────────────────────────────────────────────────────
 // ctx.setTimeout is cancelled on unload/reload/disable; a raw one is not. The fallback
 // keeps an older host working.
@@ -356,6 +372,7 @@ const MESSAGES = {
       row: '点击打开 diff（TortoiseGit / 编辑器）',
       openFile: (name) => `点击用编辑器打开（${name}）`,
       openHtml: '点击用默认浏览器打开',
+      openFolder: (path) => `在文件管理器中打开 ${path}`,
       copyPath: '复制工程内路径',
       copied: '已复制',
       untracked: '新文件：放弃修改不会删除它'
@@ -364,6 +381,7 @@ const MESSAGES = {
     button: {
       scan: '扫描中…',
       refresh: '刷新',
+      openFolder: '打开目录',
       generate: '生成信息',
       generating: '生成中…',
       commit: '仅提交',
@@ -418,6 +436,7 @@ const MESSAGES = {
       failed: (m) => `失败: ${m}`,
       filesFailed: (m) => `加载文件列表失败: ${m}`,
       openFailed: (m) => `无法用编辑器打开: ${m}`,
+      folderFailed: (path) => `无法打开目录: ${path}`,
       opContinued: (what) => `${what}已收尾`,
       opAborted: (what) => `已中止${what}`,
       prefsSaved: '设置已保存'
@@ -511,6 +530,7 @@ const MESSAGES = {
       row: 'Click to open the diff (TortoiseGit / the editor)',
       openFile: (name) => `Click to open in the editor (${name})`,
       openHtml: 'Click to open in the default browser',
+      openFolder: (path) => `Open in the file manager: ${path}`,
       copyPath: 'Copy the repo-relative path',
       copied: 'Copied',
       untracked: 'New file: discarding never deletes it'
@@ -519,6 +539,7 @@ const MESSAGES = {
     button: {
       scan: 'Scanning…',
       refresh: 'Refresh',
+      openFolder: 'Open folder',
       generate: 'Generate',
       generating: 'Generating…',
       commit: 'Commit',
@@ -571,6 +592,7 @@ const MESSAGES = {
       failed: (m) => `Failed: ${m}`,
       filesFailed: (m) => `Cannot load the file list: ${m}`,
       openFailed: (m) => `Cannot open it in the editor: ${m}`,
+      folderFailed: (path) => `Cannot open the folder: ${path}`,
       opContinued: (what) => `${what} finished`,
       opAborted: (what) => `${what} aborted`,
       prefsSaved: 'Settings saved'
@@ -2187,6 +2209,13 @@ function GitPane() {
     toast(t('toast.openFailed', lastError ? lastError.message : 'unknown'), 'error')
   }, [repo, base, browserSuffixes, prefs.editor, t, toast])
 
+  // 打开选中仓库目录：渲染层 OS 门在用户机器上执行，传裸绝对路径由 shell.openPath 用
+  // 系统文件管理器打开该目录；没有该门或打开被拒绝时 toast 报出。
+  const openRepoFolder = useCallback(async () => {
+    if (!repo) return
+    if (!await openDirectory(repo)) toast(t('toast.folderFailed', repo), 'error')
+  }, [repo, t, toast])
+
   // Row click: TortoiseGit's own window → the file in the chosen editor → the in-pane
   // dialog. Any /tgit failure falls through (not installed, a path it
   // refuses, a transient backend error), and a binary has no text diff at all, so the
@@ -2398,6 +2427,13 @@ function GitPane() {
               jsx('span', { style: MUTED, children: t('search.toggle') }),
               fileBusy ? jsx('span', { style: MUTED, children: ' …' }) : null
             ]
+          }),
+          jsx(Button, {
+            size: 'sm', variant: 'secondary',
+            onClick: () => void openRepoFolder(),
+            disabled: !repoReady,
+            title: repoReady ? t('tip.openFolder', repo) : undefined,
+            children: t('button.openFolder')
           }),
           jsx(Button, {
             size: 'sm', variant: 'secondary',
