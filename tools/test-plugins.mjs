@@ -6186,7 +6186,8 @@ function veneerChecks() {
     'createBubbleLayoutModule',
     'createBubbleProcessModule',
     'createSidebarToolkitModule',
-    'createChatSwitchFadeModule'
+    'createChatSwitchFadeModule',
+    'createTabsModule'
   ]) {
     check(`bundle wraps ${factory} in its own factory scope`, source.includes(`function ${factory}() {`))
   }
@@ -6228,11 +6229,11 @@ function veneerChecks() {
   }
   const run = new Function(
     'atom', 'useState', 'jsx', 'jsxs', 'Button', 'Checkbox', 'host', 'usePluginI18n', 'useValue',
-    'createBubbleLayoutModule', 'createBubbleProcessModule', 'createSidebarToolkitModule', 'createChatSwitchFadeModule',
+    'createBubbleLayoutModule', 'createBubbleProcessModule', 'createSidebarToolkitModule', 'createChatSwitchFadeModule', 'createTabsModule',
     `${shell}\nreturn { plugin, $switches, saveSwitches, readSwitches, VENEER_ID }`
   )
   const modState = {}
-  const modFactory = ns => () => {
+  const modFactory = (ns, withSettings = true) => () => {
     const state = (modState[ns] = { starts: 0, stops: 0 })
     const settingsBlock = () => null
 
@@ -6240,7 +6241,7 @@ function veneerChecks() {
 
     return {
       messages: { zh: { settings: {} }, en: { settings: {} } },
-      settings: settingsBlock,
+      settings: withSettings ? settingsBlock : undefined,
       register(scope) {
         state.starts += 1
         scope.onDispose(() => {
@@ -6260,7 +6261,7 @@ function veneerChecks() {
     { notify() {} },
     () => key => key,
     source => (source && typeof source.get === 'function' ? source.get() : source),
-    modFactory('layout'), modFactory('process'), modFactory('sidebar'), modFactory('fade')
+    modFactory('layout'), modFactory('process'), modFactory('sidebar'), modFactory('fade'), modFactory('tabs', false)
   )
   const storageData = {}
   const calls = { i18n: 0, pages: [], pluginDisposers: [] }
@@ -6280,7 +6281,7 @@ function veneerChecks() {
 
   check('veneer registers one i18n bundle with all module namespaces',
     calls.i18n === 1 &&
-      ['layout', 'process', 'sidebar', 'fade', 'veneer'].every(
+      ['layout', 'process', 'sidebar', 'fade', 'tabs', 'veneer'].every(
         ns => Boolean(calls.bundles.zh[ns]) && Boolean(calls.bundles.en[ns])
       ))
 
@@ -6310,7 +6311,7 @@ function veneerChecks() {
     'button.save',
     'button.reset',
     'toast.saved',
-    ...['layout', 'process', 'sidebar', 'fade'].flatMap(ns => [`switches.${ns}.label`, `switches.${ns}.hint`])
+    ...['layout', 'process', 'sidebar', 'fade', 'tabs'].flatMap(ns => [`switches.${ns}.label`, `switches.${ns}.hint`])
   ]
   const shellPage = (() => {
     const start = source.indexOf('// ── settings page')
@@ -6389,6 +6390,7 @@ function veneerChecks() {
     calls.pages[0].id === 'prefs' && calls.pages[0].title === 'Veneer' && calls.pages.filter(page => page.title === 'Veneer').length === 1
   )
   check('all four modules start by default', ['layout', 'process', 'sidebar', 'fade'].every(ns => modState[ns].starts === 1 && modState[ns].stops === 0))
+  check('the tabs module starts by default too and owns no knobs block', modState.tabs.starts === 1 && modState.tabs.stops === 0)
 
   // The Veneer page carries each module's knobs block under its own switch: a
   // block shows while the switch is on and disappears once it is switched off.
@@ -6493,6 +6495,644 @@ function veneerChecks() {
   cancel()
   check('a cancelled timeout drops its own entry too', timerOffs.length === 1, String(timerOffs.length))
   delete globalThis.window
+}
+
+// ── 2f-tabs. veneer tabs module: close-other-chat-tabs strip button ──────────
+function tabsChecks() {
+  console.log('\n[logic] veneer · tabs module (close-other-chat-tabs strip button)')
+
+  const source = fs.readFileSync(path.join(REPO, 'veneer', 'desktop', 'plugin.js'), 'utf8')
+  const at = source.indexOf('// ── module: tabs')
+  const mod = at === -1 ? '' : source.slice(at)
+
+  check('tabs module present in the generated bundle', at !== -1 && mod.includes('function createTabsModule() {'))
+  if (at === -1 || !mod.includes('function createTabsModule() {')) {
+    return
+  }
+
+  // Lift the factory body into a harness whose `document` / `MutationObserver`
+  // are the fakes below, exposing the pure helpers next to the module object.
+  const fnStart = mod.indexOf('function createTabsModule() {')
+  const openBrace = mod.indexOf('{', fnStart)
+  const inner = mod.slice(openBrace + 1, mod.trimEnd().lastIndexOf('}'))
+  const anchor = '\nreturn {\n  id: ID,'
+  const anchorAt = inner.indexOf(anchor)
+
+  check('tabs factory keeps the module-object return shape', anchorAt !== -1)
+  if (anchorAt === -1) {
+    return
+  }
+
+  const body = inner.replace(
+    anchor,
+    '\nconst __plugin = {\n  id: ID,'
+  )
+  const makeModule = (doc, Observer) =>
+    new Function(
+      'document',
+      'MutationObserver',
+      `${body}\n  return { plugin: __plugin, isActiveTab, isBusyTab, closeButtonFor, targetsIn, closeTargets, paint, translate, createButton, ID, STYLE_ID, BTN_ATTR, STRIP_SEL, TAB_SEL, CLOSE_SEL, STATUS_SEL, CLASSIC_DOT_SEL, SESSION_PREFIX, BUSY_STATES, MESSAGES, CSS, ICON }`
+    )(doc, Observer)
+
+  // ── tiny fake DOM: compound [attr] / [attr="value"] + one descendant combinator ──
+  const matchCompound = (el, compound) => {
+    let rest = compound
+    const tagMatch = /^([a-zA-Z][\w-]*)/.exec(rest)
+
+    if (tagMatch) {
+      if (el.tagName !== tagMatch[1].toUpperCase()) {
+        return false
+      }
+
+      rest = rest.slice(tagMatch[0].length)
+    }
+
+    while (rest.length) {
+      const m = /^\[([\w-]+)(?:="([^"]*)")?\]/.exec(rest)
+
+      if (!m) {
+        return false
+      }
+
+      if (!el.hasAttribute(m[1])) {
+        return false
+      }
+
+      if (m[2] !== undefined && el.getAttribute(m[1]) !== m[2]) {
+        return false
+      }
+
+      rest = rest.slice(m[0].length)
+    }
+
+    return true
+  }
+  const matchSelector = (el, sel) => {
+    const parts = sel.trim().split(/\s+/)
+
+    if (!matchCompound(el, parts[parts.length - 1])) {
+      return false
+    }
+
+    let ancestor = el.parentNode
+
+    for (let i = parts.length - 2; i >= 0; i -= 1) {
+      while (ancestor && ancestor.nodeType === 1 && !matchCompound(ancestor, parts[i])) {
+        ancestor = ancestor.parentNode
+      }
+
+      if (!ancestor || ancestor.nodeType !== 1) {
+        return false
+      }
+
+      ancestor = ancestor.parentNode
+    }
+
+    return true
+  }
+  class FakeNode {
+    constructor(tag) {
+      this.nodeType = 1
+      this.tagName = String(tag || 'div').toUpperCase()
+      this.attributes = new Map()
+      this.children = []
+      this.parentNode = null
+      this.listeners = new Map()
+      this.title = ''
+      this.textContent = ''
+      this.innerHTML = ''
+      this.style = {}
+      this.disabled = false
+    }
+    setAttribute(name, value) {
+      this.attributes.set(name, String(value))
+    }
+    getAttribute(name) {
+      return this.attributes.has(name) ? this.attributes.get(name) : null
+    }
+    hasAttribute(name) {
+      return this.attributes.has(name)
+    }
+    removeAttribute(name) {
+      this.attributes.delete(name)
+    }
+    get parentElement() {
+      return this.parentNode && this.parentNode.nodeType === 1 ? this.parentNode : null
+    }
+    get nextElementSibling() {
+      if (!this.parentNode) {
+        return null
+      }
+
+      const list = this.parentNode.children
+      const i = list.indexOf(this)
+
+      return i === -1 || i + 1 >= list.length ? null : list[i + 1]
+    }
+    appendChild(child) {
+      if (child.parentNode) {
+        child.remove()
+      }
+
+      child.parentNode = this
+      this.children.push(child)
+
+      return child
+    }
+    remove() {
+      if (!this.parentNode) {
+        return
+      }
+
+      const i = this.parentNode.children.indexOf(this)
+
+      if (i !== -1) {
+        this.parentNode.children.splice(i, 1)
+      }
+
+      this.parentNode = null
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) {
+        this.listeners.set(type, [])
+      }
+
+      this.listeners.get(type).push(fn)
+    }
+    click() {
+      // Real DOM disabled buttons swallow activation clicks.
+      if (this.disabled === true || this.hasAttribute('disabled')) {
+        return
+      }
+
+      const event = { preventDefault() {}, stopPropagation() {} }
+
+      for (const fn of this.listeners.get('click') || []) {
+        fn(event)
+      }
+    }
+    matches(sel) {
+      return matchSelector(this, sel)
+    }
+    closest(sel) {
+      let node = this
+
+      while (node && node.nodeType === 1) {
+        if (matchSelector(node, sel)) {
+          return node
+        }
+
+        node = node.parentNode
+      }
+
+      return null
+    }
+    querySelectorAll(sel) {
+      const out = []
+      const visit = node => {
+        for (const child of node.children) {
+          if (matchSelector(child, sel)) {
+            out.push(child)
+          }
+
+          visit(child)
+        }
+      }
+      visit(this)
+
+      return out
+    }
+    querySelector(sel) {
+      return this.querySelectorAll(sel)[0] || null
+    }
+  }
+
+  const makeDoc = () => {
+    const root = new FakeNode('html')
+    const head = new FakeNode('head')
+    const bodyEl = new FakeNode('body')
+    root.appendChild(head)
+    root.appendChild(bodyEl)
+
+    const doc = {
+      documentElement: root,
+      body: bodyEl,
+      head,
+      createElement: tag => new FakeNode(tag),
+      getElementById: id => {
+        const found = []
+        const visit = node => {
+          if (node.id === id) {
+            found.push(node)
+          }
+
+          node.children.forEach(visit)
+        }
+        visit(root)
+
+        return found[0] || null
+      },
+      querySelectorAll: sel => root.querySelectorAll(sel)
+    }
+
+    return { doc, root, head, bodyEl }
+  }
+  const makeObserverClass = () => {
+    const list = []
+
+    class FakeObserver {
+      constructor(cb) {
+        this.cb = cb
+        this.connected = false
+        this.options = null
+        list.push(this)
+      }
+      observe(target, options) {
+        this.connected = true
+        this.target = target
+        this.options = options
+      }
+      disconnect() {
+        this.connected = false
+      }
+    }
+
+    return { FakeObserver, list }
+  }
+  const makeTab = (opts) => {
+    const tab = new FakeNode('div')
+
+    tab.setAttribute('data-tree-tab', opts.paneId)
+    tab.setAttribute('data-active', opts.active ? 'true' : 'false')
+
+    if (opts.mark) {
+      const lead = new FakeNode('span')
+
+      lead.setAttribute('data-slot', 'session-status')
+      lead.setAttribute('data-state', opts.mark)
+      tab.appendChild(lead)
+    }
+
+    if (opts.dot) {
+      const dot = new FakeNode('span')
+
+      dot.setAttribute('role', 'status')
+
+      if (opts.dotClass) {
+        dot.setAttribute('class', opts.dotClass)
+      }
+
+      tab.appendChild(dot)
+    }
+
+    if (opts.botAvatar) {
+      const avatar = new FakeNode('span')
+
+      avatar.setAttribute('data-slot', 'chat-agent-tab-avatar')
+      tab.appendChild(avatar)
+    }
+
+    if (opts.closeable !== false) {
+      const wrap = new FakeNode('span')
+
+      wrap.setAttribute('data-slot', 'pane-tab-close')
+      const btn = new FakeNode('button')
+
+      btn.closed = 0
+      btn.addEventListener('click', () => {
+        btn.closed += 1
+      })
+      wrap.appendChild(btn)
+      tab.appendChild(wrap)
+      tab.closeBtn = btn
+    }
+
+    return tab
+  }
+  const makeStrip = (...tabs) => {
+    const strip = new FakeNode('div')
+
+    strip.setAttribute('data-zone-tabstrip', 'group-main')
+    tabs.forEach(tab => strip.appendChild(tab))
+
+    return strip
+  }
+  const disposeRec = () => {
+    const disposers = []
+
+    return {
+      disposers,
+      ctx: {
+        i18n: { t: key => key },
+        onDispose: fn => disposers.push(fn)
+      }
+    }
+  }
+
+  // ── static contract ──────────────────────────────────────────────────────
+  {
+    const { doc } = makeDoc()
+    const api = makeModule(doc, makeObserverClass().FakeObserver)
+
+    check('tabs module id + style id are the stable names', api.ID === 'tabs' && api.STYLE_ID === 'veneer-tabs-css')
+    check(
+      'selectors anchor on core pane-tab DOM (strip, tree tab, close chip, status mark)',
+      api.STRIP_SEL === '[data-zone-tabstrip]' &&
+        api.TAB_SEL === '[data-tree-tab]' &&
+        api.CLOSE_SEL === '[data-slot="pane-tab-close"] button' &&
+        api.STATUS_SEL === '[data-slot="session-status"][data-state]' &&
+        api.SESSION_PREFIX === 'session-tile:'
+    )
+    check(
+      'busy states cover every live-turn dot state, not unread/draft/idle',
+      ['working', 'stalled', 'background', 'delegating', 'needs-input'].every(s => api.BUSY_STATES.includes(s)) &&
+        !api.BUSY_STATES.includes('unread') &&
+        !api.BUSY_STATES.includes('draft') &&
+        !api.BUSY_STATES.includes('idle')
+    )
+    check(
+      'stylesheet keeps the button inside the drag region as no-drag and owns its glyph size',
+      api.CSS.includes(`[${api.BTN_ATTR}]`) &&
+        api.CSS.includes('-webkit-app-region: no-drag') &&
+        api.CSS.includes('.8125rem')
+    )
+    check(
+      'button is skinned from core chrome tokens: Portal chrome tile + glyph, Classic hover wash',
+      api.CSS.includes(":root[data-shell='portal'] [data-veneer-tabs]") &&
+        api.CSS.includes('var(--portal-surface-chrome)') &&
+        api.CSS.includes('--portal-surface-chrome-hover') &&
+        api.CSS.includes('--portal-chrome-glyph') &&
+        api.CSS.includes('--portal-radius-control') &&
+        api.CSS.includes('--ui-control-hover-background') &&
+        api.CSS.includes('border-radius: 4px') &&
+        api.CSS.includes('width: 1.75rem;')
+    )
+    check('icon is an inline svg literal', api.ICON.startsWith('<svg') && api.ICON.includes('viewBox'))
+    const zh = leafPaths(api.MESSAGES.zh).sort()
+    const en = leafPaths(api.MESSAGES.en).sort()
+
+    check(
+      'module copy exists in zh and en with the same leaf keys',
+      JSON.stringify(zh) === JSON.stringify(en) &&
+        ['closeOthers', 'closeOthersHint'].every(key => hasCopy(api.MESSAGES.zh, key) && hasCopy(api.MESSAGES.en, key)),
+      `${zh.join(',')} / ${en.join(',')}`
+    )
+  }
+
+  // ── pure helpers ─────────────────────────────────────────────────────────
+  {
+    const { doc } = makeDoc()
+    const api = makeModule(doc, makeObserverClass().FakeObserver)
+
+    check(
+      'active detection reads data-active / aria-selected',
+      api.isActiveTab(makeTab({ paneId: 'session-tile:a', active: true })) === true &&
+        api.isActiveTab(makeTab({ paneId: 'session-tile:b', active: false })) === false &&
+        api.isActiveTab({ getAttribute: name => (name === 'aria-selected' ? 'true' : null) }) === true
+    )
+    check(
+      'portal live states count as busy; unread and idle do not',
+      ['working', 'stalled', 'background', 'delegating', 'needs-input'].every(
+        state => api.isBusyTab(makeTab({ paneId: 'session-tile:x', mark: state })) === true
+      ) &&
+        api.isBusyTab(makeTab({ paneId: 'session-tile:x', mark: 'unread' })) === false &&
+        api.isBusyTab(makeTab({ paneId: 'session-tile:x', mark: 'idle' })) === false
+    )
+    check(
+      'classic shell: role=status dot is busy unless it is the unread success dot',
+      api.isBusyTab(makeTab({ paneId: 'session-tile:x', dot: true })) === true &&
+        api.isBusyTab(makeTab({ paneId: 'session-tile:x', dot: true, dotClass: 'size-1.5 bg-(--ui-accent)' })) === true &&
+        api.isBusyTab(makeTab({ paneId: 'session-tile:x', dot: true, dotClass: 'size-1.5 bg-(--ui-success)' })) === false &&
+        api.isBusyTab(makeTab({ paneId: 'session-tile:x' })) === false
+    )
+    check(
+      'canonical bot chat tabs carry no busy marker in the DOM and are skipped as busy',
+      api.isBusyTab(makeTab({ paneId: 'session-tile:x', botAvatar: true })) === true &&
+        api.isBusyTab(makeTab({ paneId: 'session-tile:x', botAvatar: true, dot: true, dotClass: 'size-1.5 bg-(--ui-success)' })) === false
+    )
+
+    const idle = makeTab({ paneId: 'session-tile:idle', active: false })
+    const unread = makeTab({ paneId: 'session-tile:unread', active: false, mark: 'unread' })
+    const busy = makeTab({ paneId: 'session-tile:busy', active: false, mark: 'working' })
+    const active = makeTab({ paneId: 'session-tile:active', active: true })
+    const workspace = makeTab({ paneId: 'workspace', active: true })
+    const terminal = makeTab({ paneId: 'terminal:1', active: false })
+    const strip = makeStrip(workspace, active, idle, unread, busy, terminal)
+    const targets = api.targetsIn(strip)
+
+    check(
+      'candidate targets: non-active, non-busy conversation tiles only',
+      targets.length === 2 && targets[0] === idle.closeBtn && targets[1] === unread.closeBtn,
+      `count=${targets.length}`
+    )
+    check('a strip with no candidate yields no targets', api.targetsIn(makeStrip(workspace, active, busy)).length === 0)
+    check(
+      'candidate needs a close button (uncloseable / hide-only tabs are skipped)',
+      api.targetsIn(makeStrip(makeTab({ paneId: 'session-tile:noclose', active: false, closeable: false }))).length === 0
+    )
+  }
+
+  // ── register: button placement, click, re-place, disposal ────────────────
+  {
+    const { doc, head, bodyEl } = makeDoc()
+    const { FakeObserver, list } = makeObserverClass()
+    const strip = makeStrip(
+      makeTab({ paneId: 'workspace', active: true }),
+      makeTab({ paneId: 'session-tile:active', active: true }),
+      makeTab({ paneId: 'session-tile:idle', active: false }),
+      makeTab({ paneId: 'session-tile:busy', active: false, mark: 'needs-input' })
+    )
+
+    bodyEl.appendChild(strip)
+
+    const api = makeModule(doc, FakeObserver)
+    const { ctx, disposers } = disposeRec()
+
+    api.plugin.register(ctx)
+
+    const style = doc.getElementById(api.STYLE_ID)
+
+    check('register injects its stylesheet once', Boolean(style) && style.textContent === api.CSS)
+    const btn = strip.querySelector(`[${api.BTN_ATTR}]`)
+
+    check('register appends the button as the strip traffic', Boolean(btn) && btn.parentNode === strip)
+    check('the button is the strip last child (right of tabs and trailing glyphs)', strip.children[strip.children.length - 1] === btn)
+    check(
+      'button carries the localized label and a tooltip hint',
+      Boolean(btn) &&
+        btn.getAttribute('aria-label') === '关闭其他对话标签' &&
+        btn.title === '关闭其他对话标签 — 正在运行或等待输入的标签会保留',
+      `${btn?.getAttribute('aria-label')} | ${btn?.title}`
+    )
+
+    const observer = list[0]
+
+    check(
+      'observer filters to strip work: transcript mutations never paint, added strips do, Classic dot flips observed',
+      Boolean(observer) &&
+        observer.options?.attributes === true &&
+        observer.options?.subtree === true &&
+        observer.options?.childList === true &&
+        JSON.stringify(observer.options?.attributeFilter) ===
+          JSON.stringify(['data-active', 'data-state', 'role', 'class', 'aria-hidden'])
+    )
+
+    check(
+      'mixed strip (idle + busy inactive tabs): the injected button is enabled',
+      Boolean(btn) && btn.disabled === false && btn.getAttribute('aria-disabled') === null,
+      `disabled=${btn?.disabled} aria-disabled=${btn?.getAttribute('aria-disabled')}`
+    )
+
+    // click: idle tile closed, busy tile and active tiles untouched
+    btn?.click()
+
+    const idleTab = strip.querySelectorAll('[data-tree-tab]').find(tab => tab.getAttribute('data-tree-tab') === 'session-tile:idle')
+    const busyTab = strip.querySelectorAll('[data-tree-tab]').find(tab => tab.getAttribute('data-tree-tab') === 'session-tile:busy')
+    const activeTab = strip.querySelectorAll('[data-tree-tab]').find(tab => tab.getAttribute('data-tree-tab') === 'session-tile:active')
+
+    check(
+      'click closes exactly the non-active, non-busy conversation tile',
+      Boolean(idleTab && busyTab && activeTab) &&
+        idleTab.closeBtn?.closed === 1 &&
+        busyTab.closeBtn?.closed === 0 &&
+        activeTab.closeBtn?.closed === 0,
+      `idle=${idleTab?.closeBtn?.closed} busy=${busyTab?.closeBtn?.closed} active=${activeTab?.closeBtn?.closed}`
+    )
+
+    // React inserting a sibling after ours must not strand the button mid-strip
+    const sibling = new FakeNode('span')
+
+    strip.appendChild(sibling)
+    api.paint()
+
+    const btnAfter = strip.querySelector(`[${api.BTN_ATTR}]`)
+
+    check('paint moves the button back to the strip last child', Boolean(btnAfter) && btnAfter.nextElementSibling === null && strip.children[strip.children.length - 1] === btnAfter)
+
+    // observer relevance filter: unrelated transcript mutation does nothing;
+    // a newly mounted strip (added node containing one) triggers a paint
+    {
+      const other = makeDoc()
+      const obs2 = makeObserverClass()
+      const api2 = makeModule(other.doc, obs2.FakeObserver)
+      const rec = disposeRec()
+
+      api2.plugin.register(rec.ctx)
+      const transcript = new FakeNode('div')
+
+      other.bodyEl.appendChild(transcript)
+      const stray = new FakeNode('span')
+
+      transcript.appendChild(stray)
+      obs2.list[0].cb([{ type: 'childList', target: transcript, addedNodes: [stray] }])
+      check(
+        'an unrelated transcript mutation creates no button',
+        other.doc.querySelectorAll(`[${api2.BTN_ATTR}]`).length === 0
+      )
+
+      const addedStrip = makeStrip(
+        makeTab({ paneId: 'workspace', active: true }),
+        makeTab({ paneId: 'session-tile:later', active: false, mark: 'idle' })
+      )
+
+      other.bodyEl.appendChild(addedStrip)
+      obs2.list[0].cb([{ type: 'childList', target: other.bodyEl, addedNodes: [addedStrip] }])
+      check(
+        'a newly mounted strip gets its button on the observer pass',
+        Boolean(addedStrip.querySelector(`[${api2.BTN_ATTR}]`))
+      )
+
+      // The relevance filter must not be always-true: an unrelated transcript
+      // record leaves a sibling appended after the button alone, while a state
+      // attribute inside the strip repaints and pulls the button back to last.
+      const stripBtn = addedStrip.querySelector(`[${api2.BTN_ATTR}]`)
+      const tail = new FakeNode('span')
+
+      addedStrip.appendChild(tail)
+      obs2.list[0].cb([{ type: 'childList', target: transcript, addedNodes: [stray] }])
+      check(
+        'an unrelated transcript mutation does not re-place an existing button',
+        Boolean(stripBtn) && stripBtn.nextElementSibling === tail && addedStrip.children[addedStrip.children.length - 1] === tail
+      )
+
+      const statusEl = addedStrip.querySelector('[data-slot="session-status"]')
+
+      obs2.list[0].cb([{ type: 'attributes', attributeName: 'data-state', target: statusEl }])
+      check(
+        'a tab-status attribute inside the strip repaints and returns the button to the last child',
+        Boolean(statusEl) &&
+          Boolean(stripBtn) &&
+          stripBtn.nextElementSibling === null &&
+          addedStrip.children[addedStrip.children.length - 1] === stripBtn
+      )
+    }
+
+    // disposal: button + style gone, observer disconnected
+    for (const off of disposers) {
+      off()
+    }
+
+    check(
+      'dispose removes the button and the stylesheet and disconnects the observer',
+      strip.querySelector(`[${api.BTN_ATTR}]`) === null &&
+        doc.getElementById(api.STYLE_ID) === null &&
+        observer.connected === false
+    )
+  }
+
+  // button appears while any inactive conversation tab exists (greyed out while
+  // every one of them is busy), and a click closes only the free ones
+  // ── nothing to close: no button; all-busy strip: greyed-out button ────────
+  {
+    const { doc, bodyEl } = makeDoc()
+    const obs = makeObserverClass()
+    const strip = makeStrip(
+      makeTab({ paneId: 'workspace', active: true }),
+      makeTab({ paneId: 'session-tile:busy', active: false, mark: 'working' })
+    )
+
+    bodyEl.appendChild(strip)
+    const api = makeModule(doc, obs.FakeObserver)
+
+    api.plugin.register(disposeRec().ctx)
+    const disabledBtn = strip.querySelector(`[${api.BTN_ATTR}]`)
+
+    check(
+      'an all-busy strip still shows the button, greyed out (disabled + aria-disabled)',
+      Boolean(disabledBtn) && disabledBtn.disabled === true && disabledBtn.getAttribute('aria-disabled') === 'true'
+    )
+    disabledBtn?.click()
+    check(
+      'clicking the disabled button closes nothing',
+      Boolean(disabledBtn) &&
+        disabledBtn.disabled === true &&
+        strip.querySelectorAll('[data-tree-tab]').every(tab => !tab.closeBtn || tab.closeBtn.closed === 0)
+    )
+
+    // once the busy tab goes idle, the same button (same node) becomes enabled
+    strip.querySelectorAll('[data-tree-tab]')[1]?.querySelector('[data-slot="session-status"]')?.setAttribute('data-state', 'idle')
+    api.paint()
+    const enabledBtn = strip.querySelector(`[${api.BTN_ATTR}]`)
+
+    check(
+      'the button turns enabled once an inactive tab is free again',
+      Boolean(enabledBtn) &&
+        enabledBtn === disabledBtn &&
+        enabledBtn.disabled === false &&
+        enabledBtn.getAttribute('aria-disabled') === null
+    )
+  }
+
+  {
+    const { doc, bodyEl } = makeDoc()
+    const strip = makeStrip(makeTab({ paneId: 'workspace', active: true }))
+
+    bodyEl.appendChild(strip)
+    const api = makeModule(doc, makeObserverClass().FakeObserver)
+
+    api.plugin.register(disposeRec().ctx)
+    check('a strip with no inactive conversation tab shows no button', strip.querySelector(`[${api.BTN_ATTR}]`) === null)
+  }
 }
 
 // ── 2g. plugin-importer · profile picker (shipped source) ────────────────────
@@ -6989,6 +7629,10 @@ if (targets.includes('veneer')) {
 
 if (targets.includes('veneer')) {
   veneerChecks()
+}
+
+if (targets.includes('veneer')) {
+  tabsChecks()
 }
 
 if (targets.includes('plugin-importer')) {

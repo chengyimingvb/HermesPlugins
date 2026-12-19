@@ -1,8 +1,8 @@
 # veneer
 
-Hermes 桌面端的**外观综合插件**：把原本四个独立插件（`bubble-layout`、`bubble-process`、`sidebar-toolkit`、`chat-switch-fade`）合成一个插件，每个功能保留独立作用域、独立偏好和独立拆卸。
+Hermes 桌面端的**外观综合插件**：把原本四个独立插件（`bubble-layout`、`bubble-process`、`sidebar-toolkit`、`chat-switch-fade`）合成一个插件，并新增一个标签条工具模块（`tabs`）。每个功能保留独立作用域和独立拆卸；其中四个外观模块各自还有独立偏好（`tabs` 无偏好、也没有旧独立插件键）。
 
-**Settings ▸ Plugins ▸ Veneer** 一页装下全部设置：四个子开关，每个开关下方就是该功能的参数区块（控件沿用原插件，部分默认值有调整：bubble-layout 强调色混色 2%、最新消息出现动画 260ms / 10px / snap；bubble-process 行高 16px；sidebar-toolkit 项目展开收起 180ms linear、Agent 卡片展开曲线默认 cubic-bezier(0.45, 0, 0.55, 1)、收起曲线默认 ease-in；chat-switch-fade 360ms / 位移 0 / linear）。插件不再注册旧名独立设置页。
+**Settings ▸ Plugins ▸ Veneer** 一页装下全部设置：五个子开关，前四个开关下方就是该功能的参数区块（`tabs` 只有开关、无参数；控件沿用原插件，部分默认值有调整：bubble-layout 强调色混色 2%、最新消息出现动画 260ms / 10px / snap；bubble-process 行高 16px；sidebar-toolkit 项目展开收起 180ms linear、Agent 卡片展开曲线默认 cubic-bezier(0.45, 0, 0.55, 1)、收起曲线默认 ease-in；chat-switch-fade 360ms / 位移 0 / linear）。插件不再注册旧名独立设置页。
 
 | 子开关（命名空间） | 原插件 | 参数区块 |
 |---|---|---|
@@ -10,9 +10,10 @@ Hermes 桌面端的**外观综合插件**：把原本四个独立插件（`bubbl
 | `process` | `bubble-process` | 不显示工具 / 命令等中间过程：运行中折叠成一行中性状态，结束后保留只读的「已工作 x 分 x 秒」时间行，工具行 / 思考行整段对话都不显示 |
 | `sidebar` | `sidebar-toolkit` | 描边 / 旧对话折叠 / 运行流光 / 项目展开收起动画 / Agent 展开收起曲线 |
 | `fade` | `chat-switch-fade` | 切换对话淡入 |
+| `tabs` | —（新模块） | 无参数：在对话标签条右端注入一个按钮，点击关闭所有非活跃的对话标签；运行中 / 等待输入的标签跳过；条内有非活跃对话标签即显示按钮，全部在运行时灰显不可点 |
 
-- 关闭某个子开关只拆卸该模块自己的 observer / timer / 事件监听 / `<style>` 等注册，其余三个继续运行；它的参数区块随开关隐藏。子开关保存于 `hermes.plugin.veneer.switches`。
-- 各模块偏好存于 `hermes.plugin.veneer.<ns>.prefs`；首次读取缺失时回退读旧插件的 `hermes.plugin.<legacy-id>.prefs`，旧用户已调好的值不会丢，保存一次后写入新键。
+- 关闭某个子开关只拆卸该模块自己的 observer / timer / 事件监听 / `<style>` 等注册，其余四个继续运行；它的参数区块随开关隐藏。子开关保存于 `hermes.plugin.veneer.switches`。
+- 存偏好的四个外观模块（`layout` / `process` / `sidebar` / `fade`）把偏好存于 `hermes.plugin.veneer.<ns>.prefs`；首次读取缺失时回退读旧插件的 `hermes.plugin.<legacy-id>.prefs`，旧用户已调好的值不会丢，保存一次后写入新键。`tabs` 无偏好，也没有旧独立插件键。
 - 禁用整个插件（Settings ▸ Plugins）即恢复原生行为。
 
 ## 结构
@@ -20,17 +21,18 @@ Hermes 桌面端的**外观综合插件**：把原本四个独立插件（`bubbl
 ```
 veneer/
   plugin.yaml            # 清单：name: veneer
-  desktop/plugin.js      # 生成物：单文件 ESM（veneer 壳 + 4 个工厂函数）
+  desktop/plugin.js      # 生成物：单文件 ESM（veneer 壳 + 5 个工厂函数）
   src/
     veneer.js              # 壳：子开关、i18n 命名空间合并、模块作用域与启停
     bubble-layout.js     # 模块源码（保留 export default，可单独测试）
     bubble-process.js
     sidebar-toolkit.js
     chat-switch-fade.js
+    tabs.js              # 标签条右端「关闭其他对话标签」按钮（DOM 注入 + observer）
   README.md
 ```
 
-**为什么有构建步骤**：桌面插件加载器把 `desktop/plugin.js` 当单文件 blob module 加载，相对 import 会被拒绝（只放行 `@hermes/plugin-sdk` 与 `react*`）。所以 `src/` 的四个源码在构建时各自包进 `function createXxxModule() { ... }` 工厂，再拼进 `desktop/plugin.js`（单文件、无运行时构建）。工厂作用域保证 `ID` / `STYLE_ID` / `MESSAGES` / prefs 助手等 16 个重名符号互不干扰。
+**为什么有构建步骤**：桌面插件加载器把 `desktop/plugin.js` 当单文件 blob module 加载，相对 import 会被拒绝（只放行 `@hermes/plugin-sdk` 与 `react*`）。所以 `src/` 的五个源码在构建时各自包进 `function createXxxModule() { ... }` 工厂，再拼进 `desktop/plugin.js`（单文件、无运行时构建）。工厂作用域保证 `ID` / `STYLE_ID` / `MESSAGES` / prefs 助手等 16 个重名符号互不干扰。
 
 ## 开发
 

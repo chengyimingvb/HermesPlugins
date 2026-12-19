@@ -1,23 +1,32 @@
 name: veneer
 version: "0.2.9"
 description: >-
-  One appearance bundle for the Hermes desktop UI, assembled from four
-  factory-scoped modules (bubble-layout, bubble-process, sidebar-toolkit,
-  chat-switch-fade). A single Veneer settings page (Settings ▸ Plugins ▸ Veneer)
-  carries one switch per module with that module's knobs right under its switch:
-  turning one off disposes only that module's own observers, timers, styles and
-  registrations. Each module keeps its own prefs field set and defaults under
-  the veneer plugin's storage, with a one-time fallback to the legacy standalone
-  plugin's stored prefs. Defaults: bubble-layout tints the user bubble with 2%
-  accent and adds a newest-turn entry animation (260 ms, 10 px rise, snap
-  easing; 0 turns it off); bubble-process line height 16 px, gap 12 px, one
-  neutral status line (no tool names or commands), tool + reasoning rows hidden
-  across the transcript and the settled work line read-only (time only);
-  sidebar-toolkit fold limit 5, agent arc on, project expand-collapse tween
-  180 ms linear, and Agent card expand / collapse easing overrides
-  (cubic-bezier(0.45, 0, 0.55, 1) and ease-in, core timings unchanged);
-  chat-switch fade 360 ms, offset 0, linear. Classic shell and the HUD band are
-  left untouched. No core edit; disable the plugin to restore stock behaviour.
+  One appearance bundle for the Hermes desktop UI plus a tab-strip tool,
+  assembled from five factory-scoped modules (bubble-layout, bubble-process,
+  sidebar-toolkit, chat-switch-fade, tabs). A single Veneer settings page
+  (Settings ▸ Plugins ▸ Veneer) carries one switch per module with that
+  module's knobs right under its switch where it has any (tabs has none):
+  turning one off disposes only that module's own observers, timers, styles
+  and registrations. The modules that store preferences (layout, process,
+  sidebar, fade) each keep their own prefs field set and defaults under the
+  veneer plugin's storage, with a one-time fallback to the legacy standalone
+  plugin's stored prefs; tabs is stateless and has no legacy standalone
+  plugin key. Defaults:
+  bubble-layout tints the user bubble with 2% accent and adds a newest-turn
+  entry animation (260 ms, 10 px rise, snap easing; 0 turns it off);
+  bubble-process line height 16 px, gap 12 px, one neutral status line (no tool
+  names or commands), tool + reasoning rows hidden across the transcript and
+  the settled work line read-only (time only); sidebar-toolkit fold limit 5,
+  agent arc on, project expand-collapse tween 180 ms linear, and Agent card
+  expand / collapse easing overrides (cubic-bezier(0.45, 0, 0.55, 1) and
+  ease-in, core timings unchanged); chat-switch fade 360 ms, offset 0, linear;
+  tabs adds a close-other-chat-tabs button at the end of a chat tab strip
+  that closes every inactive conversation tab, skipping tabs that are running
+  or waiting for input (shown while the strip holds an inactive conversation
+  tab, greyed out while all of them are busy). The HUD band is left untouched
+  and the four appearance modules stay portal-scoped; tabs adds its button to
+  the chat tab strip in both shells, styled from each shell's tokens. No core
+  edit; disable the plugin to restore stock behaviour.
 author: CY
 license: MIT
 requires_hermes: ">=0.22.7"
