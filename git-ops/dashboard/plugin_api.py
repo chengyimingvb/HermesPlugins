@@ -318,9 +318,10 @@ def projects(path: str = Query("", description="Resolve the project owning this 
 def repos(roots: str = Query("", description="Comma-separated roots"),
           depth: int = Query(6), submodules: bool = Query(True),
           fresh: bool = Query(False, description="Walk the roots now, not the memo"),
+          probe: bool = Query(True, description="False lists repos before reading any status"),
           cwd: str = Query("")) -> dict[str, Any]:
     root_list = [r.strip() for r in roots.split(",") if r.strip()] or [_base(cwd)]
-    return _envelope(gitops.scan, root_list, depth, submodules, fresh=fresh)
+    return _envelope(lambda: gitops.scan(root_list, depth, submodules, fresh=fresh, probe=probe))
 
 
 @router.get("/status")

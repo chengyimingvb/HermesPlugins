@@ -61,6 +61,13 @@ def main() -> int:
         check("scan lists each repo once",
               len(r["data"]["repos"]) == len({x["path"].lower() for x in r["data"]["repos"]}), kinds)
 
+        r = client.get(f"{BASE}/repos", params={"roots": str(fx.root), "cwd": work,
+                                                "probe": "false"}).json()
+        pending = {Path(x["path"]).name: x for x in r["data"]["repos"]} if r.get("ok") else {}
+        check("GET /repos?probe=0 answers from disk with pending rows",
+              r.get("ok") and pending.get("work", {}).get("pending") is True
+              and pending.get("lib", {}).get("kind") == "submodule", r)
+
         r = client.get(f"{BASE}/status", params={"repo": ".", "cwd": work}).json()
         check("GET /status branch", r["ok"] and r["data"]["branch"] == "main", r)
         check("GET /status carries the sig the pane skips renders with",

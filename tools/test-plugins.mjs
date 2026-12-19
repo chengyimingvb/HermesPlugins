@@ -1218,21 +1218,24 @@ function gitopsCopyChecks() {
   console.log('\n[logic] git-ops · copy button (shipped source)')
 
   const source = fs.readFileSync(path.join(REPO, 'git-ops', 'desktop', 'plugin.js'), 'utf8')
-  const stateDriven = [...source.matchAll(/pointerEvents: show \|\| copied \? 'auto' : 'none'/g)].length
-  const hoverFeeds = [...source.matchAll(/onMouseEnter: \(\) => setHovered\(/g)].length
-  const sharedButtons = [...source.matchAll(/jsx\(CopyPathButton, \{/g)].length
+  const css = (/const CSS = `([\s\S]*?)`/.exec(source)?.[1] ?? '').replace(/\$\{[^}]*\}/g, 'ease')
+  const stateDriven = [...source.matchAll(/setHovered\(/g)].length
+  const rowClasses = [...source.matchAll(/className: 'gitops-row /g)].length
+  const sharedButtons = [...source.matchAll(/jsx\(CopyPathButton, \{ path: [a-z.]+ \}\)/g)].length
 
-  check('the shared copy button takes its hit area from state', stateDriven === 1, `found ${stateDriven}`)
+  check('no list keeps hover state in React', stateDriven === 0, `found ${stateDriven}`)
+  check('both rows carry the CSS hover scope class', rowClasses === 2, `found ${rowClasses}`)
   check('both lists render the shared copy button', sharedButtons === 2, `found ${sharedButtons}`)
-  check('both rows feed that state on hover', hoverFeeds === 2, `found ${hoverFeeds}`)
-  check('directory rows reveal the copy button too',
-    source.includes('const showCopy = hovered === it.path') && !source.includes('!it.isDir && hovered'))
+  check('the copy reveal is pure CSS on row hover/focus',
+    /\.gitops-row:hover \.gitops-copy,\s*\n\.gitops-row:focus-within \.gitops-copy,\s*\n\.gitops-copy\[data-copied='true'\] \{[^}]*opacity: 1;[^}]*pointer-events: auto;/.test(css) &&
+      /\.gitops-copy \{[^}]*opacity: 0;[^}]*pointer-events: none;/.test(css))
   check('a click answers with a copied state that reverts',
     source.includes('children: copied ? jsx(CheckIcon, {}) : jsx(CopyIcon, {})')
-      && /const COPIED_MS = \d+/.test(source))
+      && /const COPIED_MS = \d+/.test(source)
+      && source.includes("'data-copied': copied ? 'true' : 'false'"))
   check(
-    'no copy button relies on a CSS-only reveal',
-    !/opacity-0[^']*group-hover/.test(source),
+    'no copy button relies on a Tailwind group-hover reveal',
+    !/group-hover/.test(source),
     'a group-hover reveal is dead in the app'
   )
   check(
@@ -1268,26 +1271,39 @@ function gitopsSearchExpandChecks() {
     'the closed wrapper is a zero-row grid that transitions the row',
     closedRule.includes('display: grid;') &&
       closedRule.includes('grid-template-rows: 0fr;') &&
-      closedRule.includes('grid-template-rows 180ms')
+      closedRule.includes('grid-template-rows 140ms') &&
+      closedRule.includes('contain: layout paint;')
   )
   check(
     'the open state grows the row to the content height and fades in',
     openRule.includes('grid-template-rows: 1fr;') &&
       openRule.includes('opacity: 1;') &&
-      openRule.includes('grid-template-rows 180ms')
+      openRule.includes('grid-template-rows 220ms')
   )
   check(
     'closed hides the subtree from focus/a11y only after the close transition',
     closedRule.includes('visibility: hidden;') &&
-      closedRule.includes('visibility 0s linear 180ms') &&
+      closedRule.includes('visibility 0s linear 140ms') &&
       openRule.includes('visibility: visible;') &&
       openRule.includes('visibility 0s;')
   )
   check(
-    'closed pulls back the flex gap a zero-height wrapper would add',
+    'closed pulls back the flex gap without animating a second layout property',
     closedRule.includes('margin-top: -0.5rem;') &&
-      closedRule.includes('margin-top 180ms') &&
+      !closedRule.includes('margin-top 140ms') &&
+      !openRule.includes('margin-top 220ms') &&
       openRule.includes('margin-top: 0;')
+  )
+  check(
+    'the inner content fades and slides in behind the row transition',
+    /\.gitops-search-content \{[^}]*opacity: 0;[^}]*transform: translateY\(-6px\);[^}]*transition:/.test(css) &&
+      /\.gitops-search-body\[data-open='true'\] \.gitops-search-content \{[^}]*opacity: 1;[^}]*transform: none;[^}]*200ms ease 30ms/.test(css)
+  )
+  check(
+    'chevron and rows share the same motion vocabulary',
+    /\.gitops-chevron \{[^}]*transition: transform 180ms ease;/.test(css) &&
+      /\.gitops-row \{[^}]*transition: background-color 90ms ease-out;/.test(css) &&
+      /\.gitops-repo-row \{[^}]*transition: background-color 120ms ease-out, border-color 120ms ease-out;/.test(css)
   )
   check(
     'the clipping child collapses to zero (min-height 0 + overflow hidden)',
@@ -1297,6 +1313,9 @@ function gitopsSearchExpandChecks() {
     'prefers-reduced-motion turns the transitions off in both states',
     reduced.includes('.gitops-search-body,') &&
       reduced.includes(".gitops-search-body[data-open='true']") &&
+      reduced.includes('.gitops-search-content,') &&
+      reduced.includes('.gitops-chevron,') &&
+      reduced.includes('.gitops-copy {') &&
       reduced.includes('transition: none;')
   )
   check(
@@ -1308,7 +1327,7 @@ function gitopsSearchExpandChecks() {
   check(
     'the clip child takes no padding; the padding sits one level deeper',
     /children: jsx\('div', \{\s*\n\s*className: 'min-h-0 overflow-hidden',/.test(source) &&
-      /children: jsxs\('div', \{ className: 'flex flex-col gap-1 px-0\.5 pb-1'/.test(source)
+      /children: jsxs\('div', \{ className: 'gitops-search-content flex flex-col gap-1 px-0\.5 pb-1'/.test(source)
   )
   check(
     'the toggle chevron rotates with the state',
@@ -1624,7 +1643,7 @@ async function gitopsScanOwnershipChecks() {
     return end < 0 ? null : source.slice(at, end + endMark.length)
   }
   const refreshSrc = sliceDecl('  const refresh = useCallback(async (target, at, resetPicked = false, token = null) => {', '\n  }, [])\n')
-  const scanSrc = sliceDecl('  const scan = useCallback(async (root, fresh = false) => {', '\n  }, [prefs.scanDepth, refresh])\n')
+  const scanSrc = sliceDecl('  const scan = useCallback(async (root, fresh = false) => {', '\n  }, [prefs.scanDepth, refresh, probeRows])\n')
   const projectsSrc = sliceDecl('  const loadProjects = useCallback(async (at) => {', '\n  }, [])\n')
 
   if (!refreshSrc || !scanSrc || !projectsSrc) {
@@ -1679,7 +1698,7 @@ async function gitopsScanOwnershipChecks() {
       'longestPath', 'normPath', 'statusSig', 'foldRow', 'refreshedAt', 'lastSig', 'scanSeq',
       'setStatus', 'setStatusError', 'setPicked', 'setRepos', 'setRepo', '$paneStatus',
       'setBusy', 'projectsSeq', 'setProjects', 'setProjectOwner', 'useCallback', 'console',
-      'refreshSeq', 'repoRef', 'ownerSeq',
+      'refreshSeq', 'repoRef', 'ownerSeq', 'probeRows',
       `${refreshSrc}\n${scanSrc}\n${projectsSrc}\nreturn { refresh, scan, loadProjects }`
     )(
       api, encodeURIComponent, { scanDepth: 6 },
@@ -1712,7 +1731,7 @@ async function gitopsScanOwnershipChecks() {
       { set() {} },
       setter('busy'), refs.projectsSeq, setter('projects'), setter('projectOwner'),
       (fn) => fn, { warn() {} },
-      refs.refreshSeq, refs.repoRef, refs.ownerSeq
+      refs.refreshSeq, refs.repoRef, refs.ownerSeq, () => {}
     )
 
     return { S, logs, refs, ...apiObj }
@@ -1823,7 +1842,7 @@ function bubbleLayoutChecks() {
   const css = api.buildCss(defaults)
   const selectors = css
     .split('\n')
-    .filter(line => line.trim().endsWith('{'))
+    .filter(line => line.trim().endsWith('{') && !line.trim().startsWith('@'))
     .map(line => line.trim())
   // The base bubble rule (not its :hover variant) — the surface claims read from it.
   const bubbleRule = /\.composer-human-message:not\(\[data-hud-shell\] \*\):not\(\[data-slot='aui_edit-composer-root'\] \*\) \{([^}]*)\}/.exec(css)?.[1] ?? ''
@@ -2213,6 +2232,12 @@ function bubbleLayoutChecks() {
     'duration, easing and offset land in the rule and the keyframes',
     css.includes('animation: bubble-layout-enter 260ms cubic-bezier(0.16, 1, 0.3, 1);') &&
       css.includes('@keyframes bubble-layout-enter { from { opacity: 0; translate: 0 10px; } to { opacity: 1; translate: 0 0; } }')
+  )
+  check(
+    'prefers-reduced-motion turns the entry animation off (the bubble appears in place)',
+    /@media \(prefers-reduced-motion: reduce\) \{\s*:root\[data-shell='portal'\] \[data-slot='aui_thread-content'\] \[data-slot='aui_message-group'\]\[data-bubble-layout-newest\] \[data-slot='aui_turn-pair'\]:not\(\[data-hud-shell\] \*\) \.composer-human-message:not\(\[data-slot='aui_edit-composer-root'\] \*\) \{ animation: none; \}\s*\}/.test(
+      css
+    )
   )
   check(
     'every easing option maps to its own CSS timing function',
@@ -2647,6 +2672,25 @@ function bubbleLayoutChecks() {
       'a swapped-in content root is stamped with its newest group',
       h2.hasAttribute('data-bubble-layout-newest') && !h1.hasAttribute('data-bubble-layout-newest')
     )
+
+    // A chat switch draws the transcript in as a whole: no bubble entry stamp
+    // while the switch marker is set; the next group after release stamps again.
+    const quietSurface = makeFakeEl('div', { 'data-chat-surface': '', 'data-session-switching': '' })
+    const quietRoot = makeFakeEl('div', { 'data-slot': 'aui_thread-content' })
+    quietSurface.appendChild(quietRoot)
+    body.appendChild(quietSurface)
+    const q2 = group('q2')
+    quietRoot.appendChild(q2)
+    observerCallback([{ target: quietRoot, addedNodes: [q2], removedNodes: [] }])
+    const quietWhileSwitching = !q2.hasAttribute('data-bubble-layout-newest')
+    quietSurface.removeAttribute('data-session-switching')
+    const q3 = group('q3')
+    quietRoot.appendChild(q3)
+    observerCallback([{ target: quietRoot, addedNodes: [q3], removedNodes: [] }])
+    check(
+      'a group added while the chat switch marker is set is not stamped, and the next one after release is',
+      quietWhileSwitching && !q2.hasAttribute('data-bubble-layout-newest') && q3.hasAttribute('data-bubble-layout-newest')
+    )
     disposers.forEach(fn => fn())
   }
 
@@ -2734,6 +2778,15 @@ return { buildCss }`
         all.includes('[data-bp-steptimer]')
     )
     check('the line carries the scaffold mark core fades on', source.includes("setAttribute('data-conversation-scaffold', '')"))
+    check(
+      'the line fades in on mount and fades out while leaving, both off under reduced motion / paused window',
+      all.includes('animation: bubble-process-line-in 140ms ease-out;') &&
+        all.includes('@keyframes bubble-process-line-in { from { opacity: 0; translate: 0 4px; } }') &&
+        all.includes('[data-bubble-process-line][data-bp-leaving]') &&
+        all.includes('animation: bubble-process-line-out 120ms ease-in forwards;') &&
+        /@media \(prefers-reduced-motion: reduce\) \{\s*\[data-bubble-process-line\],\s*\[data-bubble-process-line\]\[data-bp-leaving\] \{\s*animation: none;\s*\}/.test(all) &&
+        /:root\[data-renderer-animations-paused\] \[data-bubble-process-line\],\s*:root\[data-renderer-animations-paused\] \[data-bubble-process-line\]\[data-bp-leaving\],\s*:root\[data-renderer-animations-paused\] \[data-bubble-process-line\] \[data-bp-glyph="spin"\] \{\s*animation: none !important;/.test(all)
+    )
   }
 
   // 2) The label stays neutral: no tool name, command or preview may reach
@@ -3257,10 +3310,52 @@ return { live, bumpPending, resetPending, focusedLive, pinUnscoped, tick, state:
         }
       }
     }
+    // Fake DOM chain the group-walk livePairIn reads: a content root whose
+    // direct children are the message groups, each holding one turn pair.
+    const makeContent = pairs => {
+      const groups = pairs.map(pair => {
+        const group = {
+          nodeType: 1,
+          previousElementSibling: null,
+          getAttribute: name => (name === 'data-slot' ? 'aui_message-group' : null),
+          querySelector: sel => (sel === '[data-slot="aui_turn-pair"]' ? pair : null)
+        }
+
+        pair.closest = sel => (sel === '[data-slot="aui_message-group"]' ? group : null)
+
+        return group
+      })
+
+      groups.forEach((group, at) => {
+        group.previousElementSibling = at > 0 ? groups[at - 1] : null
+      })
+
+      return {
+        get lastElementChild() {
+          return groups[groups.length - 1] || null
+        }
+      }
+    }
     const thread = {
       pairs: [],
+      queries: { pairAll: 0, content: 0 },
+      querySelector(sel) {
+        if (sel === '[data-slot="aui_thread-content"]') {
+          this.queries.content += 1
+
+          return makeContent(this.pairs)
+        }
+
+        return null
+      },
       querySelectorAll(sel) {
-        return sel === '[data-slot="aui_turn-pair"]' ? this.pairs : []
+        if (sel === '[data-slot="aui_turn-pair"]') {
+          this.queries.pairAll += 1
+
+          return this.pairs
+        }
+
+        return []
       }
     }
     const api = new Function(
@@ -3330,6 +3425,16 @@ return { resolveLive }`
       'the per-pair live marker is gone: the hides live in CSS for the whole transcript',
       !plainSource.includes('bp-live') && plainSource.includes('const pair = livePairIn(target)')
     )
+
+    thread.queries.pairAll = 0
+    thread.queries.content = 0
+    thread.pairs = [running, midRun]
+    api.resolveLive(thread)
+    check(
+      'the live-pair walk reads the content tail without a turn-pair querySelectorAll over the transcript',
+      thread.queries.pairAll === 0 && thread.queries.content === 1,
+      `pairAll=${thread.queries.pairAll} content=${thread.queries.content}`
+    )
   }
 
   // E10b: the 1s tick keeps its chain armed in a hidden window but skips text writes.
@@ -3380,17 +3485,18 @@ return { resolveLive }`
   } else {
     const makePaint = ({ turn = false, line = null, paneMap = new Map() } = {}) => {
       const calls = { collapse: 0, focused: 0, resolve: 0, ensure: 0, text: 0, reset: 0, other: 0, arm: 0 }
+      const state = { turn }
       const api = new Function(
         'document', 'disposed', 'collapseOpenWorkFolds', '$turn', 'paneStates', 'line',
         'focusedThread', 'dropPaneState', 'resolveLive', 'ensureLine', 'paintText', 'resetLine',
-        'paintOtherPanes', 'anyPaneLive', 'armTick', 'scheduleTimeout',
+        'paintOtherPanes', 'anyPaneLive', 'armTick', 'scheduleTimeout', 'transcriptLists',
         `let lastFoldSweep = 0, repaintPending = false\n${paintBlock}\nreturn { paint, scheduleRepaint }`
       )(
         {}, false,
         () => {
           calls.collapse += 1
         },
-        { get: () => turn },
+        { get: () => state.turn },
         paneMap,
         line,
         () => {
@@ -3418,9 +3524,10 @@ return { resolveLive }`
         () => {
           calls.arm += 1
         },
-        () => () => {}
+        () => () => {},
+        () => ({ surfaces: [], threads: [] })
       )
-      return { api, calls }
+      return { api, calls, state }
     }
 
     const idle = makePaint()
@@ -3446,6 +3553,20 @@ return { resolveLive }`
         running.calls.other === 1 &&
         running.calls.arm === 1
     )
+    check('a running turn skips the document-wide fold sweep', running.calls.collapse === 0, `collapse=${running.calls.collapse}`)
+
+    // While live, the throttle restarts so the first idle paint after the turn
+    // sweeps even when it lands inside the 1s window of an earlier sweep.
+    const gated = makePaint({ turn: true })
+    gated.api.paint()
+    const sweptWhileLive = gated.calls.collapse
+    gated.state.turn = false
+    gated.api.paint()
+    check(
+      'the fold sweep waits for the turn to close, then the first idle paint sweeps it',
+      sweptWhileLive === 0 && gated.calls.collapse === 1,
+      `live=${sweptWhileLive} idle=${gated.calls.collapse}`
+    )
   }
 
   // Regression: an idle focused chat (turn=false, empty paneStates, a line that
@@ -3453,7 +3574,7 @@ return { resolveLive }`
   // is running and mount its own status line.
   const paintBlockForPanes = extract(source, ['    const paint = () => {', '    const isOwnLineTarget = target => {'])
   const paintOtherPanesBlock = extract(source, [
-    '    const paintOtherPanes = skipThread => {',
+    '    const paintOtherPanes = (skipThread, lists) => {',
     '    /**\n     * The settled "Worked for Xs" line'
   ])
   if (!paintBlockForPanes || !paintOtherPanesBlock) {
@@ -3474,7 +3595,7 @@ return { resolveLive }`
       'document', 'disposed', 'collapseOpenWorkFolds', '$turn', 'paneStates', 'line', 'lineMounted',
       'focusedThread', 'focusedSurface', 'host', 'dropPaneState', 'resolveLive', 'ensureLine', 'paintText', 'resetLine',
       'anyPaneLive', 'armTick', 'scheduleTimeout', 'prefs', 'THREAD_SLOT', 'isAttached',
-      'livePairIn', 'pairIsBusy', 'pickAnchor', 'makeLine', 'paintPaneText', 'paneStep',
+      'livePairIn', 'pairIsBusy', 'pickAnchor', 'makeLine', 'paintPaneText', 'paneStep', 'transcriptLists',
       `let lastFoldSweep = 0, repaintPending = false
 ${paintOtherPanesBlock}
 ${paintBlockForPanes}
@@ -3522,7 +3643,8 @@ return { paint, paintOtherPanes }`
       () => {
         calls.paneText += 1
       },
-      () => 0
+      () => 0,
+      () => ({ surfaces: [], threads: [runningThread] })
     )
     api.paint()
     const state = paneMap.get(runningThread)
@@ -3542,12 +3664,12 @@ return { paint, paintOtherPanes }`
   // transcript. Drives the real paint + paintOtherPanes (no stub).
   const focusedSurfaceBlock =
     extract(source, [
-      '    /** The focused chat surface chosen from layout attributes only (no getClientRects). */',
+      '    /** One document-wide pass per paint: every chat surface and every transcript thread. */',
       '    /** The visible thread that belongs to the focused chat. */'
     ]) || ''
   const paintBlockForGate = extract(source, ['    const paint = () => {', '    const isOwnLineTarget = target => {'])
   const paintOtherPanesBlockForGate = extract(source, [
-    '    const paintOtherPanes = skipThread => {',
+    '    const paintOtherPanes = (skipThread, lists) => {',
     '    /**\n     * The settled "Worked for Xs" line'
   ])
   if (!paintBlockForGate || !paintOtherPanesBlockForGate) {
@@ -3565,6 +3687,7 @@ return { paint, paintOtherPanes }`
     const makeThread = (name, pairs) => ({
       name,
       pairs,
+      getAttribute: key => (key === 'data-slot' ? 'thread' : null),
       getClientRectsCalls: 0,
       turnPairQueries: 0,
       getClientRects() {
@@ -3620,6 +3743,10 @@ return { paint }`
       {
         querySelectorAll: selector => {
           queryLog.push(selector)
+
+          if (selector === '[data-chat-surface], [data-slot="thread"]') {
+            return [gateFocusedSurface, gateOtherSurface, gateFocusedThread, gateRunningThread]
+          }
 
           if (selector === '[data-chat-surface]') {
             return [gateFocusedSurface, gateOtherSurface]
@@ -3720,8 +3847,10 @@ return { paint }`
         gateRunningThread.getClientRectsCalls === 1 &&
         gateRunningThread.turnPairQueries === 1 &&
         livePairCalls.includes(gateRunningThread) &&
-        queryLog.includes('[data-chat-surface]'),
-      `focusedRects=${gateFocusedThread.getClientRectsCalls} focusedPairs=${gateFocusedThread.turnPairQueries} panes=${gatePaneMap.size} stale=${gatePaneMap.has(gateFocusedThread)}`
+        queryLog.filter(sel => sel === '[data-chat-surface], [data-slot="thread"]').length === 1 &&
+        !queryLog.includes('[data-chat-surface]') &&
+        !queryLog.includes('[data-slot="thread"]'),
+      `focusedRects=${gateFocusedThread.getClientRectsCalls} focusedPairs=${gateFocusedThread.turnPairQueries} panes=${gatePaneMap.size} stale=${gatePaneMap.has(gateFocusedThread)} queries=${[...new Set(queryLog)].join('|')}`
     )
   }
 
@@ -3783,9 +3912,11 @@ return { paint }`
   // intentionally unmounted; only a line that is expected to be mounted but
   // lost its document ancestor needs the detached repair.
   const resetLineBlock = extract(source, [
-    '    const resetLine = () => {',
+    '    /** Cancel a fade-out still in flight',
     '    /** The visible thread that belongs to the focused chat. */'
   ])
+  const leaveAttr = /const LEAVING_ATTR = '([^']+)'/.exec(source)?.[1] || 'data-bp-leaving'
+  const leaveMs = Number((/const LINE_LEAVE_MS = (\d+)/.exec(source) || [])[1] || 120)
   const ensureLineBlock = extract(source, [
     '    const ensureLine = anchor => {',
     "    /** Whether the node is still in the document's own tree. */"
@@ -3802,26 +3933,47 @@ return { paint }`
     if (!resetLineBlock || !ensureLineBlock || !isAttachedBlock || !anyDetachedBlock) {
       return null
     }
+    const box = { line: null, timers: [], cancels: 0 }
     const api = new Function(
-      'document', 'makeLine', 'paneStates', 'lineBox',
+      'document', 'makeLine', 'paneStates', 'lineBox', 'disposed', 'LEAVING_ATTR', 'LINE_LEAVE_MS', 'scheduleTimeout',
       `${resetLineBlock}
 ${ensureLineBlock}
 ${isAttachedBlock}
 ${anyDetachedBlock}
 let line = lineBox.line
 let lineMounted = false
+let leaveTimer = null
 return {
   resetLine,
   ensureLine,
+  clearLeaving,
   anyLineDetached,
   line: () => line,
-  mounted: () => lineMounted
+  mounted: () => lineMounted,
+  timers: lineBox.timers,
+  cancels: () => lineBox.cancels
 }`
     )(
       {},
-      () => ({ el: { isConnected: false, parentNode: null } }),
+      () => ({
+        el: {
+          isConnected: false,
+          parentNode: null,
+          attrs: new Set(),
+          hasAttribute(name) { return this.attrs.has(name) },
+          setAttribute(name) { this.attrs.add(name) },
+          removeAttribute(name) { this.attrs.delete(name) }
+        }
+      }),
       paneMap,
-      { line: null }
+      box,
+      false,
+      leaveAttr,
+      leaveMs,
+      (fn, ms) => {
+        box.timers.push({ fn, ms })
+        return () => { box.cancels += 1 }
+      }
     )
     return api
   }
@@ -3850,6 +4002,47 @@ return {
       'a mounted line reports detachment only when its ancestor is removed, not after resetLine',
       attachedLine && detachedAncestorLine && lineHarness.mounted() === false &&
         lineHarness.anyLineDetached() === false && lineHarness.line() === held
+    )
+
+    // resetLine() fades the line out in place before detaching it; a line that
+    // is mounted again during the fade is kept (same node, no detach). The
+    // timers are popped defensively so a regression logs FAIL instead of
+    // throwing a TypeError that would abort the gate.
+    lineHarness.ensureLine(anchor)
+    lineHarness.resetLine()
+    const fadingAttached =
+      lineHarness.line().el.parentNode === anchor &&
+      lineHarness.line().el.hasAttribute(leaveAttr) &&
+      lineHarness.mounted() === false
+    const fadeTimer = lineHarness.timers.pop()
+    const fadeArmed = Boolean(fadeTimer) && fadeTimer.ms === leaveMs
+    if (fadeTimer) {
+      fadeTimer.fn()
+    }
+    const detachedAfterFade =
+      lineHarness.line().el.parentNode === null && !lineHarness.line().el.hasAttribute(leaveAttr)
+    check(
+      'resetLine arms the exit fade timer, keeps the leaving line mounted, and detaches it when the timer fires',
+      fadingAttached && fadeArmed && detachedAfterFade,
+      `armed=${fadeArmed} ms=${fadeTimer && fadeTimer.ms} attached=${lineHarness.line().el.parentNode === anchor}`
+    )
+
+    lineHarness.ensureLine(anchor)
+    lineHarness.resetLine()
+    lineHarness.ensureLine(anchor)
+    const keptWhileRestarting =
+      lineHarness.line().el.parentNode === anchor &&
+      !lineHarness.line().el.hasAttribute(leaveAttr) &&
+      lineHarness.mounted() === true &&
+      lineHarness.cancels() === 1
+    const cancelledTimer = lineHarness.timers.pop()
+    if (cancelledTimer) {
+      cancelledTimer.fn()
+    }
+    check(
+      'ensureLine cancels a fade in flight and keeps the same line mounted',
+      keptWhileRestarting && lineHarness.line().el.parentNode === anchor && lineHarness.mounted() === true,
+      `cancels=${lineHarness.cancels()} mounted=${lineHarness.mounted()}`
     )
   }
 
@@ -5573,7 +5766,7 @@ function sidebarToolkitChecks() {
 
     const perfApi = new Function(
       'atom', 'useState', 'jsx', 'jsxs', 'Button', 'Input', 'host', 'usePluginI18n', 'useValue', 'document',
-      `${block}\nreturn { sweep, $prefs, PREF_DEFAULTS }`
+      `${block}\nreturn { sweep, $prefs, PREF_DEFAULTS, createSweepMemo, prefetchListUnits, unitInfo }`
     )(
       atomStub, v => [v, () => {}], () => null, () => null, () => null, () => null,
       {
@@ -5590,10 +5783,71 @@ function sidebarToolkitChecks() {
     perfApi.$prefs.set({ ...perfApi.PREF_DEFAULTS, limit: 50 })
     perfApi.sweep()
     check(
-      'one sidebar sweep queries each row once (48 rows: 56 qsa / 43 qsel here vs 104 / 283 before memoization)',
-      counters.qsa <= 58 && counters.qsel <= 46,
+      'one sidebar sweep queries each project list once, not each row (48 rows / 8 lists: 16 qsa / 43 qsel here, was 56 / 43)',
+      counters.qsa <= 20 && counters.qsel <= 46,
       `qsa=${counters.qsa} qsel=${counters.qsel}`
     )
+
+    // Parity: the one-query prefetch must build exactly the record the per-unit
+    // fallback builds. A row node's OWN data-session-key / aria-current /
+    // data-working must not be read as a descendant match (the old
+    // unit.querySelectorAll excluded the node itself); a cluster must keep its
+    // nested rows' facts.
+    {
+      const list = makeNode('div', { class: 'portal-session-list' })
+      const item = makeNode('div', {
+        class: 'portal-session-item',
+        'data-session-key': JSON.stringify(['conn', 'default', 'own-id']),
+        'aria-current': 'page',
+        'data-working': 'true'
+      })
+      list.appendChild(item)
+      const row = makeNode('div', { class: 'portal-session-row' })
+      item.appendChild(row)
+      row.appendChild(makeNode('span', { 'data-slot': 'session-status', 'data-state': 'working' }))
+      row.appendChild(makeNode('span', { class: 'portal-type-slot' }))
+      const cluster = makeNode('div', { class: 'portal-session-cluster' })
+      list.appendChild(cluster)
+      const inner = makeNode('div', {
+        class: 'portal-session-item',
+        'data-session-key': JSON.stringify(['conn', 'default', 'inner-id']),
+        'data-provisional': 'true'
+      })
+      cluster.appendChild(inner)
+      inner.appendChild(makeNode('span', { 'data-slot': 'session-status', 'data-state': 'stalled' }))
+
+      const memo = perfApi.createSweepMemo()
+      perfApi.prefetchListUnits(list, memo)
+      const recordOf = record =>
+        JSON.stringify({
+          marks: record.marks.length,
+          ids: record.ids,
+          storedId: record.storedId,
+          coreState: record.coreState,
+          working: record.working,
+          selected: record.selected,
+          provisional: record.provisional,
+          typeSlot: Boolean(record.typeSlot)
+        })
+      const same = [item, cluster].every(unit =>
+        memo.units.has(unit) && recordOf(perfApi.unitInfo(unit, memo)) === recordOf(perfApi.unitInfo(unit, null))
+      )
+      const own = perfApi.unitInfo(item, null)
+      const nested = perfApi.unitInfo(cluster, null)
+      const cachedItem = perfApi.unitInfo(item, memo)
+      check(
+        'the prefetched memo record equals the per-unit fallback for a row and a cluster (own key read once, never as a descendant match)',
+        same &&
+          cachedItem.ids.join(',') === 'own-id' &&
+          cachedItem.working === false &&
+          cachedItem.selected === false &&
+          own.ids.join(',') === 'own-id' &&
+          nested.ids.join(',') === 'inner-id' &&
+          nested.provisional === true &&
+          nested.coreState === 'stalled',
+        `same=${same} cached=${JSON.stringify({ ids: cachedItem.ids, working: cachedItem.working, selected: cachedItem.selected })}`
+      )
+    }
   }
 
 }
@@ -5991,8 +6245,8 @@ function chatSwitchFadeChecks() {
   const base = css.slice(baseStart, css.indexOf('}', baseStart) + 1)
 
   check(
-    'defaults: resting rule declares only the fade transition (360ms linear)',
-    /^\s*\{\s*transition: opacity 360ms linear;\s*\}$/.test(base) && !base.includes('opacity: 0'),
+    'defaults: resting rule declares only the fade transition (220ms ease-out)',
+    /^\s*\{\s*transition: opacity 220ms ease-out;\s*\}$/.test(base) && !base.includes('opacity: 0'),
     base.replace(/\s+/g, ' ').slice(0, 120)
   )
 
@@ -6027,10 +6281,13 @@ function chatSwitchFadeChecks() {
   check('fade-only hold rule still blanks the transcript', /transition: none;\s*opacity: 0;\s*\}/.test(fadeOnly))
   check('negative offset sinks from above', api.buildCss({ ...api.PREF_DEFAULTS, translatePx: -8 }).includes('translate: 0 -8px;'))
   check(
-    'easing reaches the transition',
+    'easing reaches the transition (snap uses the bubble entry curve)',
     api.buildCss({ ...api.PREF_DEFAULTS, easing: 'ease-out' }).includes(
-      'transition: opacity 360ms ease-out;'
-    )
+      'transition: opacity 220ms ease-out;'
+    ) &&
+      api.buildCss({ ...api.PREF_DEFAULTS, easing: 'snap' }).includes(
+        'transition: opacity 220ms cubic-bezier(0.16, 1, 0.3, 1);'
+      )
   )
 
   // Preference coercion: a hand-edited storage record must not poison the CSS.
@@ -6039,8 +6296,8 @@ function chatSwitchFadeChecks() {
     api.clampDuration(-5) === 0 &&
       api.clampDuration(9999) === 1000 &&
       api.clampDuration('240') === 240 &&
-      api.clampDuration('abc') === 360 &&
-      api.clampDuration('') === 360
+      api.clampDuration('abc') === 220 &&
+      api.clampDuration('') === 220
   )
   check(
     'offset clamps to -24..24 and falls back on garbage',
@@ -6051,11 +6308,12 @@ function chatSwitchFadeChecks() {
       api.clampOffset(null) === 0
   )
   check(
-    'easing accepts only the three curves, else falls back to linear',
+    'easing accepts only the listed curves, else falls back to the default',
     api.normalizeEasing('linear') === 'linear' &&
       api.normalizeEasing('ease-out') === 'ease-out' &&
-      api.normalizeEasing('steps(4)') === 'linear' &&
-      api.normalizeEasing(undefined) === 'linear'
+      api.normalizeEasing('snap') === 'snap' &&
+      api.normalizeEasing('steps(4)') === 'ease-out' &&
+      api.normalizeEasing(undefined) === 'ease-out'
   )
   check(
     'readPrefsFrom(garbage) yields the defaults',
@@ -6064,7 +6322,7 @@ function chatSwitchFadeChecks() {
   )
   check(
     'easing options in the bundle match the accepted list',
-    api.EASINGS.join(',') === 'ease,ease-out,linear' &&
+    api.EASINGS.join(',') === 'snap,ease-out,ease,linear' &&
       api.EASINGS.every(
         option =>
           typeof api.MESSAGES.zh.settings.easing[option] === 'string' &&
@@ -6107,7 +6365,7 @@ function chatSwitchFadeChecks() {
     'save lands in storage clamped and re-renders the live stylesheet',
     storageData[api.PREF_KEY]?.durationMs === 320 &&
       storageData[api.PREF_KEY]?.translatePx === 0 &&
-      created[0].textContent.includes('transition: opacity 320ms linear;')
+      created[0].textContent.includes('transition: opacity 320ms ease-out;')
   )
 
   api.savePrefs({ durationMs: 99999, translatePx: -999, easing: 'bogus' })
@@ -6116,7 +6374,7 @@ function chatSwitchFadeChecks() {
     'out-of-range and bogus values clamp before they reach the CSS',
     storageData[api.PREF_KEY]?.durationMs === 1000 &&
       storageData[api.PREF_KEY]?.translatePx === -24 &&
-      storageData[api.PREF_KEY]?.easing === 'linear' &&
+      storageData[api.PREF_KEY]?.easing === 'ease-out' &&
       created[0].textContent.includes('translate: 0 -24px;')
   )
 
@@ -6460,7 +6718,7 @@ function veneerChecks() {
       'bubble-process line height 16 px',
       'project expand-collapse tween 180 ms linear',
       'cubic-bezier(0.45, 0, 0.55, 1) and ease-in',
-      'chat-switch fade 360 ms, offset 0, linear'
+      'chat-switch fade 220 ms, offset 0, ease-out'
     ]
     const text = desc.join(' ').replace(/\s+/g, ' ')
     const missingDefaults = expectedPhrases.filter(phrase => !text.includes(phrase))
@@ -7689,6 +7947,32 @@ async function gitopsFixRegressionChecks() {
       }
     }
   }
+
+  // 响应速度：扫描先出列表再逐行补状态；未跟踪行不探 /tgit；输入/悬停/滚动不再重渲染列表。
+  check('scan asks for probe=0 and fills pending rows in after the list paints',
+    source.includes("${fresh ? '&fresh=1' : ''}&probe=0") &&
+      source.includes('const rest = found.filter((r) => r.pending && normPath(r.path) !== normPath(pick.path))') &&
+      source.includes('if (rest.length) probeRows(rest)') &&
+      source.includes('probeRows = useCallback((rows) => {') &&
+      source.includes('Math.min(4, queue.length)'))
+  check('a pending row says it is loading and a failed one reports the reason',
+    source.includes("children: r.pending ? '…' : r.error ? t('git.unreadable')") &&
+      source.includes('? { ...r, pending: false, error: err.message }'))
+  check('an untracked row skips the TortoiseGit probe',
+    source.includes("for (const route of code === '??' ? ['/open', '/vscode'] : ['/tgit', '/open', '/vscode']) {"))
+  check('both lists are memoised against parent re-renders',
+    source.includes('const FileList = memo(function FileList(') &&
+      source.includes('const SearchList = memo(function SearchList(') &&
+      source.includes('const files = (status && status.files) || NO_FILES'))
+  check('scroll coalesces to one frame and skips same-window updates',
+    source.includes('function useWindowScroll(total, virtual) {') &&
+      source.includes('return start === oldStart && end === oldEnd ? v : { ...v, top }') &&
+      source.includes('raf.current = requestAnimationFrame(() => {'))
+  check('the visible-file filter reuses a pre-lowered listing',
+    source.includes('const lowerFiles = useMemo(() => fileList.map((p) => p.toLowerCase()), [fileList])') &&
+      source.includes('if (term && !lowerFiles[i].includes(term)) return false'))
+  check('sorted tree children are cached on the node',
+    source.includes('const sortedKids = (node) => (node._kids || (node._kids = [...node.children.values()].sort'))
 }
 
 // ── run ──────────────────────────────────────────────────────────────────────

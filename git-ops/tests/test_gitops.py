@@ -720,6 +720,23 @@ class GitOpsTests(unittest.TestCase):
         paths = [r["path"] for r in listing["repos"]]
         self.assertIn(str(self.fx.work).replace("\\", "/"), [p.replace("\\", "/") for p in paths])
 
+    def test_scan_without_probe_lists_repos_from_disk(self):
+        def boom(top):
+            raise AssertionError("probe must not run when probe=False")
+
+        real = gitops._probe
+        gitops._probe = boom
+        try:
+            listing = gitops.scan([str(self.fx.root)], 6, True, probe=False)
+        finally:
+            gitops._probe = real
+        by_name = {Path(r["path"]).name: r for r in listing["repos"]}
+        self.assertEqual(by_name["work"]["kind"], "main")
+        self.assertEqual(by_name["lib"]["kind"], "submodule")
+        self.assertIs(by_name["work"]["pending"], True)
+        self.assertEqual(by_name["work"]["branch"], "")
+        self.assertIsNone(by_name["work"]["dirty"])
+
     def test_commit_rejects_bad_input(self):
         self.fx.write(self.fx.work, "a.txt", "a\n")
         with self.assertRaises(gitops.GitOpsError):

@@ -2,7 +2,7 @@
 
 Hermes 桌面端的**外观综合插件**：把原本四个独立插件（`bubble-layout`、`bubble-process`、`sidebar-toolkit`、`chat-switch-fade`）合成一个插件，并新增一个标签条工具模块（`tabs`）。每个功能保留独立作用域和独立拆卸；其中四个外观模块各自还有独立偏好（`tabs` 无偏好、也没有旧独立插件键）。
 
-**Settings ▸ Plugins ▸ Veneer** 一页装下全部设置：五个子开关，前四个开关下方就是该功能的参数区块（`tabs` 只有开关、无参数；控件沿用原插件，部分默认值有调整：bubble-layout 强调色混色 2%、最新消息出现动画 260ms / 10px / snap；bubble-process 行高 16px；sidebar-toolkit 项目展开收起 180ms linear、Agent 卡片展开曲线默认 cubic-bezier(0.45, 0, 0.55, 1)、收起曲线默认 ease-in；chat-switch-fade 360ms / 位移 0 / linear）。插件不再注册旧名独立设置页。
+**Settings ▸ Plugins ▸ Veneer** 一页装下全部设置：五个子开关，前四个开关下方就是该功能的参数区块（`tabs` 只有开关、无参数；控件沿用原插件，部分默认值有调整：bubble-layout 强调色混色 2%、最新消息出现动画 260ms / 10px / snap；bubble-process 行高 16px、状态行动画 140ms 淡入 / 120ms 淡出；sidebar-toolkit 项目展开收起 180ms linear、Agent 卡片展开曲线默认 cubic-bezier(0.45, 0, 0.55, 1)、收起曲线默认 ease-in；chat-switch-fade 220ms / 位移 0 / ease-out，缓动可选 snap）。插件不再注册旧名独立设置页。
 
 | 子开关（命名空间） | 原插件 | 参数区块 |
 |---|---|---|

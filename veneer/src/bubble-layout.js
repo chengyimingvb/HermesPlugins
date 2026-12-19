@@ -93,7 +93,7 @@ const MESSAGES = {
       transparencyHint: '透明度仍由「设置 ▸ 外观 ▸ 消息气泡透明度」控制。',
       enterLabel: '新消息出现动画（ms）',
       enterHint:
-        '0–1000；0 = 关闭动画，气泡直接出现。从下方上浮并淡入，只作用于最新一回合（后面没有更新的消息行），加载历史或切换对话时该对话最新那条也会播一次。',
+        '0–1000；0 = 关闭动画，气泡直接出现。从下方上浮并淡入，只作用于最新一回合（后面没有更新的消息行）；切换对话时整段对话淡入，不再重播气泡动画。',
       enterOffsetLabel: '出现位移（px）',
       enterOffsetHint: '−24–24；正数从下方上浮，负数从上方落下，0 = 只淡入不动。',
       enterEasingLabel: '缓动曲线',
@@ -126,7 +126,7 @@ const MESSAGES = {
       transparencyHint: 'The native transparency setting (Settings ▸ Appearance ▸ Message Bubble) still applies.',
       enterLabel: 'New-message entry animation (ms)',
       enterHint:
-        '0–1000; 0 turns it off and bubbles appear instantly. Rises from below while fading in, newest turn only (no later message row); loading history or switching chats replays it once for that transcript’s newest row.',
+        '0–1000; 0 turns it off and bubbles appear instantly. Rises from below while fading in, newest turn only (no later message row); a chat switch fades the whole transcript in instead of replaying it.',
       enterOffsetLabel: 'Entry offset (px)',
       enterOffsetHint: '−24–24; positive rises from below, negative drops from above, 0 = fade only.',
       enterEasingLabel: 'Easing curve',
@@ -354,7 +354,11 @@ const enterCss = p => {
     `${SCOPE} ${GROUP_SLOT}[${NEWEST_ATTR}] [data-slot='aui_turn-pair']${NOT_HUD} .composer-human-message:not([data-slot='aui_edit-composer-root'] *) {`,
     `  animation: ${ENTER_KEYFRAMES} ${duration}ms ${easing};`,
     '}',
-    `@keyframes ${ENTER_KEYFRAMES} { from { opacity: 0; translate: 0 ${offset}px; } to { opacity: 1; translate: 0 0; } }`
+    `@keyframes ${ENTER_KEYFRAMES} { from { opacity: 0; translate: 0 ${offset}px; } to { opacity: 1; translate: 0 0; } }`,
+    '/* reduced motion: the bubble appears in place (the CSS animation is the only motion) */',
+    '@media (prefers-reduced-motion: reduce) {',
+    `  ${SCOPE} ${GROUP_SLOT}[${NEWEST_ATTR}] [data-slot='aui_turn-pair']${NOT_HUD} .composer-human-message:not([data-slot='aui_edit-composer-root'] *) { animation: none; }`,
+    '}'
   ]
 }
 
@@ -785,10 +789,20 @@ export default {
         return
       }
 
+      // A chat switch already draws the whole transcript in (the fade module):
+      // replaying the entry animation on its newest bubble too reads as a double
+      // motion, so the stamp write stays off while the switch marker is set.
+      const surface =
+        typeof root.closest === 'function' ? root.closest('[data-chat-surface]') : null
+      const quiet =
+        Boolean(surface) &&
+        typeof surface.hasAttribute === 'function' &&
+        surface.hasAttribute('data-session-switching')
+
       const stamp = stampGroup(
         newest === undefined ? newestGroupOf(root) : newest,
         stamped.get(root) || null,
-        animate
+        animate && !quiet
       )
 
       if (stamp) {

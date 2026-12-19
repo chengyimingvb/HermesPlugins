@@ -286,6 +286,11 @@ const STYLE_ID = 'bubble-process-css'
 /** The transcript column — the one scope every transcript hide rule uses. */
 const THREAD_SLOT = '[data-slot="thread"]'
 
+/** Set on the line while its exit fade runs; the module detaches it when that is done. */
+const LEAVING_ATTR = 'data-bp-leaving'
+/** Exit fade duration (ms) — the CSS animation and the detach timer share it. */
+const LINE_LEAVE_MS = 120
+
 /**
  * The line's own look, aligned with core's scaffold rows and, under the Portal
  * (new) shell, with the redesigned live wait row: full ink at the quiet
@@ -312,6 +317,7 @@ const lineCss = p => {
     '  font-variant-numeric: tabular-nums;\n' +
     '  user-select: none;\n' +
     '  pointer-events: none;\n' +
+    '  animation: bubble-process-line-in 140ms ease-out;\n' +
     '}\n' +
     `[data-${LINE_ATTR}] [data-bp-glyph-cell] {\n` +
   '  display: grid;\n' +
@@ -385,11 +391,22 @@ const lineCss = p => {
   '  font-family: var(--portal-font-signal, inherit);\n' +
   '  font-size: var(--portal-type-meta-size, 0.75rem);\n' +
   '}\n' +
+  '@keyframes bubble-process-line-in { from { opacity: 0; translate: 0 4px; } }\n' +
+  '@keyframes bubble-process-line-out { to { opacity: 0; translate: 0 2px; } }\n' +
+  `[data-${LINE_ATTR}][${LEAVING_ATTR}] {\n` +
+  `  animation: bubble-process-line-out ${LINE_LEAVE_MS}ms ease-in forwards;\n` +
+  '}\n' +
   '@media (prefers-reduced-motion: reduce) {\n' +
+  `  [data-${LINE_ATTR}],\n` +
+  `  [data-${LINE_ATTR}][${LEAVING_ATTR}] {\n` +
+  '    animation: none;\n' +
+  '  }\n' +
   `  :root[data-shell="portal"] [data-${LINE_ATTR}] [data-bp-glyph="spin"] {\n` +
   '    animation: none;\n' +
   '  }\n' +
   '}\n' +
+  `:root[data-renderer-animations-paused] [data-${LINE_ATTR}],\n` +
+  `:root[data-renderer-animations-paused] [data-${LINE_ATTR}][${LEAVING_ATTR}],\n` +
   `:root[data-renderer-animations-paused] [data-${LINE_ATTR}] [data-bp-glyph="spin"] {\n` +
   '  animation: none !important;\n' +
   '}\n'
@@ -633,6 +650,7 @@ export default {
     // element object survives resetLine()/stopTurn() for reuse, so an idle
     // reset line is stale state, not a detachment that needs repairing.
     let lineMounted = false
+    let leaveTimer = null
     let tickArmed = false
     let repaintPending = false
     let lastFoldSweep = 0
@@ -659,7 +677,9 @@ export default {
         return ctx.setTimeout(fn, ms)
       }
 
-      return window.setTimeout(fn, ms)
+      const id = window.setTimeout(fn, ms)
+
+      return () => clearTimeout(id)
     }
 
     const setActivity = next => {
@@ -702,7 +722,23 @@ export default {
       setText(line.timer, `${turnSeconds(turnStartedAt)}s`)
     }
 
-    const resetLine = () => {
+    /** Cancel a fade-out still in flight (a re-shown line must not be detached). */
+    const clearLeaving = () => {
+      if (leaveTimer) {
+        const cancel = leaveTimer
+        leaveTimer = null
+        cancel()
+      }
+
+      if (line?.el.hasAttribute(LEAVING_ATTR)) {
+        line.el.removeAttribute(LEAVING_ATTR)
+      }
+    }
+
+    /** Take the line out of the DOM now (dispose, or a line already detached). */
+    const detachLine = () => {
+      clearLeaving()
+
       if (line?.el.parentNode) {
         line.el.parentNode.removeChild(line.el)
       }
@@ -710,35 +746,85 @@ export default {
       lineMounted = false
     }
 
+    /**
+     * Unmount the line: it fades out in place and detaches when the exit
+     * animation is done, so the room it holds does not vanish in one frame. A
+     * turn that restarts cancels the fade (ensureLine re-mounts the line);
+     * dispose and an already-detached line detach at once.
+     */
+    const resetLine = immediate => {
+      if (!line) {
+        return
+      }
+
+      if (immediate || disposed || !line.el.parentNode) {
+        detachLine()
+
+        return
+      }
+
+      lineMounted = false
+
+      if (leaveTimer || line.el.hasAttribute(LEAVING_ATTR)) {
+        return
+      }
+
+      line.el.setAttribute(LEAVING_ATTR, '')
+
+      leaveTimer = scheduleTimeout(() => {
+        leaveTimer = null
+
+        if (line?.el.hasAttribute(LEAVING_ATTR)) {
+          detachLine()
+        }
+      }, LINE_LEAVE_MS)
+    }
+
+    /** One document-wide pass per paint: every chat surface and every transcript thread. */
+    const transcriptLists = () => {
+      const surfaces = []
+      const threads = []
+
+      for (const node of document.querySelectorAll('[data-chat-surface], [data-slot="thread"]')) {
+        if (typeof node.getAttribute === 'function' && node.getAttribute('data-slot') === 'thread') {
+          threads.push(node)
+        } else {
+          surfaces.push(node)
+        }
+      }
+
+      return { surfaces, threads }
+    }
+
     /** The focused chat surface chosen from layout attributes only (no getClientRects). */
-    const focusedSurface = () => {
+    const focusedSurface = surfaces => {
       if (typeof document === 'undefined') {
         return null
       }
 
       const stored = host.state.focusedStoredSessionId?.get?.() ?? null
       const tileAnchor = stored ? `session-tile:${stored}` : null
-      const surfaces = [...document.querySelectorAll('[data-chat-surface]')]
+      const list = surfaces || [...document.querySelectorAll('[data-chat-surface]')]
 
-      if (surfaces.length === 0) {
+      if (list.length === 0) {
         return null
       }
 
       return (
-        (tileAnchor && surfaces.find(s => s.getAttribute('data-session-anchor') === tileAnchor)) ||
-        surfaces.find(s => s.getAttribute('data-session-anchor') === 'workspace') ||
-        surfaces.find(s => !s.hasAttribute('data-chat-unfocused')) ||
+        (tileAnchor && list.find(s => s.getAttribute('data-session-anchor') === tileAnchor)) ||
+        list.find(s => s.getAttribute('data-session-anchor') === 'workspace') ||
+        list.find(s => !s.hasAttribute('data-chat-unfocused')) ||
         null
       )
     }
 
     /** The visible thread that belongs to the focused chat. */
-    const focusedThread = () => {
+    const focusedThread = (surfaces, threads) => {
       if (typeof document === 'undefined') {
         return null
       }
 
-      const surface = focusedSurface()
+      const surface = focusedSurface(surfaces)
 
       if (surface) {
         const candidate = surface.querySelector(THREAD_SLOT) || null
@@ -750,7 +836,7 @@ export default {
 
       let thread = null
 
-      for (const candidate of document.querySelectorAll(THREAD_SLOT)) {
+      for (const candidate of threads || document.querySelectorAll(THREAD_SLOT)) {
         if (candidate.getClientRects().length === 0) {
           continue
         }
@@ -834,26 +920,61 @@ export default {
      * older than the one on screen cannot belong to a running turn, so a stale
      * marker on it never pulls the line off the new prompt.
      */
+    const LIVE_PAIR_SLOT = '[data-slot="aui_turn-pair"]'
+    const LIVE_PAIR_CONTENT = '[data-slot="aui_assistant-message-content"]'
+
+    /**
+     * The live turn's pair: the newest pair that already holds assistant
+     * content, else the newest busy pair looking back a group, else the newest
+     * pair. Walks the content root's message groups from the END (one or two
+     * siblings in practice) instead of querying every turn pair in a long
+     * transcript on each repaint. Core renders one turn pair per message group
+     * (TurnRow's data-slot="aui_turn-pair"), which this walk relies on.
+     */
     const livePairIn = thread => {
-      const pairs = thread.querySelectorAll('[data-slot="aui_turn-pair"]')
-      const last = pairs[pairs.length - 1]
+      const content = thread.querySelector('[data-slot="aui_thread-content"]')
+      let group = content ? content.lastElementChild : null
+      let last = null
+
+      while (group) {
+        if (group.getAttribute('data-slot') === 'aui_message-group') {
+          last = group.querySelector(LIVE_PAIR_SLOT)
+
+          if (last) {
+            break
+          }
+        }
+
+        group = group.previousElementSibling
+      }
 
       if (!last) {
         return null
       }
 
-      if (last.querySelector('[data-slot="aui_assistant-message-content"]')) {
+      if (last.querySelector(LIVE_PAIR_CONTENT)) {
         return last
       }
 
-      for (let i = pairs.length - 2; i >= 0; i--) {
-        if (pairIsBusy(pairs[i])) {
-          return pairs[i]
+      let prev = last.closest('[data-slot="aui_message-group"]')
+      prev = prev ? prev.previousElementSibling : null
+
+      while (prev) {
+        if (prev.getAttribute('data-slot') === 'aui_message-group') {
+          const pair = prev.querySelector(LIVE_PAIR_SLOT)
+
+          if (pair) {
+            if (pairIsBusy(pair)) {
+              return pair
+            }
+
+            if (pair.querySelector(LIVE_PAIR_CONTENT)) {
+              break
+            }
+          }
         }
 
-        if (pairs[i].querySelector('[data-slot="aui_assistant-message-content"]')) {
-          break
-        }
+        prev = prev.previousElementSibling
       }
 
       return last
@@ -888,6 +1009,8 @@ export default {
       if (!line) {
         line = makeLine()
       }
+
+      clearLeaving()
 
       if (line.el.parentNode !== anchor) {
         anchor.appendChild(line.el)
@@ -1105,7 +1228,7 @@ export default {
      * count from their own DOM because gateway events carry runtime session
      * ids the DOM does not.
      */
-    const paintOtherPanes = skipThread => {
+    const paintOtherPanes = (skipThread, lists) => {
       if (typeof document === 'undefined') {
         return
       }
@@ -1117,11 +1240,11 @@ export default {
       let focusedOwner = null
 
       if (!skipThread) {
-        const surface = focusedSurface()
+        const surface = focusedSurface(lists?.surfaces)
         focusedOwner = surface && typeof surface.contains === 'function' ? surface : null
       }
 
-      for (const thread of document.querySelectorAll(THREAD_SLOT)) {
+      for (const thread of lists?.threads || document.querySelectorAll(THREAD_SLOT)) {
         if (thread === skipThread) {
           continue
         }
@@ -1295,18 +1418,24 @@ export default {
       }
 
       // A stored-open fold only needs closing after a turn settles or a transcript
-      // renders; the whole-document query was paid on every 200ms repaint of a stream.
+      // renders: while a turn is live the current turn has no settled work
+      // summary yet, so the document-wide sweep waits — and the throttle
+      // restarts, so the first idle paint after the turn sweeps the fold even
+      // on a short turn.
       const at = Date.now()
+      const turnLive = $turn.get()
 
-      if (at - lastFoldSweep >= 1000) {
+      if (turnLive) {
+        lastFoldSweep = 0
+      } else if (at - lastFoldSweep >= 1000) {
         lastFoldSweep = at
         collapseOpenWorkFolds()
       }
 
       // Even when the focused chat is idle, another visible pane may be
       // running: keep scanning here so its grip line is discovered/mounted.
-      const turnLive = $turn.get()
-      const focusThread = turnLive ? focusedThread() : null
+      const lists = typeof document === 'undefined' ? null : transcriptLists()
+      const focusThread = turnLive ? focusedThread(lists?.surfaces, lists?.threads) : null
 
       if (turnLive) {
         if (focusThread) {
@@ -1330,7 +1459,7 @@ export default {
       // Only OTHER visible panes are scanned: the focused chat keeps the event-driven
       // line, so while no turn is live its transcript pays no getClientRects/livePairIn
       // queries here and any leftover pane state on it is dropped.
-      paintOtherPanes(turnLive ? focusThread : null)
+      paintOtherPanes(turnLive ? focusThread : null, lists)
 
       if (anyPaneLive()) {
         armTick()

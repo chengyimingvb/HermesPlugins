@@ -1121,6 +1121,76 @@ function createSweepMemo() {
   return { units: new Map(), core: null }
 }
 
+function createUnitFacts() {
+  return { marks: [], ids: [], working: false, selected: false, provisional: false, typeSlot: null }
+}
+
+/** Fold one UNIT_INFO_SELECTOR node into a unit's facts. */
+function applyUnitNode(facts, node) {
+  const attr = name => (typeof node.getAttribute === 'function' ? node.getAttribute(name) : null)
+  const slot = attr('data-slot')
+
+  if (slot === 'session-status') {
+    facts.marks.push(node)
+  }
+
+  if (slot === 'portal-project-draft-chat' || attr('data-provisional') === 'true') {
+    facts.provisional = true
+  }
+
+  if (attr('data-working') === 'true') {
+    facts.working = true
+  }
+
+  if (attr('aria-current') === 'page') {
+    facts.selected = true
+  }
+
+  const key = attr('data-session-key')
+
+  if (key) {
+    const id = storedIdFromKey(key)
+
+    if (id) {
+      facts.ids.push(id)
+    }
+  }
+
+  if (
+    !facts.typeSlot &&
+    node.classList &&
+    typeof node.classList.contains === 'function' &&
+    node.classList.contains('portal-type-slot')
+  ) {
+    facts.typeSlot = node
+  }
+}
+
+/** Build the memo record for one unit from its collected facts. */
+function finishUnitInfo(unit, facts) {
+  const ownKey = typeof unit.getAttribute === 'function' ? unit.getAttribute('data-session-key') : null
+
+  if (ownKey) {
+    const ownId = storedIdFromKey(ownKey)
+
+    if (ownId) {
+      facts.ids.unshift(ownId)
+    }
+  }
+
+  return {
+    row: unitRow(unit),
+    marks: facts.marks,
+    ids: facts.ids,
+    storedId: ownKey ? storedIdFromKey(ownKey) : '',
+    coreState: facts.marks.length ? facts.marks[0].getAttribute('data-state') || '' : '',
+    working: facts.working,
+    selected: facts.selected,
+    provisional: facts.provisional,
+    typeSlot: facts.typeSlot
+  }
+}
+
 function unitInfo(unit, memo) {
   const cache = memo && memo.units ? memo.units : null
 
@@ -1128,74 +1198,73 @@ function unitInfo(unit, memo) {
     return cache.get(unit)
   }
 
-  const row = unitRow(unit)
-  const marks = []
-  const ids = []
-  let working = false
-  let selected = false
-  let provisional = false
-  let typeSlot = null
+  const facts = createUnitFacts()
   const nodes = typeof unit.querySelectorAll === 'function' ? unit.querySelectorAll(UNIT_INFO_SELECTOR) : []
 
   for (const node of nodes) {
-    const attr = name => (typeof node.getAttribute === 'function' ? node.getAttribute(name) : null)
-    const slot = attr('data-slot')
-
-    if (slot === 'session-status') {
-      marks.push(node)
-    }
-
-    if (slot === 'portal-project-draft-chat' || attr('data-provisional') === 'true') {
-      provisional = true
-    }
-
-    if (attr('data-working') === 'true') {
-      working = true
-    }
-
-    if (attr('aria-current') === 'page') {
-      selected = true
-    }
-
-    const key = attr('data-session-key')
-
-    if (key) {
-      const id = storedIdFromKey(key)
-
-      if (id) {
-        ids.push(id)
-      }
-    }
-
-    if (
-      !typeSlot &&
-      node.classList &&
-      typeof node.classList.contains === 'function' &&
-      node.classList.contains('portal-type-slot')
-    ) {
-      typeSlot = node
-    }
+    applyUnitNode(facts, node)
   }
 
-  const ownKey = typeof unit.getAttribute === 'function' ? unit.getAttribute('data-session-key') : null
-
-  if (ownKey) {
-    const ownId = storedIdFromKey(ownKey)
-
-    if (ownId) {
-      ids.unshift(ownId)
-    }
-  }
-
-  const storedId = ownKey ? storedIdFromKey(ownKey) : ''
-  const coreState = marks.length ? marks[0].getAttribute('data-state') || '' : ''
-  const info = { row, marks, ids, storedId, coreState, working, selected, provisional, typeSlot }
+  const info = finishUnitInfo(unit, facts)
 
   if (cache) {
     cache.set(unit, info)
   }
 
   return info
+}
+
+/**
+ * One query per project list fills the memo for every row it holds: the sweep
+ * used to run one UNIT_INFO_SELECTOR query per row (600 for a 600-row
+ * sidebar). Each matched node is folded into the list's top-level child it
+ * sits INSIDE — a direct child of the list is the unit itself, which the old
+ * per-unit querySelectorAll never returned, so it is skipped here too.
+ */
+function prefetchListUnits(list, memo) {
+  const cache = memo && memo.units ? memo.units : null
+
+  if (!cache || typeof list.querySelectorAll !== 'function') {
+    return
+  }
+
+  const owners = new Map()
+  const ownerOf = node => {
+    let current = node && node.parentElement ? node.parentElement : null
+
+    if (!current || current === list) {
+      return null
+    }
+
+    while (current && current.parentElement !== list) {
+      current = current.parentElement || null
+    }
+
+    return current
+  }
+
+  for (const node of list.querySelectorAll(UNIT_INFO_SELECTOR)) {
+    const owner = ownerOf(node)
+
+    if (!owner) {
+      continue
+    }
+
+    let facts = owners.get(owner)
+
+    if (!facts) {
+      facts = createUnitFacts()
+      owners.set(owner, facts)
+    }
+
+    applyUnitNode(facts, node)
+  }
+
+  for (const [unit, facts] of owners) {
+    if (!cache.has(unit)) {
+      cache.set(unit, finishUnitInfo(unit, facts))
+    }
+  }
 }
 
 function readUnit(unit, memo) {
@@ -1429,6 +1498,8 @@ function sweepProject(chats, prefs, blocked, memo) {
 
     return
   }
+
+  prefetchListUnits(list, memo)
 
   const key = projectKey(chats)
   const expanded = expandedProjects.has(key)

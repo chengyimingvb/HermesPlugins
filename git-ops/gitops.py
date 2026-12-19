@@ -707,8 +707,16 @@ def _canon(path: str) -> str:
     return os.path.normpath(path).replace("\\", "/")
 
 
+def _unprobed(top: str) -> dict:
+    """One repo's row when a scan skipped status probing: the list paints before any git spawn."""
+    return {"path": top.replace("\\", "/"), **_kind(top), "branch": "", "upstream": "",
+            "ahead": None, "behind": None, "dirty": None, "pending": True}
+
+
 def scan(roots: Optional[list[str]], depth: int = 6, submodules: bool = True,
-         workers: int = SCAN_WORKERS, fresh: bool = False) -> dict:
+         workers: int = SCAN_WORKERS, fresh: bool = False, probe: bool = True) -> dict:
+    """``probe=False`` answers the list from disk alone: each row carries ``pending`` and the
+    caller fills its branch/dirty in with its own status read, so a big tree paints at once."""
     roots = [os.path.abspath(os.path.expanduser(r)) for r in (roots or [])]
     if not roots:
         raise GitOpsError("no roots to scan")
@@ -730,7 +738,9 @@ def scan(roots: Optional[list[str]], depth: int = 6, submodules: bool = True,
             continue
     ordered = sorted(tops.values())
     scope = getattr(_DEADLINE, "scope", None)
-    if len(ordered) <= 1:
+    if not probe:
+        probed = [_unprobed(t) for t in ordered]
+    elif len(ordered) <= 1:
         probed = [_probe(t) for t in ordered]
     else:
         with ThreadPoolExecutor(max_workers=max(1, min(workers, len(ordered)))) as pool:

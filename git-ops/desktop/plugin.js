@@ -7,7 +7,7 @@ import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger
 } from '@hermes/plugin-sdk'
 import { jsx, jsxs } from 'react/jsx-runtime'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 let rest = null
 // The plugin context, kept for its SCOPED lifecycle doors (setTimeout / storage). A bare
@@ -85,8 +85,11 @@ const longestPath = (paths, at) => {
 const statusSig = (st) => st.sig || `${st.head || ''}|${(st.files || []).length}`
 
 // Two repo rows describe the same repo: the scan-built one and the one a /status folds in.
-const foldRow = (row, st) => ({ ...row, branch: st.branch, upstream: st.upstream,
+// A successful read also clears `pending`/`error`: a scan with probe=0 fills rows in after.
+const foldRow = (row, st) => ({ ...row, pending: false, error: '', branch: st.branch, upstream: st.upstream,
   ahead: st.ahead, behind: st.behind, dirty: (st.files || []).length })
+// Stable empty list: `files || []` would hand the memoised FileList a fresh prop every render.
+const NO_FILES = []
 
 const GET_TIMEOUT = 150000
 // Every mutating POST is budgeted server-side (REST_BUDGET = 300s in gitops.py: the call
@@ -665,24 +668,30 @@ const MONO = { fontFamily: 'var(--font-mono, ui-monospace)' }
 // 1fr open and 0fr closed, and CSS transitions the row to the content's own height, so the
 // panel grows and shrinks without a max-height guess. The clipping child carries no padding
 // (padding there would leave a sliver at the collapsed end); the panel's padding sits one
-// level deeper. Closed also drops the subtree from focus and the accessibility tree
-// (visibility: hidden, delayed until the close transition ends) and pulls back the flex gap
-// the zero-height wrapper would otherwise add beside its neighbours (the pane's gap-2 is
-// 0.5rem), so the closed layout matches a wrapper that was absent. `prefers-reduced-motion`
-// drops both transitions.
+// level deeper. Open is 220ms on an expo-out curve with the inner content fading and sliding
+// in 30ms behind it; close is a quicker 140ms on an ease-in, with the margin snapping back
+// instead of animating a second layout property. Closed also drops the subtree from focus and
+// the accessibility tree (visibility: hidden, delayed until the close transition ends) and
+// pulls back the flex gap the zero-height wrapper would otherwise add beside its neighbours
+// (the pane's gap-2 is 0.5rem), so the closed layout matches a wrapper that was absent.
+// `prefers-reduced-motion` drops every transition this stylesheet adds.
 const STYLE_ID = 'git-ops-css'
-const EASE = 'cubic-bezier(0.2, 0.8, 0.2, 1)'
+// One motion vocabulary for every transition the plugin adds: an expo-out curve for things
+// arriving (open, hover reveal) and an ease-in for things leaving, so the arrow, the panel
+// and its content all settle together instead of each keeping Tailwind's default ease.
+const EASE = 'cubic-bezier(0.22, 1, 0.36, 1)'
+const EASE_IN = 'cubic-bezier(0.4, 0, 1, 1)'
 const CSS = `.gitops-search-body {
   display: grid;
   grid-template-rows: 0fr;
   opacity: 0;
   visibility: hidden;
   margin-top: -0.5rem;
+  contain: layout paint;
   transition:
-    grid-template-rows 180ms ${EASE},
-    opacity 180ms ${EASE},
-    margin-top 180ms ${EASE},
-    visibility 0s linear 180ms;
+    grid-template-rows 140ms ${EASE_IN},
+    opacity 140ms ${EASE_IN},
+    visibility 0s linear 140ms;
 }
 .gitops-search-body[data-open='true'] {
   grid-template-rows: 1fr;
@@ -690,18 +699,59 @@ const CSS = `.gitops-search-body {
   visibility: visible;
   margin-top: 0;
   transition:
-    grid-template-rows 180ms ${EASE},
-    opacity 180ms ${EASE},
-    margin-top 180ms ${EASE},
+    grid-template-rows 220ms ${EASE},
+    opacity 200ms ${EASE},
     visibility 0s;
 }
 .gitops-search-body > * {
   min-height: 0;
   overflow: hidden;
 }
+.gitops-search-content {
+  opacity: 0;
+  transform: translateY(-6px);
+  transition:
+    opacity 140ms ${EASE_IN},
+    transform 140ms ${EASE_IN};
+}
+.gitops-search-body[data-open='true'] .gitops-search-content {
+  opacity: 1;
+  transform: none;
+  transition:
+    opacity 200ms ${EASE} 30ms,
+    transform 220ms ${EASE} 30ms;
+}
+.gitops-chevron {
+  transition: transform 180ms ${EASE};
+}
+.gitops-row {
+  transition: background-color 90ms ease-out;
+}
+.gitops-repo-row {
+  transition: background-color 120ms ease-out, border-color 120ms ease-out;
+}
+.gitops-copy {
+  opacity: 0;
+  pointer-events: none;
+  transform: translateX(-2px);
+  transition: opacity 140ms ease-out, transform 140ms ease-out;
+}
+.gitops-row:hover .gitops-copy,
+.gitops-row:focus-within .gitops-copy,
+.gitops-copy[data-copied='true'] {
+  opacity: 1;
+  pointer-events: auto;
+  transform: none;
+}
 @media (prefers-reduced-motion: reduce) {
   .gitops-search-body,
-  .gitops-search-body[data-open='true'] {
+  .gitops-search-body[data-open='true'],
+  .gitops-search-content,
+  .gitops-search-body[data-open='true'] .gitops-search-content,
+  .gitops-chevron,
+  .gitops-row,
+  .gitops-repo-row,
+  .gitops-copy {
     transition: none;
   }
 }`
@@ -813,9 +863,11 @@ function CheckIcon() {
 const COPIED_MS = 1200
 
 // The row's copy door, shared by the changed-file rows and the search/tree rows (directories
-// included). Revealed and clickable from the list's `hovered` state, so the hit area follows
-// the fade; the click answers with a check for a moment (kept visible if the pointer leaves).
-function CopyPathButton({ path, show, onFocus, onBlur }) {
+// included). Its reveal and hit area are pure CSS (`.gitops-copy` / `.gitops-row:hover`), so
+// hovering a row costs no React render and the fade starts on the same frame as the pointer;
+// a click answers with a check for a moment (kept visible via `data-copied` if the pointer
+// leaves).
+function CopyPathButton({ path }) {
   const t = usePluginI18n(ID)
   const [copied, setCopied] = useState(false)
   const cancelRef = useRef(null)
@@ -823,16 +875,10 @@ function CopyPathButton({ path, show, onFocus, onBlur }) {
   const label = copied ? t('tip.copied') : t('tip.copyPath')
   return jsx('button', {
     type: 'button',
-    className: 'ml-1 shrink-0 cursor-pointer rounded px-1 py-0.5',
-    style: {
-      opacity: show || copied ? 1 : 0,
-      pointerEvents: show || copied ? 'auto' : 'none',
-      transition: 'opacity 120ms'
-    },
+    className: 'gitops-copy ml-1 shrink-0 cursor-pointer rounded px-1 py-0.5',
+    'data-copied': copied ? 'true' : 'false',
     title: label,
     'aria-label': label,
-    onFocus,
-    onBlur,
     onClick: async (e) => {
       e.stopPropagation()
       if (!(await copyPath(path))) return
@@ -929,21 +975,46 @@ function DiffBody({ text }) {
   })
 }
 
+// Windowed rows follow scroll through one animation frame: scroll events fire several times
+// a frame, and a scroll that stays inside the same 24px row band changes nothing the list
+// would draw — the state update (and the re-render it would cause) is skipped then.
+function useWindowScroll(total, virtual) {
+  const [view, setView] = useState({ top: 0, height: 320 })
+  const pending = useRef(0)
+  const raf = useRef(0)
+  useEffect(() => () => { if (raf.current) cancelAnimationFrame(raf.current) }, [])
+  const onScroll = (e) => {
+    if (!virtual) return
+    // Read scrollTop before the event's currentTarget is nulled, not inside the rAF callback.
+    pending.current = e.currentTarget ? e.currentTarget.scrollTop : 0
+    if (raf.current) return
+    raf.current = requestAnimationFrame(() => {
+      raf.current = 0
+      const top = pending.current
+      setView((v) => {
+        const start = Math.max(0, Math.floor(top / ROW) - 6)
+        const end = Math.min(total, Math.ceil((top + v.height) / ROW) + 6)
+        const oldStart = Math.max(0, Math.floor(v.top / ROW) - 6)
+        const oldEnd = Math.min(total, Math.ceil((v.top + v.height) / ROW) + 6)
+        return start === oldStart && end === oldEnd ? v : { ...v, top }
+      })
+    })
+  }
+  return [view, setView, onScroll]
+}
+
 // Rows are windowed past VIRTUAL_AFTER entries: a repo with thousands of dirty files
 // must not put thousands of checkboxes in the DOM on every status poll. `pickedSet` is a
 // Set, never the array: `picked.includes()` inside a row is O(picked) per row, which a
-// repo with hundreds of selected files felt on every render.
-function FileList({ browserSuffixes, files, pickedSet, onPick, onOpen }) {
+// repo with hundreds of selected files felt on every render. Memoised: typing in the commit
+// message or the search inputs re-renders the pane every keystroke, and the list must not
+// follow it while none of its props moved.
+const FileList = memo(function FileList({ browserSuffixes, files, pickedSet, onPick, onOpen }) {
   const t = usePluginI18n(ID)
   const ref = useRef(null)
-  const [view, setView] = useState({ top: 0, height: 320 })
-  // Which row the pointer (or keyboard focus) is on. The copy button's reveal is a VALUE here,
-  // not a `group-hover:` class: a plugin only gets the utilities the app's Tailwind build already
-  // emitted, and `group-hover:pointer-events-auto` is not one of them (core reveals its own
-  // controls through NAMED groups — `/tab`, `/status-row`, `/project-header`). The clickable class
-  // therefore never existed: the button faded in and every click fell through to the row, which
-  // opened the file instead of copying its path.
-  const [hovered, setHovered] = useState(null)
+  const total = files.length
+  const virtual = total > VIRTUAL_AFTER
+  const [view, setView, onScroll] = useWindowScroll(total, virtual)
   useEffect(() => {
     const el = ref.current
     if (!el || typeof ResizeObserver === 'undefined') return undefined
@@ -951,19 +1022,14 @@ function FileList({ browserSuffixes, files, pickedSet, onPick, onOpen }) {
     ro.observe(el)
     return () => ro.disconnect()
   }, [])
-  const total = files.length
-  const virtual = total > VIRTUAL_AFTER
   const start = virtual ? Math.max(0, Math.floor(view.top / ROW) - 6) : 0
   const end = virtual ? Math.min(total, Math.ceil((view.top + view.height) / ROW) + 6) : total
   const renderRow = (f) => {
     const stColor = codeColor(f.code)
     const stStyle = stColor ? { color: stColor } : undefined
-    const showCopy = hovered === f.path
     return jsxs('div', {
-      className: 'group flex items-center gap-2 rounded px-1 text-xs hover:bg-(--ui-row-hover-background)',
+      className: 'gitops-row flex items-center gap-2 rounded px-1 text-xs hover:bg-(--ui-row-hover-background)',
       style: { height: ROW },
-      onMouseEnter: () => setHovered(f.path),
-      onMouseLeave: () => setHovered((h) => (h === f.path ? null : h)),
       children: [
         jsx('input', {
           type: 'checkbox',
@@ -981,24 +1047,15 @@ function FileList({ browserSuffixes, files, pickedSet, onPick, onOpen }) {
           ]
         }),
         // Same door as a tree row: the row body opens the diff, so copying the repo-relative
-        // path needs its own button. Hidden by opacity only, so the path column never shifts —
-        // and the hit area follows the fade (inline, see `hovered`), so a click on the invisible
-        // corner still opens the row.
-        jsx(CopyPathButton, {
-          path: f.path,
-          show: showCopy,
-          onFocus: () => setHovered(f.path),
-          onBlur: () => setHovered((h) => (h === f.path ? null : h))
-        })
+        // path needs its own button. Pure CSS reveal (see `.gitops-copy`), so the row hover
+        // costs no render and the hit area turns clickable in the same style pass.
+        jsx(CopyPathButton, { path: f.path })
       ]
     }, f.path + f.code)
   }
   return jsx('div', {
     ref,
-    // Read scrollTop into a local BEFORE setView: React nulls e.currentTarget once the
-    // handler returns, and the functional updater may run later — dereferencing it there
-    // throws 'Cannot read properties of null (reading scrollTop)' and kills the pane.
-    onScroll: (e) => { if (virtual) { const st = e.currentTarget ? e.currentTarget.scrollTop : 0; setView((v) => (v.top === st ? v : { ...v, top: st })) } setHovered((h) => (h === null ? h : null)) },
+    onScroll,
     className: 'min-h-0 flex-1 overflow-auto rounded border p-1',
     style: STROKE,
     children: jsx('div', {
@@ -1009,7 +1066,7 @@ function FileList({ browserSuffixes, files, pickedSet, onPick, onOpen }) {
       })
     })
   })
-}
+})
 
 // Windowed the same way FileList does: past VIRTUAL_AFTER entries, only the visible
 // window sits in the DOM, driven by scroll position.
@@ -1022,20 +1079,15 @@ function FileList({ browserSuffixes, files, pickedSet, onPick, onOpen }) {
 //
 // File rows share one click/hover contract in both modes: click = open in the editor,
 // hover = reveal the copy button.
-function SearchList({ all, browserSuffixes, deleted, files, filterActive, onOpen }) {
+const SearchList = memo(function SearchList({ all, browserSuffixes, deleted, files, filterActive, onOpen }) {
   const t = usePluginI18n(ID)
   // Only the tooltip needs it: which editor a file row opens comes from the /open door the
   // pane sends, so the tree quotes that same preference instead of a fixed "Winc / VS Code".
   const editor = useValue($prefs).editor
   const ref = useRef(null)
-  const [view, setView] = useState({ top: 0, height: 320 })
   // null = "user hasn't expanded anything yet" → all dirs start collapsed;
   // the first toggle materialises a concrete Set and keeps its state from then on.
   const [expanded, setExpanded] = useState(null)
-  // The copy button's reveal, same reason as FileList: the class-based door
-  // (`group-hover:pointer-events-auto`) is never emitted for a plugin, so the button has to be
-  // revealed and made clickable from a value.
-  const [hovered, setHovered] = useState(null)
   useEffect(() => {
     const el = ref.current
     if (!el || typeof ResizeObserver === 'undefined') return undefined
@@ -1085,12 +1137,13 @@ function SearchList({ all, browserSuffixes, deleted, files, filterActive, onOpen
     }
     if (!tree) return []
     const rows = []
+    // Folders first, then files; alphabetical within each group. The sorted child list is
+    // cached on the tree node: expanding a folder rebuilds `rows` but must not re-sort the
+    // whole directory tree (localeCompare over thousands of siblings) on every toggle.
+    const sortedKids = (node) => (node._kids || (node._kids = [...node.children.values()].sort((a, b) =>
+      a.isDir === b.isDir ? a.name.localeCompare(b.name) : a.isDir ? -1 : 1)))
     const walk = (node, depth) => {
-      // Folders first, then files; alphabetical within each group.
-      const kids = [...node.children.values()].sort((a, b) =>
-        a.isDir === b.isDir ? a.name.localeCompare(b.name) : a.isDir ? -1 : 1
-      )
-      for (const child of kids) {
+      for (const child of sortedKids(node)) {
         rows.push({ path: child.path, name: child.name, depth, isDir: child.isDir })
         if (child.isDir && child.children && open.has(child.path)) walk(child, depth + 1)
       }
@@ -1100,6 +1153,7 @@ function SearchList({ all, browserSuffixes, deleted, files, filterActive, onOpen
   }, [filterActive, onDiskFlat, tree, open])
   const total = items.length
   const virtual = total > VIRTUAL_AFTER
+  const [view, setView, onScroll] = useWindowScroll(total, virtual)
   const start = virtual ? Math.max(0, Math.floor(view.top / ROW) - 6) : 0
   const end = virtual ? Math.min(total, Math.ceil((view.top + view.height) / ROW) + 6) : total
   // A plain-string key takes no arguments, so only the editor tip is parameterised: the row
@@ -1109,18 +1163,15 @@ function SearchList({ all, browserSuffixes, deleted, files, filterActive, onOpen
     : t('tip.openFile', editorName(editor)))
   const renderRow = (it) => {
     const isOpen = it.isDir && open.has(it.path)
-    const showCopy = hovered === it.path
     return jsxs('div', {
-      className: 'group flex min-w-0 cursor-pointer items-center gap-2 rounded px-1 text-xs hover:bg-(--ui-row-hover-background)',
+      className: 'gitops-row flex min-w-0 cursor-pointer items-center gap-2 rounded px-1 text-xs hover:bg-(--ui-row-hover-background)',
       style: { height: ROW, paddingLeft: 4 + it.depth * 12 },
       title: it.isDir ? it.path : `${it.path} · ${fileTip(it.path)}`,
       onClick: () => (it.isDir ? toggle(it.path) : void onOpen(it.path)),
-      onMouseEnter: () => setHovered(it.path),
-      onMouseLeave: () => setHovered((h) => (h === it.path ? null : h)),
       children: [
         it.isDir
           ? jsx('svg', {
-              className: 'shrink-0 text-(--ui-text-tertiary) transition-transform duration-150',
+              className: 'gitops-chevron shrink-0 text-(--ui-text-tertiary)',
               style: { transform: isOpen ? 'rotate(90deg)' : 'rotate(0deg)', width: 14, height: 14 },
               viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': true,
               children: jsx('path', { d: 'M6 4l4 4-4 4', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round' })
@@ -1133,23 +1184,14 @@ function SearchList({ all, browserSuffixes, deleted, files, filterActive, onOpen
           children: it.name
         }),
         // The row opens the file (or toggles the folder), so copying its repo-relative path
-        // needs its own door — directory rows included. Revealed from `hovered` (see above) —
-        // the hit area follows the fade, so a click on the invisible corner still opens the row.
-        jsx(CopyPathButton, {
-          path: it.path,
-          show: showCopy,
-          onFocus: () => setHovered(it.path),
-          onBlur: () => setHovered((h) => (h === it.path ? null : h))
-        })
+        // needs its own door — directory rows included. Pure CSS reveal (see `.gitops-copy`).
+        jsx(CopyPathButton, { path: it.path })
       ]
     }, it.path)
   }
   return jsx('div', {
     ref,
-    // Read scrollTop into a local BEFORE setView: React nulls e.currentTarget once the
-    // handler returns, and the functional updater may run later — dereferencing it there
-    // throws 'Cannot read properties of null (reading scrollTop)' and kills the pane.
-    onScroll: (e) => { if (virtual) { const st = e.currentTarget ? e.currentTarget.scrollTop : 0; setView((v) => (v.top === st ? v : { ...v, top: st })) } setHovered((h) => (h === null ? h : null)) },
+    onScroll,
     className: 'max-h-64 min-h-0 overflow-auto rounded border p-1',
     style: STROKE,
     children: total
@@ -1162,7 +1204,7 @@ function SearchList({ all, browserSuffixes, deleted, files, filterActive, onOpen
         })
       : jsx('div', { className: 'p-1', style: MUTED, children: filterActive ? t('search.empty') : t('search.emptyRepo') })
   })
-}
+})
 
 // ── operation log ────────────────────────────────────────────────────────
 // What each mutation actually RAN, as the backend recorded it (`log` on the answer). A
@@ -1825,14 +1867,34 @@ function GitPane() {
         ? foldRow(r, st)
         : r)))
     } catch (err) {
+      // A pending row that cannot be read says so instead of sitting on "…" forever.
+      setRepos((prev) => prev.map((r) => (normPath(r.path) === normPath(path)
+        ? { ...r, pending: false, error: err.message }
+        : r)))
       console.warn('[git-ops] row status', err.message)
     }
   }, [base])
 
+  // /repos?probe=0 paints the list without a git spawn per repo; each pending row then asks
+  // for its own status, four at a time so a big tree does not spawn the whole fleet at once.
+  const probeRows = useCallback((rows) => {
+    const queue = rows.filter((r) => r && r.pending)
+    if (!queue.length) return
+    let next = 0
+    const worker = async () => {
+      while (next < queue.length) {
+        const row = queue[next++]
+        await refreshRow(row.path)
+      }
+    }
+    void Promise.all(Array.from({ length: Math.min(4, queue.length) }, worker))
+  }, [refreshRow])
+
   // The workspace IS the root: no editing, and a workspace switch re-scans and re-selects.
   // `fresh` is the manual-refresh door: the backend memoises its directory walk for 30s
   // (that is what keeps a short-name resolve cheap), so the 刷新 button asks for a real
-  // walk — a repo created since the last scan must not stay invisible.
+  // walk — a repo created since the last scan must not stay invisible. `probe=0` makes the
+  // walk answer from disk alone: the list paints at once and its rows read their own status.
   const scan = useCallback(async (root, fresh = false) => {
     const target = (root || '').trim()
     if (!target) return
@@ -1846,7 +1908,7 @@ function GitPane() {
     try {
       const at = enc(target)
       const depth = clampInt(prefs.scanDepth, DEPTH_MIN, DEPTH_MAX, PREF_DEFAULTS.scanDepth)
-      const data = await api(`/repos?roots=${at}&cwd=${at}&depth=${depth}${fresh ? '&fresh=1' : ''}`)
+      const data = await api(`/repos?roots=${at}&cwd=${at}&depth=${depth}${fresh ? '&fresh=1' : ''}&probe=0`)
       if (seq !== scanSeq.current) return
       let found = data.repos
       let fallbackError = ''
@@ -1870,6 +1932,11 @@ function GitPane() {
       setRepo(pick ? pick.path : '')
       if (pick) {
         await refresh(pick.path, target, true, seq)
+        if (seq === scanSeq.current) {
+          // The pane's own repo is read above; every other row fills in behind the list.
+          const rest = found.filter((r) => r.pending && normPath(r.path) !== normPath(pick.path))
+          if (rest.length) probeRows(rest)
+        }
       } else {
         // No repo answered: clear what the previous project painted, or a stale file list
         // and the chip's old branch outlive the workspace this pane is now on.
@@ -1892,7 +1959,7 @@ function GitPane() {
     } finally {
       if (seq === scanSeq.current) setBusy('')
     }
-  }, [prefs.scanDepth, refresh])
+  }, [prefs.scanDepth, refresh, probeRows])
 
   // Hermes projects (name + folders) for the picker — read when the workspace moves and each
   // time the menu opens, so a project created elsewhere appears without a pane reload. The
@@ -2222,11 +2289,13 @@ function GitPane() {
   // editor is the door that always has the file itself to show.
   // A page goes to the browser first: it renders, and the editor adds nothing there. The one
   // exception is a deleted row (`code` carries a 'D' in its XY pair) — there is no file to hand
-  // over, so its deletion diff stays the answer.
+  // over, so its deletion diff stays the answer. An untracked row ('??') is known to have no
+  // index entry, which is exactly what /tgit probes for: skipping it there saves the round
+  // trip plus the git spawn behind that refusal.
   const openItem = useCallback(async (path, code) => {
     if (!repo) return
     if (!isDeletedCode(code) && isBrowserFile(path, browserSuffixes) && await openInBrowser(repo, path)) return
-    for (const route of ['/tgit', '/open', '/vscode']) {
+    for (const route of code === '??' ? ['/open', '/vscode'] : ['/tgit', '/open', '/vscode']) {
       try {
         await api(route, { repo, path, cwd: base || repo, editor: prefs.editor })
         return
@@ -2360,7 +2429,7 @@ function GitPane() {
     if (data) await refresh(repo, base)
   }, [repo, base, run, t, refresh])
 
-  const files = (status && status.files) || []
+  const files = (status && status.files) || NO_FILES
   // `/files` is `git ls-files --cached --others`, and --cached still lists a tracked path that
   // was deleted from the work tree, so the search tree would draw a row for a file that is not
   // there. That row honours neither door (the OS door reports the miss as a success), so the
@@ -2387,19 +2456,21 @@ function GitPane() {
   const pickedNew = files.reduce((n, f) => (pickedSet.has(f.path) && isNewFile(f.code) ? n + 1 : n), 0)
   const pickedTracked = picked.length - pickedNew
   // Client-side search filter: term matches anywhere in the repo-relative path,
-  // suffix matches the bytes after the last dot ('.py' and '*.py' both accepted).
+  // suffix matches the bytes after the last dot ('.py' and '*.py' both accepted). The
+  // lower-cased copy is built once per listing, not re-lowered per keystroke.
+  const lowerFiles = useMemo(() => fileList.map((p) => p.toLowerCase()), [fileList])
   const visibleFiles = useMemo(() => {
     const term = debTerm.trim().toLowerCase()
     const suffix = debSuffix.trim().replace(/^\*/, '').replace(/^\./, '').toLowerCase()
-    return fileList.filter((p) => {
-      if (term && !p.toLowerCase().includes(term)) return false
+    return fileList.filter((p, i) => {
+      if (term && !lowerFiles[i].includes(term)) return false
       if (suffix) {
         const dot = p.lastIndexOf('.')
         if (dot < 0 || p.slice(dot + 1).toLowerCase() !== suffix) return false
       }
       return true
     })
-  }, [fileList, debTerm, debSuffix])
+  }, [fileList, lowerFiles, debTerm, debSuffix])
 
   // 下拉显示的当前项目：手选优先；否则是后端按 Hermes 自己的归属规则判定的 projectOwner。
   const activeProject = useMemo(() => {
@@ -2419,7 +2490,7 @@ function GitPane() {
             title: searchOpen ? t('search.collapse') : t('search.expand'),
             children: [
               jsx('svg', {
-                className: 'shrink-0 transition-transform duration-150',
+                className: 'gitops-chevron shrink-0',
                 style: { ...MUTED, transform: searchOpen ? 'rotate(90deg)' : 'rotate(0deg)', width: 14, height: 14 },
                 viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': true,
                 children: jsx('path', { d: 'M6 4l4 4-4 4', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round' })
@@ -2448,7 +2519,7 @@ function GitPane() {
         'data-open': searchOpen ? 'true' : 'false',
         children: jsx('div', {
           className: 'min-h-0 overflow-hidden',
-          children: jsxs('div', { className: 'flex flex-col gap-1 px-0.5 pb-1', children: [
+          children: jsxs('div', { className: 'gitops-search-content flex flex-col gap-1 px-0.5 pb-1', children: [
             jsxs('div', { className: 'grid grid-cols-2 gap-1', children: [
               jsx('input', {
                 value: searchTerm,
@@ -2520,7 +2591,7 @@ function GitPane() {
                   setStatusError('')
                   void refresh(r.path, base, true)
                 },
-                className: 'flex w-full items-center gap-1 px-1.5 py-1 text-left text-xs',
+                className: 'gitops-repo-row flex w-full items-center gap-1 px-1.5 py-1 text-left text-xs',
                 style: {
                   background: active ? 'var(--ui-row-active-background)' : 'transparent',
                   borderLeft: `2px solid ${active ? 'var(--ui-accent)' : 'transparent'}`,
@@ -2531,7 +2602,7 @@ function GitPane() {
                 children: [
                   jsx('span', { className: 'truncate', children: `${r.kind === 'submodule' ? '↳ ' : ''}${r.path.split('/').pop()}` }),
                   jsx('span', { className: 'ml-auto shrink-0', style: MUTED,
-                    children: r.error ? t('git.unreadable')
+                    children: r.pending ? '…' : r.error ? t('git.unreadable')
                       : `${r.branch} ↑${r.ahead ?? '?'} ↓${r.behind ?? '?'}${r.dirty ? ` *${r.dirty}` : ''}` })
                 ]
               }, r.path)

@@ -11,9 +11,9 @@
  * This plugin lets the same window hold the transcript blank and animates the
  * release: opacity 0 -> 1 with a translate rise, both driven by preferences
  * (knobs on the Veneer settings page, per profile via ctx.storage):
- *   durationMs   360   0–1000  0 = off (returns the stock snap, no rules injected)
- *   translatePx     0   -24–24  positive rises from below, negative sinks from above, 0 = pure fade
- *   easing     linear   ease | ease-out | linear
+ *   durationMs   220   0–1000  0 = off (returns the stock snap, no rules injected)
+ *   translatePx    0   -24–24  positive rises from below, negative sinks from above, 0 = pure fade
+ *   easing  ease-out   snap (cubic-bezier(.16,1,.3,1)) | ease-out | ease | linear
  * While the marker is set the transition is OFF, so the hide is instant (as
  * stock) and the fade always plays from 0 no matter how short the hold was (a
  * switch can settle in a few frames). The portal's `visibility: hidden` needs
@@ -85,9 +85,14 @@ const MESSAGES = {
       offsetLabel: '起始位移（px）',
       offsetHint: '−24–24；正数从下方上浮，负数从上方下沉，0 = 只淡入不动。',
       easingLabel: '缓动曲线',
-      easingHint: '淡入从 0 到 1 的速度曲线；ease-out 起手最快，linear 匀速。',
+      easingHint: '淡入从 0 到 1 的速度曲线；snap 起手最快（与气泡出现动画同曲线），ease-out 先快后慢，linear 匀速。',
       reducedMotionHint: '系统开启「减少动效」时始终不加过渡，不受以上设置影响。',
-      easing: { ease: 'ease（先快后慢）', 'ease-out': 'ease-out（起手最快）', linear: 'linear（匀速）' }
+      easing: {
+        snap: 'snap（起手最快，平滑吸附）',
+        'ease-out': 'ease-out（先快后慢）',
+        ease: 'ease（缓起缓收）',
+        linear: 'linear（匀速）'
+      }
     },
     button: { save: '保存', reset: '恢复默认' },
     toast: { saved: '已保存' }
@@ -100,9 +105,14 @@ const MESSAGES = {
       offsetLabel: 'Start offset (px)',
       offsetHint: '−24–24; positive rises from below, negative sinks from above, 0 = pure fade.',
       easingLabel: 'Easing curve',
-      easingHint: 'How the fade goes 0 → 1; ease-out starts fastest, linear is constant.',
+      easingHint: 'How the fade goes 0 → 1; snap starts fastest (the bubble entry curve), ease-out starts fast, linear is constant.',
       reducedMotionHint: 'Reduced motion always disables the transition, whatever is set above.',
-      easing: { ease: 'ease (slow finish)', 'ease-out': 'ease-out (fast start)', linear: 'linear (constant)' }
+      easing: {
+        snap: 'snap (fastest start, settles in)',
+        'ease-out': 'ease-out (fast start)',
+        ease: 'ease (slow start and finish)',
+        linear: 'linear (constant)'
+      }
     },
     button: { save: 'Save', reset: 'Reset' },
     toast: { saved: 'Saved' }
@@ -114,10 +124,17 @@ const MESSAGES = {
 // not poison the stylesheet. Read and write both clamp to range.
 
 const PREF_KEY = 'prefs'
-const PREF_DEFAULTS = { durationMs: 360, translatePx: 0, easing: 'linear' }
+const PREF_DEFAULTS = { durationMs: 220, translatePx: 0, easing: 'ease-out' }
 const DURATION_MAX_MS = 1000
 const OFFSET_MAX_PX = 24
-const EASINGS = ['ease', 'ease-out', 'linear']
+const EASINGS = ['snap', 'ease-out', 'ease', 'linear']
+/** CSS timing for each option: `snap` matches the bubble entry curve (fast start, settles in). */
+const EASING_CSS = {
+  snap: 'cubic-bezier(0.16, 1, 0.3, 1)',
+  'ease-out': 'ease-out',
+  ease: 'ease',
+  linear: 'linear'
+}
 
 function clampInt(value, min, max, fallback) {
   // '' / null / false are not "0": Number() turns them into a finite zero, so a
@@ -189,7 +206,7 @@ const prefs = () => $prefs.get()
 function buildCss(p) {
   const duration = clampDuration(p && p.durationMs)
   const offset = clampOffset(p && p.translatePx)
-  const easing = normalizeEasing(p && p.easing)
+  const easing = EASING_CSS[normalizeEasing(p && p.easing)]
 
   if (duration === 0) {
     return ''

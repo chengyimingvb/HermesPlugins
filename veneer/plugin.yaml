@@ -19,7 +19,7 @@ description: >-
   the settled work line read-only (time only); sidebar-toolkit fold limit 5,
   agent arc on, project expand-collapse tween 180 ms linear, and Agent card
   expand / collapse easing overrides (cubic-bezier(0.45, 0, 0.55, 1) and
-  ease-in, core timings unchanged); chat-switch fade 360 ms, offset 0, linear;
+  ease-in, core timings unchanged); chat-switch fade 220 ms, offset 0, ease-out;
   tabs adds a close-other-chat-tabs button at the end of a chat tab strip
   that closes every inactive conversation tab, skipping tabs that are running
   or waiting for input (shown while the strip holds an inactive conversation
