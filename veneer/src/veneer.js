@@ -1,27 +1,28 @@
 /**
  * veneer — one appearance bundle for the Hermes desktop UI.
  *
- * Five independent modules live in sibling sources and are concatenated into
+ * Six independent modules live in sibling sources and are concatenated into
  * one factory-scoped bundle by tools/build-veneer.mjs:
  *
  *   layout  — bubble spans the conversation column (bubble-layout)
  *   process — running turn collapsed into one live status line (bubble-process)
  *   sidebar — sidebar outline / project chat fold / running effects (sidebar-toolkit)
  *   fade    — transcript fades in when switching chats (chat-switch-fade)
+ *   newchat — instant feedback for the sidebar New chat click (newchat)
  *   tabs    — close-other-chat-tabs button at the end of the tab strip (tabs)
  *
  * Each module keeps its own lexical scope (a factory function) and its own
- * teardown. One Settings page (Settings ▸ Plugins ▸ Veneer) carries the five
- * switches, with each module's knobs (if it has any; tabs has none) under its
- * own switch: turning one off disposes only that module's registrations,
- * observers, timers and <style>.
+ * teardown. One Settings page (Settings ▸ Plugins ▸ Veneer) carries the six
+ * switches, with each module's knobs (if it has any; tabs and newchat have
+ * none) under its own switch: turning one off disposes only that module's
+ * registrations, observers, timers and <style>.
  *
  * Preferences: the modules that store them (layout, process, sidebar, fade)
  * keep each record under `<ns>.prefs` in the veneer plugin's storage
  * (`hermes.plugin.veneer.<ns>.prefs`). On first read a missing record falls
  * back to the legacy standalone plugin's key
  * (`hermes.plugin.<legacy-id>.prefs`), so tuned values survive the merge.
- * tabs is stateless: no prefs and no legacy standalone plugin key.
+ * tabs and newchat are stateless: no prefs and no legacy standalone plugin key.
  *
  * No core edit. Disable the plugin to restore stock behaviour.
  *
@@ -39,21 +40,23 @@ const VENEER_ID = 'veneer'
 // Namespaces are the storage and i18n key prefixes; legacyId is the standalone
 // plugin whose stored prefs are read until a module saves its own record.
 
-const MODULE_NS = ['layout', 'process', 'sidebar', 'fade', 'tabs']
+const MODULE_NS = ['layout', 'process', 'sidebar', 'fade', 'tabs', 'newchat']
 const LEGACY_PLUGIN = {
   layout: 'bubble-layout',
   process: 'bubble-process',
   sidebar: 'sidebar-toolkit',
   fade: 'chat-switch-fade',
   // tabs never shipped as a standalone plugin: no legacy storage key to read.
-  tabs: null
+  tabs: null,
+  // newchat is new with the module: no legacy storage key to read.
+  newchat: null
 }
 const SWITCH_KEY = 'switches'
-const SWITCH_DEFAULTS = { layout: true, process: true, sidebar: true, fade: true, tabs: true }
+const SWITCH_DEFAULTS = { layout: true, process: true, sidebar: true, fade: true, tabs: true, newchat: true }
 
 const VENEER_MESSAGES = {
   zh: {
-    intro: '四个外观功能和一个标签条按钮合在一个插件里。关闭某一个只会停用它自己的样式、监听和参数区块，其余保持运行；各功能的参数在对应开关下方。',
+    intro: '四个外观功能、一个标签条按钮和一个新对话即时反馈合在一个插件里。关闭某一个只会停用它自己的样式、监听和参数区块，其余保持运行；各功能的参数在对应开关下方。',
     switches: {
       layout: {
         label: '气泡布局（铺满对话列）',
@@ -74,6 +77,10 @@ const VENEER_MESSAGES = {
       tabs: {
         label: '标签条：关闭其他对话标签',
         hint: '在对话标签条右端加一个按钮，点击关闭所有非活跃的对话标签；正在运行或等待输入的会保留。条内有非活跃对话标签即显示按钮，全部在运行时灰显不可点。'
+      },
+      newchat: {
+        label: '新对话即时反馈（占位标签）',
+        hint: '点侧栏「新建会话」、项目行「+」/项目空列表「新建对话」或标签条「+」按下即在按钮上显示加载圈；80ms 内新标签还没出现，就在对话标签条末尾放一个带加载圈的「无标题对话」占位标签、压暗当前对话并在窗口顶部显示「正在打开新对话…」小胶囊，真标签到达时同帧替换/撤掉；8 秒兜底清理；同一次创建返回前的同入口重复点击被吞掉，不会多开一个标签；创建失败弹错误 toast 时立即清掉，可立刻重试。'
       }
     },
     enable: '启用此功能',
@@ -82,7 +89,7 @@ const VENEER_MESSAGES = {
   },
   en: {
     intro:
-      'Four appearance features and a tab-strip button in one plugin. Turning one off disposes only its own styles, listeners and knob block; the rest keep running. Per-feature knobs sit under each switch.',
+      'Four appearance features, a tab-strip button and instant new-chat feedback in one plugin. Turning one off disposes only its own styles, listeners and knob block; the rest keep running. Per-feature knobs sit under each switch.',
     switches: {
       layout: {
         label: 'Bubble layout (full column)',
@@ -103,6 +110,10 @@ const VENEER_MESSAGES = {
       tabs: {
         label: 'Tab strip: close other chat tabs',
         hint: 'Adds a button at the end of the chat tab strip that closes every inactive conversation tab; tabs that are running or waiting for input stay open. Shown while the strip holds an inactive conversation tab, greyed out while all of them are busy.'
+      },
+      newchat: {
+        label: 'New chat instant feedback (ghost tab)',
+        hint: 'The sidebar New chat row, a project row\'s New chat + (or an empty project\'s row) or the tab-strip + shows a spinner from pointerdown; if no new tab appears within 80 ms a loading "Untitled chat" ghost tab is placed at the end of the chat tab strip, the current chat dims under an "Opening new chat…" pill, and both are swapped out on the frame the real tab lands; a repeat click on the same entry while its create is pending is swallowed so it cannot open a second tab; a failed create (core\'s error toast) clears the pending state at once so the next click retries; cleared after 8 s at the latest.'
       }
     },
     enable: 'Enable this feature',
@@ -377,7 +388,7 @@ function createModuleScope(ctx, ns, legacyId, offs) {
 export default {
   id: VENEER_ID,
   name: 'Veneer',
-  description: 'One desktop UI bundle — bubble layout, running-turn line, sidebar fixes, chat-switch fade and a close-other-chat-tabs button, each with its own switch on the Veneer page.',
+  description: 'One desktop UI bundle — bubble layout, running-turn line, sidebar fixes, chat-switch fade, new-chat instant feedback and a close-other-chat-tabs button, each with its own switch on the Veneer page.',
   register(ctx) {
     veneerStore = ctx.storage
     $switches.set(readSwitches())
@@ -387,7 +398,8 @@ export default {
       process: createBubbleProcessModule(),
       sidebar: createSidebarToolkitModule(),
       fade: createChatSwitchFadeModule(),
-      tabs: createTabsModule()
+      tabs: createTabsModule(),
+      newchat: createNewChatModule()
     }
 
     if (ctx.i18n && typeof ctx.i18n.register === 'function') {

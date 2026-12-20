@@ -6536,6 +6536,7 @@ function veneerChecks() {
     'createBubbleProcessModule',
     'createSidebarToolkitModule',
     'createChatSwitchFadeModule',
+    'createNewChatModule',
     'createTabsModule'
   ]) {
     check(`bundle wraps ${factory} in its own factory scope`, source.includes(`function ${factory}() {`))
@@ -6578,7 +6579,7 @@ function veneerChecks() {
   }
   const run = new Function(
     'atom', 'useState', 'jsx', 'jsxs', 'Button', 'Checkbox', 'host', 'usePluginI18n', 'useValue',
-    'createBubbleLayoutModule', 'createBubbleProcessModule', 'createSidebarToolkitModule', 'createChatSwitchFadeModule', 'createTabsModule',
+    'createBubbleLayoutModule', 'createBubbleProcessModule', 'createSidebarToolkitModule', 'createChatSwitchFadeModule', 'createNewChatModule', 'createTabsModule',
     `${shell}\nreturn { plugin, $switches, saveSwitches, readSwitches, VENEER_ID }`
   )
   const modState = {}
@@ -6610,7 +6611,7 @@ function veneerChecks() {
     { notify() {} },
     () => key => key,
     source => (source && typeof source.get === 'function' ? source.get() : source),
-    modFactory('layout'), modFactory('process'), modFactory('sidebar'), modFactory('fade'), modFactory('tabs', false)
+    modFactory('layout'), modFactory('process'), modFactory('sidebar'), modFactory('fade'), modFactory('newchat', false), modFactory('tabs', false)
   )
   const storageData = {}
   const calls = { i18n: 0, pages: [], pluginDisposers: [] }
@@ -6630,7 +6631,7 @@ function veneerChecks() {
 
   check('veneer registers one i18n bundle with all module namespaces',
     calls.i18n === 1 &&
-      ['layout', 'process', 'sidebar', 'fade', 'tabs', 'veneer'].every(
+      ['layout', 'process', 'sidebar', 'fade', 'tabs', 'newchat', 'veneer'].every(
         ns => Boolean(calls.bundles.zh[ns]) && Boolean(calls.bundles.en[ns])
       ))
 
@@ -6660,7 +6661,7 @@ function veneerChecks() {
     'button.save',
     'button.reset',
     'toast.saved',
-    ...['layout', 'process', 'sidebar', 'fade', 'tabs'].flatMap(ns => [`switches.${ns}.label`, `switches.${ns}.hint`])
+    ...['layout', 'process', 'sidebar', 'fade', 'tabs', 'newchat'].flatMap(ns => [`switches.${ns}.label`, `switches.${ns}.hint`])
   ]
   const shellPage = (() => {
     const start = source.indexOf('// ── settings page')
@@ -6740,6 +6741,11 @@ function veneerChecks() {
   )
   check('all four modules start by default', ['layout', 'process', 'sidebar', 'fade'].every(ns => modState[ns].starts === 1 && modState[ns].stops === 0))
   check('the tabs module starts by default too and owns no knobs block', modState.tabs.starts === 1 && modState.tabs.stops === 0)
+  check('the newchat module starts by default too and owns no knobs block', modState.newchat?.starts === 1 && modState.newchat?.stops === 0)
+  api.saveSwitches({ newchat: false })
+  check('disabling newchat stops only newchat', modState.newchat?.stops === 1 && modState.tabs.stops === 0 && modState.fade.stops === 0)
+  api.saveSwitches({ newchat: true })
+  check('re-enabling newchat starts it again without touching tabs', modState.newchat?.starts === 2 && modState.tabs.starts === 1)
 
   // The Veneer page carries each module's knobs block under its own switch: a
   // block shows while the switch is on and disappears once it is switched off.
@@ -7484,6 +7490,1036 @@ function tabsChecks() {
   }
 }
 
+// ── 2f-newchat. veneer newchat module: sidebar New Chat instant feedback ─────
+function newchatChecks() {
+  console.log('\n[logic] veneer · newchat module (sidebar New Chat feedback + ghost tab)')
+
+  const source = fs.readFileSync(path.join(REPO, 'veneer', 'desktop', 'plugin.js'), 'utf8')
+  const at = source.indexOf('// ── module: newchat')
+  const end = source.indexOf('// ── module: tabs', at)
+  const mod = at === -1 || end === -1 ? '' : source.slice(at, end)
+
+  check('newchat module present in the generated bundle', at !== -1 && mod.includes('function createNewChatModule() {'))
+  if (at === -1 || end === -1 || !mod.includes('function createNewChatModule() {')) {
+    return
+  }
+
+  const fnStart = mod.indexOf('function createNewChatModule() {')
+  const openBrace = mod.indexOf('{', fnStart)
+  const inner = mod.slice(openBrace + 1, mod.trimEnd().lastIndexOf('}'))
+  const anchor = '\nreturn {\n  id: ID,'
+  const anchorAt = inner.indexOf(anchor)
+
+  check('newchat factory keeps the module-object return shape', anchorAt !== -1)
+  if (anchorAt === -1) {
+    return
+  }
+
+  const body = inner.replace(anchor, '\nconst __plugin = {\n  id: ID,')
+  const makeModule = (doc, Observer, win) =>
+    new Function(
+      'document',
+      'MutationObserver',
+      'window',
+      `${body}\n  return { plugin: __plugin, CSS, GRACE_MS, LIMIT_MS, PRESS_MS, PENDING_ATTR, GHOST_ATTR, SPIN_ATTR, LABEL_ATTR, WAIT_ATTR, PILL_ATTR, STYLE_ID, MESSAGES }`
+    )(doc, Observer, win)
+
+  // ── tiny fake DOM: tag + .class + [attr] / [attr="value"] + descendant combinator ──
+  const matchCompound = (el, compound) => {
+    let rest = compound
+    const tagMatch = /^([a-zA-Z][\w-]*)/.exec(rest)
+
+    if (tagMatch) {
+      if (el.tagName !== tagMatch[1].toUpperCase()) {
+        return false
+      }
+
+      rest = rest.slice(tagMatch[0].length)
+    }
+
+    while (rest.length) {
+      const cls = /^\.([\w-]+)/.exec(rest)
+
+      if (cls) {
+        if (!String(el.className || '').split(/\s+/).includes(cls[1])) {
+          return false
+        }
+
+        rest = rest.slice(cls[0].length)
+
+        continue
+      }
+
+      const m = /^\[([\w-]+)(?:="([^"]*)")?\]/.exec(rest)
+
+      if (!m) {
+        return false
+      }
+
+      if (!el.hasAttribute(m[1])) {
+        return false
+      }
+
+      if (m[2] !== undefined && el.getAttribute(m[1]) !== m[2]) {
+        return false
+      }
+
+      rest = rest.slice(m[0].length)
+    }
+
+    return true
+  }
+  const matchSelector = (el, sel) => {
+    const parts = sel.trim().split(/\s+/)
+
+    if (!matchCompound(el, parts[parts.length - 1])) {
+      return false
+    }
+
+    let ancestor = el.parentNode
+
+    for (let i = parts.length - 2; i >= 0; i -= 1) {
+      while (ancestor && ancestor.nodeType === 1 && !matchCompound(ancestor, parts[i])) {
+        ancestor = ancestor.parentNode
+      }
+
+      if (!ancestor || ancestor.nodeType !== 1) {
+        return false
+      }
+
+      ancestor = ancestor.parentNode
+    }
+
+    return true
+  }
+  class FakeNode {
+    constructor(tag) {
+      this.nodeType = 1
+      this.tagName = String(tag || 'div').toUpperCase()
+      this.attributes = new Map()
+      this.children = []
+      this.parentNode = null
+      this.className = ''
+      this.textContent = ''
+      this.id = ''
+    }
+    setAttribute(name, value) {
+      this.attributes.set(name, String(value))
+    }
+    getAttribute(name) {
+      return this.attributes.has(name) ? this.attributes.get(name) : null
+    }
+    hasAttribute(name) {
+      return this.attributes.has(name)
+    }
+    removeAttribute(name) {
+      this.attributes.delete(name)
+    }
+    get parentElement() {
+      return this.parentNode && this.parentNode.nodeType === 1 ? this.parentNode : null
+    }
+    get isConnected() {
+      let node = this
+
+      while (node.parentNode) {
+        node = node.parentNode
+      }
+
+      return node.tagName === 'HTML'
+    }
+    appendChild(child) {
+      if (child.parentNode) {
+        child.remove()
+      }
+
+      child.parentNode = this
+      this.children.push(child)
+
+      return child
+    }
+    remove() {
+      if (!this.parentNode) {
+        return
+      }
+
+      const i = this.parentNode.children.indexOf(this)
+
+      if (i !== -1) {
+        this.parentNode.children.splice(i, 1)
+      }
+
+      this.parentNode = null
+    }
+    matches(sel) {
+      return matchSelector(this, sel)
+    }
+    closest(sel) {
+      let node = this
+
+      while (node && node.nodeType === 1) {
+        if (matchSelector(node, sel)) {
+          return node
+        }
+
+        node = node.parentNode
+      }
+
+      return null
+    }
+    querySelectorAll(sel) {
+      const out = []
+      const visit = node => {
+        for (const child of node.children) {
+          if (matchSelector(child, sel)) {
+            out.push(child)
+          }
+
+          visit(child)
+        }
+      }
+      visit(this)
+
+      return out
+    }
+    querySelector(sel) {
+      return this.querySelectorAll(sel)[0] || null
+    }
+  }
+
+  const makeDoc = () => {
+    const root = new FakeNode('html')
+
+    // The newchat module is portal-only: it ignores every entry outside data-shell='portal'.
+    root.setAttribute('data-shell', 'portal')
+    const head = new FakeNode('head')
+    const bodyEl = new FakeNode('body')
+    root.appendChild(head)
+    root.appendChild(bodyEl)
+
+    const doc = {
+      documentElement: root,
+      body: bodyEl,
+      head,
+      createElement: tag => new FakeNode(tag),
+      getElementById: id => {
+        const found = []
+        const visit = node => {
+          if (node.id === id) {
+            found.push(node)
+          }
+
+          node.children.forEach(visit)
+        }
+        visit(root)
+
+        return found[0] || null
+      },
+      querySelectorAll: sel => root.querySelectorAll(sel),
+      querySelector: sel => root.querySelector(sel)
+    }
+
+    return { doc, root, head, bodyEl }
+  }
+  const makeObserverClass = () => {
+    const list = []
+
+    class FakeObserver {
+      constructor(cb) {
+        this.cb = cb
+        this.target = null
+        this.options = null
+        this.disconnected = false
+        list.push(this)
+      }
+      observe(target, options) {
+        this.target = target
+        this.options = options
+      }
+      disconnect() {
+        this.disconnected = true
+      }
+    }
+
+    return { FakeObserver, list }
+  }
+  /** The portal sidebar row + a workspace chat strip (`[data-zone-tabstrip]` → tablist). */
+  const makeUi = bodyEl => {
+    const btn = new FakeNode('button')
+
+    btn.className = 'portal-new-session-main'
+    const label = new FakeNode('span')
+
+    label.className = 'portal-new-session-label'
+    btn.appendChild(label)
+    bodyEl.appendChild(btn)
+
+    const strip = new FakeNode('div')
+
+    strip.setAttribute('data-zone-tabstrip', 'group-main')
+    const list = new FakeNode('div')
+
+    list.setAttribute('role', 'tablist')
+    const ws = new FakeNode('div')
+
+    ws.setAttribute('data-tree-tab', 'workspace')
+    ws.setAttribute('data-active', 'true')
+    list.appendChild(ws)
+    const plus = new FakeNode('span')
+
+    plus.className = 'strip-plus'
+    const plusBtn = new FakeNode('button')
+
+    plusBtn.className = 'strip-new-tab'
+    plus.appendChild(plusBtn)
+    list.appendChild(plus)
+    strip.appendChild(list)
+    bodyEl.appendChild(strip)
+
+    return { btn, label, strip, list, ws, plus, plusBtn }
+  }
+  const makeCtx = () => {
+    const listeners = []
+    const timers = new Map()
+    const disposers = []
+    let seq = 0
+
+    return {
+      ctx: {
+        i18n: { t: key => (key === 'newchat.ghost' ? 'i18n:ghost' : key === 'newchat.waiting' ? 'i18n:waiting' : key) },
+        onDispose: fn => {
+          disposers.push(fn)
+        },
+        addEventListener: (target, type, fn, options) => {
+          listeners.push({ target, type, fn, options })
+
+          return () => {
+            const i = listeners.findIndex(l => l.type === type && l.fn === fn)
+
+            if (i !== -1) {
+              listeners.splice(i, 1)
+            }
+          }
+        },
+        setTimeout: (fn, ms) => {
+          const id = (seq += 1)
+
+          timers.set(id, { fn, ms })
+
+          return () => {
+            timers.delete(id)
+          }
+        }
+      },
+      listeners,
+      timers,
+      disposers,
+      fire: (type, event) => {
+        for (const l of [...listeners]) {
+          if (l.type === type) {
+            l.fn(event)
+          }
+        }
+      },
+      runTimer: ms => {
+        for (const [id, timer] of [...timers]) {
+          if (timer.ms === ms) {
+            timers.delete(id)
+            timer.fn()
+
+            return true
+          }
+        }
+
+        return false
+      }
+    }
+  }
+
+  /** A click event whose swallow probes record what the module did to it. */
+  const eventFor = target => {
+    const ev = { button: 0, target, defaultPrevented: false, stopped: false, immediate: false }
+
+    ev.preventDefault = () => {
+      ev.defaultPrevented = true
+    }
+    ev.stopPropagation = () => {
+      ev.stopped = true
+    }
+    ev.stopImmediatePropagation = () => {
+      ev.immediate = true
+    }
+
+    return ev
+  }
+
+  // ── tab path: press → spinner, click → grace → ghost, real tab → swap ──
+  {
+    const { doc, head, bodyEl } = makeDoc()
+    const win = { location: { hash: '#/sess-1', pathname: '' } }
+    const { FakeObserver, list } = makeObserverClass()
+    const api = makeModule(doc, FakeObserver, win)
+    const ui = makeUi(bodyEl)
+    const h = makeCtx()
+
+    api.plugin.register(h.ctx)
+
+    const style = head.children.find(el => el.id === api.STYLE_ID)
+
+    check('register injects the module stylesheet into head', Boolean(style) && style.textContent === api.CSS)
+    check(
+      'stylesheet carries the row spinner, ghost tab, veil, pill, keyframes and motion-off rules',
+      api.CSS.includes(`[${api.PENDING_ATTR}]::after`) &&
+        api.CSS.includes(`[${api.GHOST_ATTR}]`) &&
+        api.CSS.includes(`[${api.WAIT_ATTR}]`) &&
+        api.CSS.includes(`[data-chat-surface]::before`) &&
+        api.CSS.includes(`[${api.PILL_ATTR}]`) &&
+        api.CSS.includes('@keyframes veneer-nc-spin') &&
+        api.CSS.includes('@keyframes veneer-nc-veil') &&
+        api.CSS.includes('prefers-reduced-motion: reduce') &&
+        api.CSS.includes('data-renderer-animations-paused')
+    )
+    check(
+      'observer watches childList on the document',
+      list.length === 1 &&
+        list[0]?.target === doc.documentElement &&
+        list[0]?.options?.subtree === true &&
+        list[0]?.options?.childList === true
+    )
+    check(
+      'document capture listeners are registered for pointerdown/click/pointerup/pointercancel',
+      ['pointerdown', 'click', 'pointerup', 'pointercancel'].every(type =>
+        h.listeners.some(l => l.type === type && l.target === doc && l.options === true)
+      )
+    )
+    check(
+      'documented constants are the pinned 80 ms grace, 8000 ms cap and 1500 ms leash',
+      api.GRACE_MS === 80 && api.LIMIT_MS === 8000 && api.PRESS_MS === 1500
+    )
+
+    h.fire('pointerdown', { target: ui.label, button: 0 })
+    check('pointerdown on the row marks it pending', ui.btn.hasAttribute(api.PENDING_ATTR))
+
+    const outside = new FakeNode('div')
+
+    bodyEl.appendChild(outside)
+    h.fire('pointerup', { target: outside })
+    check('a press released off the row drops the pending mark', !ui.btn.hasAttribute(api.PENDING_ATTR))
+    check('a press released off the row leaves no pending timer', h.timers.size === 0)
+
+    h.fire('pointerdown', { target: ui.btn, button: 0 })
+    h.fire('pointerup', { target: ui.label })
+    check('a press released on the row keeps the pending mark for the click', ui.btn.hasAttribute(api.PENDING_ATTR))
+
+    h.fire('click', { target: ui.label })
+    check(
+      'the click arms the grace and cap timers, not the leash',
+      h.timers.size === 2 && [...h.timers.values()].map(t => t.ms).join(',') === [api.GRACE_MS, api.LIMIT_MS].join(',')
+    )
+    check('no ghost tab before the grace elapses', ui.list.querySelector(`[${api.GHOST_ATTR}]`) === null)
+    check(
+      'no veil or waiting pill before the grace elapses',
+      !doc.documentElement.hasAttribute(api.WAIT_ATTR) && bodyEl.querySelector(`[${api.PILL_ATTR}]`) === null
+    )
+
+    const graceFired = h.runTimer(api.GRACE_MS)
+    const ghost = ui.list.querySelector(`[${api.GHOST_ATTR}]`)
+
+    check('the grace timer adds the ghost tab', graceFired && Boolean(ghost))
+    check(
+      'the ghost is the last child of the chat tablist',
+      Boolean(ghost) && ui.list.children[ui.list.children.length - 1] === ghost
+    )
+    check(
+      'the ghost reads as a draft tab: spinner, placeholder label, aria-hidden',
+      Boolean(ghost) &&
+        Boolean(ghost.querySelector(`[${api.SPIN_ATTR}]`)) &&
+        ghost.querySelector(`[${api.LABEL_ATTR}]`)?.textContent === 'i18n:ghost' &&
+        ghost.getAttribute('aria-hidden') === 'true'
+    )
+    const pill = bodyEl.querySelector(`[${api.PILL_ATTR}]`)
+
+    check(
+      'the grace veils the chat root and puts the waiting pill on <body>, not in the strip',
+      doc.documentElement.hasAttribute(api.WAIT_ATTR) &&
+        Boolean(pill) &&
+        pill.parentNode === bodyEl &&
+        pill.getAttribute('aria-hidden') === 'true' &&
+        pill.textContent === 'i18n:waiting' &&
+        ui.list.querySelectorAll(`[${api.PILL_ATTR}]`).length === 0
+    )
+    check(
+      'the ghost and waiting copy come from the module i18n bundles: core Portal draft placeholder in both locales',
+      api.MESSAGES.zh.ghost === '无标题对话' &&
+        api.MESSAGES.en.ghost === 'Untitled chat' &&
+        api.MESSAGES.zh.waiting === '正在打开新对话…' &&
+        api.MESSAGES.en.waiting === 'Opening new chat…'
+    )
+
+    const realTab = new FakeNode('div')
+
+    realTab.setAttribute('data-tree-tab', 'session-tile:new-1')
+    ui.list.appendChild(realTab)
+    list[0]?.cb()
+    check(
+      'the real session-tile tab removes the ghost and the pending mark',
+      ui.list.querySelector(`[${api.GHOST_ATTR}]`) === null && !ui.btn.hasAttribute(api.PENDING_ATTR)
+    )
+    check(
+      'the real tab also lifts the veil and drops the waiting pill',
+      !doc.documentElement.hasAttribute(api.WAIT_ATTR) && bodyEl.querySelector(`[${api.PILL_ATTR}]`) === null
+    )
+    check('every pending timer is cancelled once the tab lands', h.timers.size === 0)
+
+    const rawQsa = doc.querySelectorAll
+    const rawQs = doc.querySelector
+    let queries = 0
+
+    doc.querySelectorAll = sel => {
+      queries += 1
+
+      return rawQsa(sel)
+    }
+    doc.querySelector = sel => {
+      queries += 1
+
+      return rawQs(sel)
+    }
+    list[0]?.cb()
+    doc.querySelectorAll = rawQsa
+    doc.querySelector = rawQs
+    check('idle observer callbacks run no DOM query', queries === 0)
+  }
+
+  // ── draft path: a route flip to '/' clears the ghost ──
+  {
+    const { doc, bodyEl } = makeDoc()
+    const win = { location: { hash: '#/sess-1', pathname: '' } }
+    const { FakeObserver, list } = makeObserverClass()
+    const api = makeModule(doc, FakeObserver, win)
+    const ui = makeUi(bodyEl)
+    const h = makeCtx()
+
+    api.plugin.register(h.ctx)
+    h.fire('pointerdown', { target: ui.btn, button: 0 })
+    h.fire('click', { target: ui.btn })
+    h.runTimer(api.GRACE_MS)
+    check('draft-path setup: the ghost is up before the route flips', Boolean(ui.list.querySelector(`[${api.GHOST_ATTR}]`)))
+
+    win.location.hash = '#/'
+    list[0]?.cb()
+    check(
+      'a draft-route switch clears the ghost and the pending mark',
+      ui.list.querySelector(`[${api.GHOST_ATTR}]`) === null && !ui.btn.hasAttribute(api.PENDING_ATTR)
+    )
+    check(
+      'the draft-route switch lifts the veil and drops the waiting pill',
+      !doc.documentElement.hasAttribute(api.WAIT_ATTR) && bodyEl.querySelector(`[${api.PILL_ATTR}]`) === null
+    )
+    check('the draft-route clear cancels the cap timer', h.timers.size === 0)
+  }
+
+  // ── a click already on a draft route: unmodified = local reset, ⌘-click = tab ──
+  {
+    const { doc, bodyEl } = makeDoc()
+    const win = { location: { hash: '#/', pathname: '' } }
+    const { FakeObserver, list } = makeObserverClass()
+    const api = makeModule(doc, FakeObserver, win)
+    const ui = makeUi(bodyEl)
+    const h = makeCtx()
+
+    api.plugin.register(h.ctx)
+    h.fire('pointerdown', { target: ui.btn, button: 0 })
+    h.fire('click', { target: ui.btn })
+    check(
+      'an unmodified click on an already-draft route stands down at once',
+      !ui.btn.hasAttribute(api.PENDING_ATTR) && ui.list.querySelector(`[${api.GHOST_ATTR}]`) === null && h.timers.size === 0
+    )
+
+    h.fire('pointerdown', { target: ui.btn, button: 0 })
+    h.fire('click', { target: ui.btn, metaKey: true })
+    h.runTimer(api.GRACE_MS)
+    check('a ⌘-click from the draft route still stacks: the ghost shows', Boolean(ui.list.querySelector(`[${api.GHOST_ATTR}]`)))
+
+    const tile = new FakeNode('div')
+
+    tile.setAttribute('data-tree-tab', 'session-tile:tab-1')
+    ui.list.appendChild(tile)
+    list[0]?.cb()
+    h.fire('pointerdown', { target: ui.btn, button: 0 })
+    h.fire('click', { target: ui.btn, ctrlKey: true })
+    h.runTimer(api.GRACE_MS)
+    check('a ⌃-click from the draft route also stacks the ghost', Boolean(ui.list.querySelector(`[${api.GHOST_ATTR}]`)))
+  }
+
+  // ── other entries: project "+", empty-project row, tab-strip "+" + repeat-click swallow ──
+  {
+    const { doc, bodyEl } = makeDoc()
+    const win = { location: { hash: '#/sess-1', pathname: '' } }
+    const { FakeObserver, list } = makeObserverClass()
+    const api = makeModule(doc, FakeObserver, win)
+    const ui = makeUi(bodyEl)
+    const project = new FakeNode('button')
+
+    project.className = 'portal-project-action-btn portal-project-new'
+    bodyEl.appendChild(project)
+    const emptyNew = new FakeNode('button')
+
+    emptyNew.className = 'portal-project-empty-new'
+    bodyEl.appendChild(emptyNew)
+    const h = makeCtx()
+
+    api.plugin.register(h.ctx)
+
+    // project row "+"
+    h.fire('pointerdown', { target: project, button: 0 })
+    check('pointerdown on a project "+" marks that button pending', project.hasAttribute(api.PENDING_ATTR))
+    h.fire('pointerup', { target: project })
+    h.fire('click', { target: project })
+    check(
+      'the project "+" click arms the grace and cap timers',
+      h.timers.size === 2 && [...h.timers.values()].map(t => t.ms).join(',') === [api.GRACE_MS, api.LIMIT_MS].join(',')
+    )
+
+    h.runTimer(api.GRACE_MS)
+    check(
+      'the project "+" shows the ghost and veil after the grace',
+      Boolean(ui.list.querySelector(`[${api.GHOST_ATTR}]`)) && doc.documentElement.hasAttribute(api.WAIT_ATTR)
+    )
+
+    const tile = new FakeNode('div')
+
+    tile.setAttribute('data-tree-tab', 'session-tile:proj-1')
+    ui.list.appendChild(tile)
+    list[0]?.cb()
+    check(
+      'the project "+" real tab clears the ghost, veil and pending mark',
+      ui.list.querySelector(`[${api.GHOST_ATTR}]`) === null &&
+        !project.hasAttribute(api.PENDING_ATTR) &&
+        !doc.documentElement.hasAttribute(api.WAIT_ATTR) &&
+        bodyEl.querySelector(`[${api.PILL_ATTR}]`) === null
+    )
+
+    // a repeat click on the same project "+" while its create is pending is swallowed
+    h.fire('pointerdown', { target: project, button: 0 })
+    const firstClick = eventFor(project)
+
+    h.fire('click', firstClick)
+    const repeatClick = eventFor(project)
+
+    h.fire('click', repeatClick)
+    check(
+      'a repeat click on the pending project "+" is swallowed before core sees it',
+      firstClick.defaultPrevented !== true &&
+        repeatClick.defaultPrevented === true &&
+        repeatClick.stopped === true &&
+        repeatClick.immediate === true &&
+        h.timers.size === 2
+    )
+
+    // a click on a different project "+" is not swallowed (other project, other entry)
+    const otherProject = new FakeNode('button')
+
+    otherProject.className = 'portal-project-action-btn portal-project-new'
+    bodyEl.appendChild(otherProject)
+    const otherClick = eventFor(otherProject)
+
+    h.fire('click', otherClick)
+    check(
+      'a click on a different project "+" is not swallowed',
+      otherClick.defaultPrevented !== true &&
+        otherClick.stopped !== true &&
+        !otherProject.hasAttribute(api.PENDING_ATTR)
+    )
+    check('the pending project "+" keeps its mark after the foreign click', project.hasAttribute(api.PENDING_ATTR))
+
+    const tile2 = new FakeNode('div')
+
+    tile2.setAttribute('data-tree-tab', 'session-tile:proj-2')
+    ui.list.appendChild(tile2)
+    list[0]?.cb()
+
+    // empty-project New chat row
+    h.fire('pointerdown', { target: emptyNew, button: 0 })
+    h.fire('click', eventFor(emptyNew))
+    check(
+      'the empty-project New chat row is a New chat entry (pending mark + timers)',
+      emptyNew.hasAttribute(api.PENDING_ATTR) && h.timers.size === 2
+    )
+    h.runTimer(api.LIMIT_MS)
+    check(
+      'the cap clears the empty-project pending state',
+      !emptyNew.hasAttribute(api.PENDING_ATTR) && h.timers.size === 0
+    )
+
+    // tab-strip "+" (structural match: button in a span directly under the tablist)
+    h.fire('pointerdown', { target: ui.plusBtn, button: 0 })
+    check('pointerdown on the tab-strip "+" marks it pending', ui.plusBtn.hasAttribute(api.PENDING_ATTR))
+    h.fire('pointerup', { target: ui.plusBtn })
+    const stripClick = eventFor(ui.plusBtn)
+
+    h.fire('click', stripClick)
+    check(
+      'the tab-strip "+" click arms the grace and cap timers',
+      stripClick.defaultPrevented !== true &&
+        h.timers.size === 2 &&
+        [...h.timers.values()].map(t => t.ms).join(',') === [api.GRACE_MS, api.LIMIT_MS].join(',')
+    )
+
+    h.runTimer(api.GRACE_MS)
+    check(
+      'the tab-strip "+" shows the ghost and veil after the grace',
+      Boolean(ui.list.querySelector(`[${api.GHOST_ATTR}]`)) && doc.documentElement.hasAttribute(api.WAIT_ATTR)
+    )
+
+    const stripRepeat = eventFor(ui.plusBtn)
+
+    h.fire('click', stripRepeat)
+    check(
+      'a repeat click on the pending tab-strip "+" is swallowed',
+      stripRepeat.defaultPrevented === true &&
+        stripRepeat.stopped === true &&
+        stripRepeat.immediate === true &&
+        h.timers.size === 1
+    )
+
+    const stripTile = new FakeNode('div')
+
+    stripTile.setAttribute('data-tree-tab', 'session-tile:strip-1')
+    ui.list.appendChild(stripTile)
+    list[0]?.cb()
+    check(
+      'the tab-strip "+" real tab clears the ghost and pending mark',
+      ui.list.querySelector(`[${api.GHOST_ATTR}]`) === null && !ui.plusBtn.hasAttribute(api.PENDING_ATTR)
+    )
+
+    // the strip "+" stacks even from a draft route: it must NOT stand down at click
+    win.location.hash = '#/'
+    h.fire('pointerdown', { target: ui.plusBtn, button: 0 })
+    h.fire('click', eventFor(ui.plusBtn))
+    check(
+      'a tab-strip "+" click on the draft route still arms its timers (no stand-down)',
+      ui.plusBtn.hasAttribute(api.PENDING_ATTR) && h.timers.size === 2
+    )
+    h.runTimer(api.LIMIT_MS)
+    check(
+      'the cap clears the draft-route strip "+" pending state',
+      !ui.plusBtn.hasAttribute(api.PENDING_ATTR) && h.timers.size === 0
+    )
+  }
+
+  // ── failed create: an error toast (role=alert) drops the pending state at once ──
+  {
+    const { doc, bodyEl } = makeDoc()
+    const win = { location: { hash: '#/sess-1', pathname: '' } }
+    const { FakeObserver, list } = makeObserverClass()
+    const api = makeModule(doc, FakeObserver, win)
+    const ui = makeUi(bodyEl)
+    const h = makeCtx()
+
+    api.plugin.register(h.ctx)
+    h.fire('pointerdown', { target: ui.btn, button: 0 })
+    h.fire('click', eventFor(ui.btn))
+    h.runTimer(api.GRACE_MS)
+    check(
+      'failure setup: pending with ghost, veil and pill',
+      Boolean(ui.list.querySelector(`[${api.GHOST_ATTR}]`)) &&
+        doc.documentElement.hasAttribute(api.WAIT_ATTR) &&
+        Boolean(bodyEl.querySelector(`[${api.PILL_ATTR}]`))
+    )
+
+    const alert = new FakeNode('div')
+
+    alert.setAttribute('role', 'alert')
+    bodyEl.appendChild(alert)
+    list[0]?.cb()
+    check(
+      'a new error toast drops the pending state, ghost, veil and pill at once',
+      !ui.btn.hasAttribute(api.PENDING_ATTR) &&
+        ui.list.querySelector(`[${api.GHOST_ATTR}]`) === null &&
+        !doc.documentElement.hasAttribute(api.WAIT_ATTR) &&
+        bodyEl.querySelector(`[${api.PILL_ATTR}]`) === null &&
+        h.timers.size === 0
+    )
+
+    h.fire('pointerdown', { target: ui.btn, button: 0 })
+    const retry = eventFor(ui.btn)
+
+    h.fire('click', retry)
+    check(
+      'a retry click after the failure is not swallowed and re-arms the timers',
+      retry.defaultPrevented !== true && ui.btn.hasAttribute(api.PENDING_ATTR) && h.timers.size === 2
+    )
+    h.runTimer(api.LIMIT_MS)
+  }
+
+  // ── re-render remount: the pending entry is re-found by identity, not by first selector match ──
+  {
+    const { doc, bodyEl } = makeDoc()
+    const win = { location: { hash: '#/sess-1', pathname: '' } }
+    const { FakeObserver, list } = makeObserverClass()
+    const api = makeModule(doc, FakeObserver, win)
+    const ui = makeUi(bodyEl)
+    const other = new FakeNode('button')
+
+    other.className = 'portal-project-action-btn portal-project-new'
+    other.setAttribute('aria-label', '在 Other 中新建对话')
+    bodyEl.appendChild(other)
+    const pending = new FakeNode('button')
+
+    pending.className = 'portal-project-action-btn portal-project-new'
+    pending.setAttribute('aria-label', '在 Target 中新建对话')
+    bodyEl.appendChild(pending)
+    const h = makeCtx()
+
+    api.plugin.register(h.ctx)
+    h.fire('pointerdown', { target: pending, button: 0 })
+    h.fire('click', eventFor(pending))
+
+    pending.remove()
+    const reborn = new FakeNode('button')
+
+    reborn.className = 'portal-project-action-btn portal-project-new'
+    reborn.setAttribute('aria-label', '在 Target 中新建对话')
+    bodyEl.appendChild(reborn)
+    list[0]?.cb()
+    check(
+      'a remounted project "+" is re-found by its identity, not the first matching selector',
+      reborn.hasAttribute(api.PENDING_ATTR) && !other.hasAttribute(api.PENDING_ATTR)
+    )
+
+    const otherClick = eventFor(other)
+
+    h.fire('click', otherClick)
+    check(
+      'after the remount a click on the other project "+" is still not swallowed',
+      otherClick.defaultPrevented !== true && otherClick.stopped !== true && !other.hasAttribute(api.PENDING_ATTR)
+    )
+    check('after the remount the pending mark stays on the matching project "+"', reborn.hasAttribute(api.PENDING_ATTR))
+
+    const rebornRepeat = eventFor(reborn)
+
+    h.fire('click', rebornRepeat)
+    check(
+      'after the remount a repeat click on the same project "+" is still swallowed',
+      rebornRepeat.defaultPrevented === true && rebornRepeat.stopped === true && rebornRepeat.immediate === true
+    )
+    h.runTimer(api.LIMIT_MS)
+  }
+
+  // ── an unclicked arm on entry A must not hijack a later click on entry B ──
+  {
+    const { doc, bodyEl } = makeDoc()
+    const win = { location: { hash: '#/sess-1', pathname: '' } }
+    const { FakeObserver, list } = makeObserverClass()
+    const api = makeModule(doc, FakeObserver, win)
+    const ui = makeUi(bodyEl)
+    const project = new FakeNode('button')
+
+    project.className = 'portal-project-action-btn portal-project-new'
+    project.setAttribute('aria-label', '在 B 中新建对话')
+    bodyEl.appendChild(project)
+    const h = makeCtx()
+
+    api.plugin.register(h.ctx)
+
+    h.fire('pointerdown', { target: ui.btn, button: 0 })
+    check('stale-arm setup: the sidebar row is armed', ui.btn.hasAttribute(api.PENDING_ATTR))
+    h.fire('pointerup', { target: project })
+    check(
+      'releasing the press over another New chat entry drops the aborted arm',
+      !ui.btn.hasAttribute(api.PENDING_ATTR) && h.timers.size === 0
+    )
+
+    // drag-off press on the row, then a fresh press+click on the project "+"
+    h.fire('pointerdown', { target: ui.btn, button: 0 })
+    h.fire('pointerup', { target: project })
+    h.fire('pointerdown', { target: project, button: 0 })
+    check(
+      'a fresh press on another entry while the old arm is unclicked arms that entry',
+      project.hasAttribute(api.PENDING_ATTR) && !ui.btn.hasAttribute(api.PENDING_ATTR)
+    )
+    h.fire('pointerup', { target: project })
+    const clickB = eventFor(project)
+
+    h.fire('click', clickB)
+    check(
+      'the click on the second entry is tracked under its own identity and timers',
+      clickB.defaultPrevented !== true && project.hasAttribute(api.PENDING_ATTR) && h.timers.size === 2
+    )
+    h.runTimer(api.GRACE_MS)
+    const repeatB = eventFor(project)
+
+    h.fire('click', repeatB)
+    check(
+      'a repeat click on the second entry while its create is pending is swallowed',
+      repeatB.defaultPrevented === true && repeatB.stopped === true && repeatB.immediate === true
+    )
+
+    const tile = new FakeNode('div')
+
+    tile.setAttribute('data-tree-tab', 'session-tile:b-1')
+    ui.list.appendChild(tile)
+    list[0]?.cb()
+    check(
+      'the second entry arrival clears the pending state',
+      !project.hasAttribute(api.PENDING_ATTR) && h.timers.size === 0 && ui.list.querySelector(`[${api.GHOST_ATTR}]`) === null
+    )
+  }
+
+  // ── a span-wrapped tab under the tablist is never taken for the strip "+" ──
+  {
+    const { doc, bodyEl } = makeDoc()
+    const win = { location: { hash: '#/sess-1', pathname: '' } }
+    const { FakeObserver, list } = makeObserverClass()
+    const api = makeModule(doc, FakeObserver, win)
+    const ui = makeUi(bodyEl)
+    const wrappedTab = new FakeNode('span')
+
+    wrappedTab.setAttribute('data-tree-tab', 'session-tile:wrapped')
+    const wrappedBtn = new FakeNode('button')
+
+    wrappedTab.appendChild(wrappedBtn)
+    ui.list.appendChild(wrappedTab)
+    const h = makeCtx()
+
+    api.plugin.register(h.ctx)
+    h.fire('pointerdown', { target: ui.plusBtn, button: 0 })
+    h.fire('click', eventFor(ui.plusBtn))
+
+    // the strip "+" is replaced by a re-render; the wrapped tab stays first
+    ui.plusBtn.remove()
+    const freshWrap = new FakeNode('span')
+
+    freshWrap.className = 'strip-plus'
+    const freshPlus = new FakeNode('button')
+
+    freshPlus.className = 'strip-new-tab'
+    freshWrap.appendChild(freshPlus)
+    ui.list.appendChild(freshWrap)
+    list[0]?.cb()
+    check(
+      'the remounted strip "+" is re-found and the span-wrapped tab is skipped',
+      freshPlus.hasAttribute(api.PENDING_ATTR) && !wrappedBtn.hasAttribute(api.PENDING_ATTR)
+    )
+    h.runTimer(api.LIMIT_MS)
+  }
+
+  // ── classic shell: the portal-only module stays inert ──
+  {
+    const { doc, bodyEl } = makeDoc()
+
+    doc.documentElement.removeAttribute('data-shell')
+    const win = { location: { hash: '#/sess-1', pathname: '' } }
+    const { FakeObserver } = makeObserverClass()
+    const api = makeModule(doc, FakeObserver, win)
+    const ui = makeUi(bodyEl)
+    const h = makeCtx()
+
+    api.plugin.register(h.ctx)
+    h.fire('pointerdown', { target: ui.btn, button: 0 })
+    h.fire('click', eventFor(ui.btn))
+    h.fire('pointerdown', { target: ui.plusBtn, button: 0 })
+    h.fire('click', eventFor(ui.plusBtn))
+    check(
+      'outside the portal shell no New chat entry is matched: no pending mark and no timers',
+      !ui.btn.hasAttribute(api.PENDING_ATTR) && !ui.plusBtn.hasAttribute(api.PENDING_ATTR) && h.timers.size === 0
+    )
+  }
+
+  // ── fail-safes: press leash, 8 s cap, missing tablist, React wipe, row remount, dispose ──
+  {
+    const { doc, head, bodyEl } = makeDoc()
+    const win = { location: { hash: '#/sess-1', pathname: '' } }
+    const { FakeObserver, list } = makeObserverClass()
+    const api = makeModule(doc, FakeObserver, win)
+    const ui = makeUi(bodyEl)
+    const h = makeCtx()
+
+    api.plugin.register(h.ctx)
+
+    h.fire('pointerdown', { target: ui.btn, button: 0 })
+    check('a bare press arms only the leash timer', h.timers.size === 1)
+    const leashFired = h.runTimer(api.PRESS_MS)
+
+    check('the press leash drops a spinner for a press that never became a click', leashFired && !ui.btn.hasAttribute(api.PENDING_ATTR))
+
+    h.fire('pointerdown', { target: ui.btn, button: 2 })
+    check('a non-primary press does not arm the row', !ui.btn.hasAttribute(api.PENDING_ATTR) && h.timers.size === 0)
+
+    h.fire('pointerdown', { target: ui.btn, button: 0 })
+    h.fire('pointercancel', { target: ui.btn })
+    check(
+      'a cancelled press keeps the mark only until the press leash drops it',
+      ui.btn.hasAttribute(api.PENDING_ATTR) && h.timers.size === 1 && h.runTimer(api.PRESS_MS) && !ui.btn.hasAttribute(api.PENDING_ATTR)
+    )
+
+    h.fire('pointerdown', { target: ui.btn, button: 0 })
+    h.fire('click', { target: ui.btn })
+    h.runTimer(api.GRACE_MS)
+    check('cap scenario: the ghost is up', Boolean(ui.list.querySelector(`[${api.GHOST_ATTR}]`)))
+
+    h.fire('click', { target: ui.btn })
+    check('a second click while pending re-arms nothing', h.timers.size === 1 && [...h.timers.values()].every(t => t.ms === api.LIMIT_MS))
+
+    const capFired = h.runTimer(api.LIMIT_MS)
+
+    check(
+      'the 8 s cap clears the ghost, the pending mark and the timers',
+      capFired &&
+        ui.list.querySelector(`[${api.GHOST_ATTR}]`) === null &&
+        !ui.btn.hasAttribute(api.PENDING_ATTR) &&
+        h.timers.size === 0
+    )
+    check(
+      'the 8 s cap also lifts the veil and drops the waiting pill',
+      !doc.documentElement.hasAttribute(api.WAIT_ATTR) && bodyEl.querySelector(`[${api.PILL_ATTR}]`) === null
+    )
+
+    h.fire('pointerdown', { target: ui.btn, button: 0 })
+    h.fire('click', { target: ui.btn })
+    ui.list.remove()
+    h.runTimer(api.GRACE_MS)
+    check(
+      'no tablist at the grace: no ghost anywhere and no crash',
+      ui.list.querySelector(`[${api.GHOST_ATTR}]`) === null && doc.querySelectorAll(`[${api.GHOST_ATTR}]`).length === 0
+    )
+    check(
+      'without a tablist the veil and pill still show',
+      doc.documentElement.hasAttribute(api.WAIT_ATTR) && Boolean(bodyEl.querySelector(`[${api.PILL_ATTR}]`))
+    )
+
+    ui.strip.appendChild(ui.list)
+    list[0]?.cb()
+    check('the ghost lands on the next mutation once the strip is back', Boolean(ui.list.querySelector(`[${api.GHOST_ATTR}]`)))
+
+    ui.list.querySelector(`[${api.GHOST_ATTR}]`)?.remove()
+    list[0]?.cb()
+    check('a ghost dropped by a React commit is re-inserted by the observer', Boolean(ui.list.querySelector(`[${api.GHOST_ATTR}]`)))
+
+    ui.btn.remove()
+    const btn2 = new FakeNode('button')
+
+    btn2.className = 'portal-new-session-main'
+    bodyEl.appendChild(btn2)
+    list[0]?.cb()
+    check('a remounted row button regains the pending mark', btn2.hasAttribute(api.PENDING_ATTR))
+
+    for (const dispose of h.disposers) {
+      dispose()
+    }
+
+    check(
+      'dispose removes the ghost, the pending mark, the veil, the pill, the stylesheet and the observer',
+      ui.list.querySelector(`[${api.GHOST_ATTR}]`) === null &&
+        !btn2.hasAttribute(api.PENDING_ATTR) &&
+        !doc.documentElement.hasAttribute(api.WAIT_ATTR) &&
+        bodyEl.querySelector(`[${api.PILL_ATTR}]`) === null &&
+        !head.children.some(el => el.id === api.STYLE_ID) &&
+        list[0]?.disconnected === true
+    )
+  }
+}
+
 // ── 2g. plugin-importer · profile picker (shipped source) ────────────────────
 function pluginImporterChecks() {
   console.log('\n[logic] plugin-importer · profile picker (shipped source)')
@@ -8008,6 +9044,7 @@ if (targets.includes('veneer')) {
 
 if (targets.includes('veneer')) {
   tabsChecks()
+  newchatChecks()
 }
 
 if (targets.includes('plugin-importer')) {

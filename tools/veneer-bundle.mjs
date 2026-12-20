@@ -2,7 +2,7 @@
  * Build the single-file veneer desktop bundle from veneer/src/*.js.
  *
  * The loader evaluates a desktop plugin as ONE blob module and refuses
- * relative imports (only @hermes/plugin-sdk and react* resolve), so the five
+ * relative imports (only @hermes/plugin-sdk and react* resolve), so the six
  * module sources are wrapped into factory functions here and concatenated with
  * the veneer shell. Each factory keeps its own lexical scope: names like ID,
  * STYLE_ID, MESSAGES and the pref helpers stay private to one module.
@@ -23,6 +23,7 @@ export const MODULES = [
   ['bubble-process.js', 'createBubbleProcessModule'],
   ['sidebar-toolkit.js', 'createSidebarToolkitModule'],
   ['chat-switch-fade.js', 'createChatSwitchFadeModule'],
+  ['newchat.js', 'createNewChatModule'],
   ['tabs.js', 'createTabsModule']
 ]
 
