@@ -1370,6 +1370,78 @@ function openGitPane() {
   }
 }
 
+// The composer's coding-status bar — the branch glyph, branch name and ±/↑↓ counts right above
+// the input — is core chrome whose clicks all call core's onOpen → toggleReview (the 审查 pane);
+// there is no plugin contribution slot anywhere near it. A CAPTURE-phase listener on the
+// document redirects those three targets to THIS plugin's pane: React 19 roots its handlers at
+// #root, so a document capture listener runs first and stopPropagation() keeps core's onOpen
+// from firing. Cost: `coding-status-bar`, `.status-row-icon` and the `contents` button class are
+// core markup — a rename in core silently restores the native review pane. Everything else in
+// the row (branch kebab, session-branches chip, copy button) keeps its own verb, and a host
+// with no `revealPane` door is left untouched so the native target still works there.
+const REVIEW_ROW_SELECTOR = '.coding-status-bar'
+const PANE_ROOT_SELECTOR = '[data-gitops="pane"]'
+const PANE_FLASH_MS = 220
+
+// The three nodes core wires to onOpen: its two `contents` buttons (branch name, diff counts)
+// and the leading glyph button sitting in the row's `.status-row-icon` slot.
+function isReviewTrigger(button, row) {
+  if (!button || !row.contains(button)) return false
+  if (button.classList && button.classList.contains('contents')) return true
+  const slot = button.closest ? button.closest('.status-row-icon') : null
+  return Boolean(slot && row.contains(slot))
+}
+
+// Two quick pulses of an accent ring along the pane's own edge (inset, so nothing reflows).
+// The colour is the live theme's accent; a system asking for reduced motion gets no flash.
+let paneFlash = null
+function flashGitPane() {
+  if (typeof document === 'undefined') return false
+  const panes = typeof document.querySelectorAll === 'function' ? [...document.querySelectorAll(PANE_ROOT_SELECTOR)] : []
+  const el = panes.find((n) => typeof n.getClientRects === 'function' && n.getClientRects().length > 0) || panes[0]
+  if (!el || typeof el.animate !== 'function') return false
+  try {
+    const reduce = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    if (reduce) return false
+    if (paneFlash) paneFlash.cancel()
+    const accent = (typeof getComputedStyle === 'function' && getComputedStyle(el).getPropertyValue('--ui-accent').trim())
+      || 'rgb(0, 83, 253)'
+    paneFlash = el.animate(
+      [{ boxShadow: 'inset 0 0 0 2px transparent' }, { boxShadow: `inset 0 0 0 2px ${accent}` }],
+      { duration: PANE_FLASH_MS, iterations: 4, direction: 'alternate', easing: 'ease-in-out' }
+    )
+    return true
+  } catch (err) {
+    console.warn('[git-ops] pane flash', err && err.message)
+    return false
+  }
+}
+
+// A click on the coding bar's review targets opens/fronts this plugin's pane instead of core's
+// review pane: pane already on screen → flash it; otherwise reveal it (un-collapse the column,
+// un-dismiss the tab, front the pane — the same door the status-bar chip uses).
+function installReviewRedirect(ctx) {
+  if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return
+  const onClick = (event) => {
+    if (!event || event.defaultPrevented || event.button !== 0) return
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
+    if (typeof host.revealPane !== 'function') return
+    const target = event.target
+    const el = target && target.nodeType === 1 ? target : (target && target.parentElement) || null
+    const row = el && typeof el.closest === 'function' ? el.closest(REVIEW_ROW_SELECTOR) : null
+    if (!row) return
+    const button = typeof el.closest === 'function' ? el.closest('button') : null
+    if (!isReviewTrigger(button, row)) return
+    event.preventDefault()
+    event.stopPropagation()
+    if (PANE_VISIBLE.get()) flashGitPane()
+    else openGitPane()
+  }
+  document.addEventListener('click', onClick, true)
+  if (typeof ctx.onDispose === 'function') ctx.onDispose(() => document.removeEventListener('click', onClick, true))
+}
+
 // Bottom status bar: one click opens/fronts the Git pane. Branch + dirty count are shown
 // only while that pane is the one on screen (it wrote them a moment ago) — the chip has no
 // poller of its own, so a closed pane never leaves a stale branch under the chat. The pane
@@ -2480,6 +2552,8 @@ function GitPane() {
 
   return jsxs('div', {
     className: 'flex h-full flex-col gap-2 overflow-hidden p-3 text-sm',
+    // Stable handle for the review-click flash: the pane root is what `flashGitPane` pulses.
+    'data-gitops': 'pane',
     children: [
       jsxs(Row, {
         children: [
@@ -2965,6 +3039,10 @@ export default {
     // instance registers before the old one disposes, and an unguarded null here would
     // strip the live plugin of its scoped timers.
     ctx.onDispose(() => { if (ctxRef === ctx) ctxRef = null })
+
+    // The coding status bar above the composer opens core's review pane on click; redirect
+    // that click to this plugin's own pane (flash it when it is already on screen).
+    installReviewRedirect(ctx)
 
     // ctx.onEvent (not host.onEvent): the loader disposes these on reload/disable, so a
     // module swap cannot stack duplicate listeners. Replayed frames are old turns —

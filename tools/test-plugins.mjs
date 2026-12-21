@@ -269,6 +269,213 @@ return { GIT_PANE_ID, GitStatusChip }`
   }
 }
 
+// ── 2e-1b. git-ops · the coding-status-bar review click is redirected to the pane ──
+/**
+ * The composer's coding status bar (above the input) calls core's toggleReview from three
+ * targets: the leading branch glyph, the branch-name button and the ±/↑↓ counts button. The
+ * plugin hijacks exactly those clicks in the CAPTURE phase and instead reveals its own pane —
+ * or flashes it when it is already on screen. The SHIPPED listener and helpers are driven here
+ * against a stub DOM: the row's kebab, its session-branches chip and the copy button must keep
+ * their own verbs, and a modified click, a right click or a host without `revealPane` must pass
+ * through untouched (so core's native target still works there).
+ */
+function gitopsReviewRedirectChecks() {
+  console.log('\n[logic] git-ops · coding-bar review click → git-ops pane (shipped source)')
+
+  const source = fs.readFileSync(path.join(REPO, 'git-ops', 'desktop', 'plugin.js'), 'utf8')
+  const openStart = source.indexOf('function openGitPane() {')
+  const openEnd = openStart < 0 ? -1 : source.indexOf('\n}\n', openStart)
+  const redirectStart = source.indexOf('const REVIEW_ROW_SELECTOR')
+  const installAt = source.indexOf('function installReviewRedirect(')
+  const redirectEnd = installAt < 0 ? -1 : source.indexOf('\n}\n', installAt)
+
+  if (openStart < 0 || openEnd < 0 || redirectStart < 0 || installAt < 0 || redirectEnd < 0) {
+    fail('could not extract openGitPane / the review-redirect block')
+
+    return
+  }
+  const openCode = source.slice(openStart, openEnd + 2)
+  const redirectCode = source.slice(redirectStart, redirectEnd + 2)
+  // The pane id lives on its own one-line const (a template literal): take the line verbatim.
+  const idAt = source.indexOf('\nconst GIT_PANE_ID = ')
+  const idLine = idAt < 0 ? '' : source.slice(idAt + 1, source.indexOf('\n', idAt + 1))
+
+  check(
+    'the flash targets the pane root marked data-gitops="pane"',
+    source.includes("'data-gitops': 'pane',") &&
+      /return jsxs\('div', \{\s*className: 'flex h-full flex-col gap-2 overflow-hidden p-3 text-sm',[\s\S]{0,160}'data-gitops': 'pane',/.test(source)
+  )
+  check('register() installs the review redirect', /\n    installReviewRedirect\(ctx\)\n/.test(source))
+  check('the pane id line is readable for the harness', idLine.includes('GIT_PANE_ID') && idLine.includes('pane'))
+
+  const build = ({ visible = false, hasReveal = true, reduced = false, accent = ' #123456 ' } = {}) => {
+    const state = {
+      visible, revealed: [], listeners: [], removed: [], disposers: [], anims: [], cancels: 0,
+      prevented: 0, stopped: 0
+    }
+    const panes = []
+
+    const node = (tag, cls, parent) => {
+      const n = {
+        nodeType: 1,
+        tagName: String(tag).toUpperCase(),
+        classes: String(cls || '').split(' ').filter(Boolean),
+        parentElement: parent || null,
+        children: [],
+        getClientRects: () => [{ width: 10, height: 10 }],
+        closest(sel) {
+          for (let at = n; at; at = at.parentElement) {
+            if (sel === 'button' ? at.tagName === 'BUTTON' : sel.startsWith('.') && at.classes.includes(sel.slice(1))) return at
+          }
+
+          return null
+        },
+        contains(other) {
+          for (let at = other; at; at = at.parentElement) if (at === n) return true
+
+          return false
+        },
+        animate(keyframes, options) {
+          state.anims.push({ node: n, keyframes, options })
+
+          return { cancel: () => { state.cancels += 1 } }
+        }
+      }
+
+      n.classList = { contains: c => n.classes.includes(c) }
+      if (parent) parent.children.push(n)
+
+      return n
+    }
+
+    const row = node('div', 'group/status-row status-row coding-status-bar min-h-7')
+    const leading = node('span', 'status-row-icon flex size-3.5', row)
+    const glyph = node('button', 'flex size-3.5 items-center justify-center', leading)
+    const content = node('div', 'status-row-content flex', row)
+    const identity = node('div', 'flex min-w-0 flex-1 items-center gap-1', content)
+    const branch = node('button', 'contents', identity)
+    const branchText = node('span', 'min-w-0 truncate', branch)
+    const chip = node('button', 'flex shrink-0 items-center gap-0.5', identity)
+    const kebab = node('button', 'pointer-events-none size-4 shrink-0', identity)
+    const counts = node('button', 'contents', content)
+    const countsText = node('span', 'ml-auto', counts)
+    const outside = node('button', 'contents', node('div', 'other-row'))
+
+    panes.push(node('div', 'flex h-full flex-col gap-2 overflow-hidden p-3 text-sm'))
+
+    const doc = {
+      addEventListener(type, fn, capture) { state.listeners.push({ type, fn, capture }) },
+      removeEventListener(type, fn, capture) { state.removed.push({ type, fn, capture }) },
+      querySelectorAll(sel) { return sel === '[data-gitops="pane"]' ? panes : [] }
+    }
+    const win = { matchMedia: () => ({ matches: reduced }) }
+    const gcs = () => ({ getPropertyValue: key => (key === '--ui-accent' ? accent : '') })
+    const host = { notify: () => {} }
+    if (hasReveal) host.revealPane = id => state.revealed.push(id)
+    const ctx = { onDispose: fn => { state.disposers.push(fn) } }
+    const api = new Function(
+      'ID', 'document', 'window', 'getComputedStyle', 'host', 'PANE_VISIBLE', 'console',
+      `${idLine}\n${openCode}\n${redirectCode}\nreturn { installReviewRedirect, flashGitPane, isReviewTrigger }`
+    )('git-ops', doc, win, gcs, host, { get: () => state.visible }, { warn() {} })
+    api.installReviewRedirect(ctx)
+    const listener = state.listeners[0]
+    const click = (target, extra = {}) => {
+      const event = {
+        defaultPrevented: false, button: 0, metaKey: false, ctrlKey: false, shiftKey: false, altKey: false,
+        target, ...extra,
+        preventDefault() { state.prevented += 1 },
+        stopPropagation() { state.stopped += 1 }
+      }
+      if (listener) listener.fn(event)
+
+      return event
+    }
+
+    return { state, click, branchText, countsText, glyph, chip, kebab, counts, outside, branch }
+  }
+
+  {
+    const h = build()
+    const { state, click } = h
+    check('one capture-phase click listener is installed on document',
+      state.listeners.length === 1 && state.listeners[0].type === 'click' && state.listeners[0].capture === true)
+    check('the listener is torn down through ctx.onDispose', state.disposers.length === 1)
+    if (state.disposers.length === 1) {
+      state.disposers[0]()
+      check('disposing removes the same listener',
+        state.removed.length === 1 && state.removed[0].fn === state.listeners[0].fn && state.removed[0].capture === true)
+    }
+
+    click(h.branchText)
+    check('a branch-name click is hijacked and reveals the pane',
+      state.prevented === 1 && state.stopped === 1 && state.revealed.join() === 'git-ops:pane')
+
+    state.revealed = []
+    state.prevented = 0
+    click(h.countsText)
+    check('a diff-counts click is hijacked and reveals the pane',
+      state.prevented === 1 && state.revealed.join() === 'git-ops:pane')
+
+    state.revealed = []
+    state.prevented = 0
+    click(h.glyph)
+    check('the leading branch glyph is hijacked too', state.prevented === 1 && state.revealed.join() === 'git-ops:pane')
+
+    state.revealed = []
+    state.prevented = 0
+    click({ nodeType: 3, parentElement: h.branchText })
+    check('a text-node target resolves through parentElement', state.prevented === 1 && state.revealed.length === 1)
+
+    for (const [name, target] of [['row kebab', h.kebab], ['session-branches chip', h.chip], ['a contents button outside the row', h.outside]]) {
+      state.prevented = 0
+      state.stopped = 0
+      state.revealed = []
+      click(target)
+      check(`a ${name} click passes through untouched`, state.prevented === 0 && state.stopped === 0 && state.revealed.length === 0)
+    }
+
+    state.prevented = 0
+    state.revealed = []
+    click(h.branchText, { button: 2 })
+    click(h.branchText, { ctrlKey: true })
+    click(h.branchText, { metaKey: true })
+    check('right / modifier clicks stay native', state.prevented === 0 && state.revealed.length === 0)
+  }
+
+  {
+    const h = build({ visible: true })
+    const { state, click } = h
+    click(h.branchText)
+    check('a visible pane is flashed instead of re-revealed', state.revealed.length === 0 && state.anims.length === 1)
+    check('the flash is a repeated alternate ring in the theme accent', state.anims.length === 1 &&
+      state.anims[0].options.iterations === 4 && state.anims[0].options.direction === 'alternate' &&
+      state.anims[0].keyframes.some(k => String(k.boxShadow).includes('#123456')))
+    check('the flash animation targets the pane root', state.anims.length === 1 && state.anims[0].node.classes.includes('p-3'))
+
+    click(h.branchText)
+    check('a second click restarts the flash cleanly', state.anims.length === 2 && state.cancels === 1)
+  }
+
+  {
+    const h = build({ visible: true, reduced: true })
+    h.click(h.branchText)
+    check('prefers-reduced-motion suppresses the flash', h.state.anims.length === 0 && h.state.revealed.length === 0)
+  }
+
+  {
+    const h = build({ visible: true, accent: '' })
+    h.click(h.branchText)
+    check('no theme accent falls back to a literal ring colour',
+      h.state.anims.length === 1 && h.state.anims[0].keyframes.some(k => String(k.boxShadow).includes('rgb(0, 83, 253)')))
+  }
+
+  {
+    const h = build({ hasReveal: false })
+    h.click(h.branchText)
+    check('a host without revealPane leaves the native click alone', h.state.prevented === 0 && h.state.anims.length === 0)
+  }
+}
+
 // ── 2e-2. git-ops · the branch switcher inside the pane (shipped source) ──
 /**
  * The switcher lives in the pane, under the repo list: it quotes the branch the pane drew,
@@ -9053,6 +9260,7 @@ if (targets.includes('plugin-importer')) {
 
 if (targets.includes('git-ops')) {
   await gitopsChipChecks()
+  gitopsReviewRedirectChecks()
   await gitopsBranchMenuChecks()
   await gitopsRemoteBranchMenuChecks()
   gitopsCopyChecks()
