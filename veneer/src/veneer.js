@@ -80,7 +80,7 @@ const VENEER_MESSAGES = {
       },
       newchat: {
         label: '新对话即时反馈（占位标签）',
-        hint: '点侧栏「新建会话」、项目行「+」/项目空列表「新建对话」或标签条「+」按下即在按钮上显示加载圈；80ms 内新标签还没出现，就在对话标签条末尾放一个带加载圈的「无标题对话」占位标签、压暗当前对话并在窗口顶部显示「正在打开新对话…」小胶囊，真标签到达时同帧替换/撤掉；8 秒兜底清理；同一次创建返回前的同入口重复点击被吞掉，不会多开一个标签；创建失败弹错误 toast 时立即清掉，可立刻重试。'
+        hint: '点侧栏「新建会话」、项目行「+」/项目空列表「新建对话」或标签条「+」按下即在按钮上显示加载圈；80ms 内新标签还没出现，就在对话标签条末尾放一个带加载圈的「无标题对话」占位标签、用不透明底色盖住当前对话（旧对话不显示、等待期间不可聚焦/输入）并在窗口顶部显示「正在打开新对话…」小胶囊，真标签到达、对话列活动面板切换或路由变化时同帧替换/撤掉；标签条「+」落在空白草稿标签（核心只前置草稿、不建新标签）时不出占位/盖层并在 80ms 收起；激活 Browser 标签时该「+」不介入；8 秒兜底清理；同一次创建返回前的同入口重复点击被吞掉，不会多开一个标签；创建失败弹错误 toast 时立即清掉，可立刻重试。'
       }
     },
     enable: '启用此功能',
@@ -113,7 +113,7 @@ const VENEER_MESSAGES = {
       },
       newchat: {
         label: 'New chat instant feedback (ghost tab)',
-        hint: 'The sidebar New chat row, a project row\'s New chat + (or an empty project\'s row) or the tab-strip + shows a spinner from pointerdown; if no new tab appears within 80 ms a loading "Untitled chat" ghost tab is placed at the end of the chat tab strip, the current chat dims under an "Opening new chat…" pill, and both are swapped out on the frame the real tab lands; a repeat click on the same entry while its create is pending is swallowed so it cannot open a second tab; a failed create (core\'s error toast) clears the pending state at once so the next click retries; cleared after 8 s at the latest.'
+        hint: 'The sidebar New chat row, a project row\'s New chat + (or an empty project\'s row) or the tab-strip + shows a spinner from pointerdown; if no new tab appears within 80 ms a loading "Untitled chat" ghost tab is placed at the end of the chat tab strip, an opaque cover hides the current chat (inert while waiting) and an "Opening new chat…" pill appears at the top; all are swapped out on the frame the real tab lands, the active pane of the chat column switches or the route changes; a strip + on an untitled draft tab (core fronts that draft without creating one) paints no ghost or cover and drops at 80 ms, and a Browser tab plus is not a New chat entry; a repeat click on the same entry while its create is pending is swallowed so it cannot open a second tab; a failed create (core\'s error toast) clears the pending state at once so the next click retries; cleared after 8 s at the latest.'
       }
     },
     enable: 'Enable this feature',
@@ -403,19 +403,25 @@ export default {
     }
 
     if (ctx.i18n && typeof ctx.i18n.register === 'function') {
-      const zh = { veneer: VENEER_MESSAGES.zh }
-      const en = { veneer: VENEER_MESSAGES.en }
+      const bundles = { zh: { veneer: VENEER_MESSAGES.zh }, en: { veneer: VENEER_MESSAGES.en } }
 
       for (const ns of MODULE_NS) {
         const messages = modules[ns].messages
 
-        if (messages) {
-          zh[ns] = messages.zh
-          en[ns] = messages.en
+        if (!messages) {
+          continue
+        }
+
+        // A module may carry copy beyond zh/en (newchat's draft placeholder has
+        // to equal core's in every bundled locale): merge each locale it declares.
+        for (const [locale, strings] of Object.entries(messages)) {
+          if (strings) {
+            bundles[locale] = { ...(bundles[locale] || {}), [ns]: strings }
+          }
         }
       }
 
-      ctx.i18n.register({ zh, en })
+      ctx.i18n.register(bundles)
     }
 
     if (typeof ctx.registerSettingsPage === 'function') {

@@ -6808,6 +6808,29 @@ function veneerChecks() {
       }
     }
   }
+  // The newchat stub declares copy beyond zh/en: the shell must merge every
+  // locale a module carries into the registered bundles.
+  const newchatBaseFactory = modFactory('newchat', false)
+  const localeNewchatFactory = () => {
+    const mod = newchatBaseFactory()
+
+    mod.messages = {
+      zh: { ghost: '无标题对话' },
+      en: { ghost: 'Untitled chat' },
+      ja: { ghost: '無題のチャット' }
+    }
+
+    return mod
+  }
+  // a second module declaring the same ja locale: the merge must keep both ns
+  const layoutBaseFactory = modFactory('layout')
+  const localeLayoutFactory = () => {
+    const mod = layoutBaseFactory()
+
+    mod.messages = { zh: { x: '甲' }, en: { x: 'a' }, ja: { x: 'あ' } }
+
+    return mod
+  }
   const api = run(
     atomStub,
     v => [v, () => {}],
@@ -6818,7 +6841,7 @@ function veneerChecks() {
     { notify() {} },
     () => key => key,
     source => (source && typeof source.get === 'function' ? source.get() : source),
-    modFactory('layout'), modFactory('process'), modFactory('sidebar'), modFactory('fade'), modFactory('newchat', false), modFactory('tabs', false)
+    localeLayoutFactory, modFactory('process'), modFactory('sidebar'), modFactory('fade'), localeNewchatFactory, modFactory('tabs', false)
   )
   const storageData = {}
   const calls = { i18n: 0, pages: [], pluginDisposers: [] }
@@ -6841,6 +6864,16 @@ function veneerChecks() {
       ['layout', 'process', 'sidebar', 'fade', 'tabs', 'newchat', 'veneer'].every(
         ns => Boolean(calls.bundles.zh[ns]) && Boolean(calls.bundles.en[ns])
       ))
+
+  check(
+    'module locale bundles beyond zh/en merge per locale without dropping sibling namespaces',
+    calls.bundles.ja?.newchat?.ghost === '無題のチャット' &&
+      calls.bundles.ja?.layout?.x === 'あ' &&
+      calls.bundles.zh?.newchat?.ghost === '无标题对话' &&
+      calls.bundles.en?.newchat?.ghost === 'Untitled chat' &&
+      calls.bundles.zh?.layout?.x === '甲' &&
+      calls.bundles.en?.layout?.x === 'a'
+  )
 
   // Shell i18n parity: leaf key sets must match across locales, and every key
   // the settings page reads (literal t('...') plus the per-module template
@@ -8155,9 +8188,18 @@ function newchatChecks() {
         ui.list.querySelectorAll(`[${api.PILL_ATTR}]`).length === 0
     )
     check(
-      'the ghost and waiting copy come from the module i18n bundles: core Portal draft placeholder in both locales',
-      api.MESSAGES.zh.ghost === '无标题对话' &&
-        api.MESSAGES.en.ghost === 'Untitled chat' &&
+      'the ghost copy in every bundled core locale equals core Portal draft placeholder; waiting stays zh/en',
+      Object.entries({
+        zh: '无标题对话',
+        en: 'Untitled chat',
+        'zh-hant': '未命名對話',
+        ja: '無題のチャット',
+        ar: 'محادثة بلا عنوان',
+        ru: 'Чат без названия',
+        fr: 'Discussion sans titre',
+        de: 'Unbenannter Chat',
+        es: 'Chat sin título'
+      }).every(([locale, copy]) => api.MESSAGES[locale]?.ghost === copy) &&
         api.MESSAGES.zh.waiting === '正在打开新对话…' &&
         api.MESSAGES.en.waiting === 'Opening new chat…'
     )
@@ -8607,6 +8649,672 @@ function newchatChecks() {
     check(
       'the remounted strip "+" is re-found and the span-wrapped tab is skipped',
       freshPlus.hasAttribute(api.PENDING_ATTR) && !wrappedBtn.hasAttribute(api.PENDING_ATTR)
+    )
+    h.runTimer(api.LIMIT_MS)
+  }
+
+  // ── arrival via the chat column's active pane (portal data-zone-pane) ──
+  {
+    const { doc, bodyEl } = makeDoc()
+    const win = { location: { hash: '#/sess-1', pathname: '' } }
+    const { FakeObserver, list } = makeObserverClass()
+    const api = makeModule(doc, FakeObserver, win)
+    const ui = makeUi(bodyEl)
+    const zone = new FakeNode('div')
+
+    zone.setAttribute('data-tree-group', 'grp-main')
+    zone.setAttribute('data-zone-pane', 'workspace')
+    zone.appendChild(ui.strip)
+    bodyEl.appendChild(zone)
+    const h = makeCtx()
+
+    api.plugin.register(h.ctx)
+    check(
+      'observer watches both data-shell and data-zone-pane attribute changes',
+      Array.isArray(list[0]?.options?.attributeFilter) &&
+        list[0].options.attributeFilter.includes('data-shell') &&
+        list[0].options.attributeFilter.includes('data-zone-pane')
+    )
+    h.fire('pointerdown', { target: ui.btn, button: 0 })
+    h.fire('click', eventFor(ui.btn))
+    h.runTimer(api.GRACE_MS)
+    check('pane-switch setup: the ghost is up', Boolean(ui.list.querySelector(`[${api.GHOST_ATTR}]`)))
+
+    // a new session opens with no new [data-tree-tab] node (compact strip): the
+    // chat column's active pane still changes
+    zone.setAttribute('data-zone-pane', 'session-tile:compact-1')
+    list[0]?.cb()
+    check(
+      'a chat-column active pane switch clears the ghost, veil and pending state without a new data-tree-tab node',
+      ui.list.querySelector(`[${api.GHOST_ATTR}]`) === null &&
+        !ui.btn.hasAttribute(api.PENDING_ATTR) &&
+        !doc.documentElement.hasAttribute(api.WAIT_ATTR) &&
+        bodyEl.querySelector(`[${api.PILL_ATTR}]`) === null &&
+        h.timers.size === 0
+    )
+  }
+
+  // ── strip "+" on an untitled draft tab: core fronts it, no ghost/veil, drops at the grace ──
+  {
+    const { doc, bodyEl } = makeDoc()
+    const win = { location: { hash: '#/sess-1', pathname: '' } }
+    const { FakeObserver } = makeObserverClass()
+    const api = makeModule(doc, FakeObserver, win)
+    const ui = makeUi(bodyEl)
+
+    // the active tab is a draft tile showing the Portal draft placeholder
+    ui.ws.setAttribute('data-active', 'false')
+    const draftTab = new FakeNode('div')
+
+    draftTab.setAttribute('data-tree-tab', 'session-tile:draft-1')
+    draftTab.setAttribute('data-active', 'true')
+    const draftLabel = new FakeNode('span')
+
+    draftLabel.setAttribute('data-slot', 'pane-tab-label')
+    draftLabel.textContent = 'i18n:ghost'
+    draftTab.appendChild(draftLabel)
+    ui.list.appendChild(draftTab)
+    const h = makeCtx()
+
+    api.plugin.register(h.ctx)
+    h.fire('pointerdown', { target: ui.plusBtn, button: 0 })
+    h.fire('click', eventFor(ui.plusBtn))
+    check('untitled-draft strip "+": the click still arms the grace and cap timers', h.timers.size === 2)
+
+    const graceFired = h.runTimer(api.GRACE_MS)
+
+    check(
+      'a strip "+" on an active untitled draft tab drops at the grace: no ghost, no veil, no pending state',
+      graceFired &&
+        !ui.plusBtn.hasAttribute(api.PENDING_ATTR) &&
+        h.timers.size === 0 &&
+        ui.list.querySelector(`[${api.GHOST_ATTR}]`) === null &&
+        !doc.documentElement.hasAttribute(api.WAIT_ATTR) &&
+        bodyEl.querySelector(`[${api.PILL_ATTR}]`) === null
+    )
+
+    // the same on the main draft route: workspace tab labelled with the placeholder
+    const { doc: doc2, bodyEl: bodyEl2 } = makeDoc()
+    const win2 = { location: { hash: '#/', pathname: '' } }
+    const api2 = makeModule(doc2, FakeObserver, win2)
+    const ui2 = makeUi(bodyEl2)
+    const wsLabel = new FakeNode('span')
+
+    wsLabel.setAttribute('data-slot', 'pane-tab-label')
+    wsLabel.textContent = 'i18n:ghost'
+    ui2.ws.appendChild(wsLabel)
+    const h2 = makeCtx()
+
+    api2.plugin.register(h2.ctx)
+    h2.fire('pointerdown', { target: ui2.plusBtn, button: 0 })
+    h2.fire('click', eventFor(ui2.plusBtn))
+    h2.runTimer(api2.GRACE_MS)
+    check(
+      'a strip "+" on a blank main draft (route "/") also drops at the grace without a ghost or veil',
+      !ui2.plusBtn.hasAttribute(api2.PENDING_ATTR) &&
+        h2.timers.size === 0 &&
+        ui2.list.querySelector(`[${api2.GHOST_ATTR}]`) === null &&
+        !doc2.documentElement.hasAttribute(api2.WAIT_ATTR)
+    )
+  }
+
+  // ── a draft with typed text keeps the ghost (core creates a real tab then) ──
+  {
+    const { doc, bodyEl } = makeDoc()
+    const win = { location: { hash: '#/', pathname: '' } }
+    const { FakeObserver, list } = makeObserverClass()
+    const api = makeModule(doc, FakeObserver, win)
+    const ui = makeUi(bodyEl)
+    const wsLabel = new FakeNode('span')
+
+    wsLabel.setAttribute('data-slot', 'pane-tab-label')
+    wsLabel.textContent = '我的草稿'
+    ui.ws.appendChild(wsLabel)
+    const h = makeCtx()
+
+    api.plugin.register(h.ctx)
+    h.fire('pointerdown', { target: ui.plusBtn, button: 0 })
+    h.fire('click', eventFor(ui.plusBtn))
+    h.runTimer(api.GRACE_MS)
+    check(
+      'a titled draft keeps the strip "+" feedback: ghost and veil still show',
+      Boolean(ui.list.querySelector(`[${api.GHOST_ATTR}]`)) && doc.documentElement.hasAttribute(api.WAIT_ATTR)
+    )
+
+    const tile = new FakeNode('div')
+
+    tile.setAttribute('data-tree-tab', 'session-tile:draft-2')
+    ui.list.appendChild(tile)
+    list[0]?.cb()
+    check(
+      'the titled draft create lands and clears the ghost',
+      ui.list.querySelector(`[${api.GHOST_ATTR}]`) === null && h.timers.size === 0
+    )
+  }
+
+  // ── grace re-checks the draft route before painting ──
+  {
+    const { doc, bodyEl } = makeDoc()
+    const win = { location: { hash: '#/sess-1', pathname: '' } }
+    const { FakeObserver } = makeObserverClass()
+    const api = makeModule(doc, FakeObserver, win)
+    const ui = makeUi(bodyEl)
+    const h = makeCtx()
+
+    api.plugin.register(h.ctx)
+    h.fire('pointerdown', { target: ui.btn, button: 0 })
+    h.fire('click', eventFor(ui.btn))
+
+    // HashRouter writes the hash before React commits: the route is already '/'
+    // when the grace fires, and no observed DOM mutation reported it.
+    win.location.hash = '#/'
+    const graceFired = h.runTimer(api.GRACE_MS)
+
+    check(
+      'the grace re-checks the draft route: a route already at "/" paints no ghost, veil or pill',
+      graceFired &&
+        ui.list.querySelector(`[${api.GHOST_ATTR}]`) === null &&
+        !doc.documentElement.hasAttribute(api.WAIT_ATTR) &&
+        bodyEl.querySelector(`[${api.PILL_ATTR}]`) === null &&
+        !ui.btn.hasAttribute(api.PENDING_ATTR) &&
+        h.timers.size === 0
+    )
+  }
+
+  // ── a replaced error toast (old one dismissed, new one shown) still resets ──
+  {
+    const { doc, bodyEl } = makeDoc()
+    const win = { location: { hash: '#/sess-1', pathname: '' } }
+    const { FakeObserver, list } = makeObserverClass()
+    const api = makeModule(doc, FakeObserver, win)
+    const ui = makeUi(bodyEl)
+    const oldAlert = new FakeNode('div')
+
+    oldAlert.setAttribute('role', 'alert')
+    bodyEl.appendChild(oldAlert)
+    const h = makeCtx()
+
+    api.plugin.register(h.ctx)
+    h.fire('pointerdown', { target: ui.btn, button: 0 })
+    h.fire('click', eventFor(ui.btn))
+    h.runTimer(api.GRACE_MS)
+    check('replaced-alert setup: the ghost is up with one pre-existing alert', Boolean(ui.list.querySelector(`[${api.GHOST_ATTR}]`)))
+
+    // unchanged pre-existing alert: not a failure signal
+    list[0]?.cb()
+    check(
+      'an alert that was already up at the click does not clear the pending state',
+      Boolean(ui.list.querySelector(`[${api.GHOST_ATTR}]`)) &&
+        ui.btn.hasAttribute(api.PENDING_ATTR) &&
+        doc.documentElement.hasAttribute(api.WAIT_ATTR)
+    )
+
+    oldAlert.remove()
+    const freshAlert = new FakeNode('div')
+
+    freshAlert.setAttribute('role', 'alert')
+    bodyEl.appendChild(freshAlert)
+    list[0]?.cb()
+    check(
+      'a replaced error toast (old dismissed, new shown; count unchanged) still clears the pending state',
+      !ui.btn.hasAttribute(api.PENDING_ATTR) &&
+        ui.list.querySelector(`[${api.GHOST_ATTR}]`) === null &&
+        !doc.documentElement.hasAttribute(api.WAIT_ATTR) &&
+        h.timers.size === 0
+    )
+  }
+
+  // ── a Browser (preview-tile) tab's "+" mints another Browser tab, not a new chat ──
+  {
+    const { doc, bodyEl } = makeDoc()
+    const win = { location: { hash: '#/sess-1', pathname: '' } }
+    const { FakeObserver } = makeObserverClass()
+    const api = makeModule(doc, FakeObserver, win)
+    const ui = makeUi(bodyEl)
+
+    ui.ws.setAttribute('data-active', 'false')
+    const previewTab = new FakeNode('div')
+
+    previewTab.setAttribute('data-tree-tab', 'preview-tile:p1')
+    previewTab.setAttribute('data-active', 'true')
+    ui.list.appendChild(previewTab)
+    const h = makeCtx()
+
+    api.plugin.register(h.ctx)
+    h.fire('pointerdown', { target: ui.plusBtn, button: 0 })
+    check('a Browser preview tab active: its "+" press is not marked pending', !ui.plusBtn.hasAttribute(api.PENDING_ATTR))
+
+    const click = eventFor(ui.plusBtn)
+
+    h.fire('click', click)
+    check(
+      'a Browser preview-tile strip "+" is not a New-chat entry: no timers, not swallowed',
+      h.timers.size === 0 && click.defaultPrevented !== true && click.stopped !== true
+    )
+  }
+
+  // ── waiting cover: opaque (old transcript hidden), blocks clicks and makes the covered chats inert ──
+  {
+    const { doc, bodyEl } = makeDoc()
+    const win = { location: { hash: '#/sess-1', pathname: '' } }
+    const { FakeObserver, list } = makeObserverClass()
+    const api = makeModule(doc, FakeObserver, win)
+    const ui = makeUi(bodyEl)
+    const surface = new FakeNode('div')
+
+    surface.setAttribute('data-chat-surface', '')
+    bodyEl.appendChild(surface)
+    // a surface core already made inert must keep its own inert after reset
+    const coreInert = new FakeNode('div')
+
+    coreInert.setAttribute('data-chat-surface', '')
+    coreInert.setAttribute('inert', '')
+    bodyEl.appendChild(coreInert)
+    const h = makeCtx()
+
+    api.plugin.register(h.ctx)
+
+    const cssLines = api.CSS.split('\n')
+    const normalizedCss = api.CSS
+      .replace(/\[\s*([\w-]+)\s*(?:=\s*(?:""|''))?\s*\]/g, '[$1]')
+      .replace(/\]\s+::/g, ']::')
+    const waitRules = []
+
+    for (let i = 0; i < cssLines.length; i += 1) {
+      const selector = cssLines[i].trim()
+
+      if (!selector.includes(`[${api.WAIT_ATTR}]`) || !selector.endsWith('{')) {
+        continue
+      }
+
+      const decls = {}
+      let parseError = false
+      let j = i + 1
+
+      for (; j < cssLines.length && cssLines[j].trim() !== '}'; j += 1) {
+        const line = cssLines[j].trim()
+
+        if (!line) {
+          continue
+        }
+
+        const match = /^([\w-]+)\s*:\s*(.+?);?$/.exec(line)
+
+        if (!match) {
+          parseError = true
+
+          continue
+        }
+
+        decls[match[1]] = match[2]
+      }
+
+      waitRules.push({ decls, parseError, selector })
+      i = j
+    }
+
+    const coverRule = waitRules.length === 1 ? waitRules[0] : null
+    const canonicalCoverSelector = `:root[data-shell='portal'][${api.WAIT_ATTR}] [data-chat-surface]::before {`
+    const expectedCoverDecls = {
+      content: '""',
+      position: 'absolute',
+      inset: '0',
+      'z-index': '40',
+      'pointer-events': 'auto',
+      'background-color': 'var(--portal-surface-stage, var(--ui-chat-surface-background))'
+    }
+    const expectedCoverKeys = Object.keys(expectedCoverDecls).sort()
+
+    check(
+      'exactly one waiting-cover rule exists with the canonical scoped selector and its declarations are exactly the opaque cover set (no unparsed line, shorthand or extra property)',
+      Boolean(coverRule) &&
+        coverRule.selector === canonicalCoverSelector &&
+        !coverRule.parseError &&
+        normalizedCss.split(`[${api.WAIT_ATTR}]`).length - 1 === 1 &&
+        normalizedCss.split('[data-chat-surface]::before').length - 1 === 1 &&
+        JSON.stringify(Object.keys(coverRule.decls).sort()) === JSON.stringify(expectedCoverKeys) &&
+        expectedCoverKeys.every(key => coverRule.decls[key] === expectedCoverDecls[key])
+    )
+
+    h.fire('pointerdown', { target: ui.btn, button: 0 })
+    h.fire('click', eventFor(ui.btn))
+    h.runTimer(api.GRACE_MS)
+    check(
+      'cover setup: the veil attribute and the waiting pill are both up',
+      doc.documentElement.hasAttribute(api.WAIT_ATTR) && Boolean(bodyEl.querySelector(`[${api.PILL_ATTR}]`))
+    )
+    check(
+      'the waiting cover makes the covered chat surface inert',
+      surface.hasAttribute('inert') && surface.getAttribute('inert') === ''
+    )
+
+    const realTab = new FakeNode('div')
+
+    realTab.setAttribute('data-tree-tab', 'session-tile:inert-1')
+    ui.list.appendChild(realTab)
+    list[0]?.cb()
+    check(
+      'landing the real tab clears the module-owned inert and leaves a core-owned inert alone',
+      !surface.hasAttribute('inert') &&
+        coreInert.hasAttribute('inert') &&
+        !doc.documentElement.hasAttribute(api.WAIT_ATTR) &&
+        h.timers.size === 0
+    )
+  }
+
+  // ── navigating away (opening another chat or a page) ends the pending state ──
+  {
+    const { doc, bodyEl } = makeDoc()
+    const win = { location: { hash: '#/sess-1', pathname: '' } }
+    const { FakeObserver, list } = makeObserverClass()
+    const api = makeModule(doc, FakeObserver, win)
+    const ui = makeUi(bodyEl)
+    const h = makeCtx()
+
+    api.plugin.register(h.ctx)
+    h.fire('pointerdown', { target: ui.btn, button: 0 })
+    h.fire('click', eventFor(ui.btn))
+    h.runTimer(api.GRACE_MS)
+    check('navigation setup: the ghost and cover are up', Boolean(ui.list.querySelector(`[${api.GHOST_ATTR}]`)))
+
+    win.location.hash = '#/sess-2'
+    list[0]?.cb()
+    check(
+      'opening another chat while a new chat is pending clears the ghost, cover, pill and pending state',
+      ui.list.querySelector(`[${api.GHOST_ATTR}]`) === null &&
+        !ui.btn.hasAttribute(api.PENDING_ATTR) &&
+        !doc.documentElement.hasAttribute(api.WAIT_ATTR) &&
+        bodyEl.querySelector(`[${api.PILL_ATTR}]`) === null &&
+        h.timers.size === 0
+    )
+  }
+
+  // ── pathname / search count as navigation too (locationKey is not hash-only) ──
+  {
+    const { doc, bodyEl } = makeDoc()
+    const win = { location: { hash: '#/sess-1', pathname: '/session/sess-1', search: '' } }
+    const { FakeObserver, list } = makeObserverClass()
+    const api = makeModule(doc, FakeObserver, win)
+    const ui = makeUi(bodyEl)
+    const h = makeCtx()
+
+    api.plugin.register(h.ctx)
+    h.fire('pointerdown', { target: ui.btn, button: 0 })
+    h.fire('click', eventFor(ui.btn))
+    h.runTimer(api.GRACE_MS)
+    check('search-navigation setup: the ghost is up', Boolean(ui.list.querySelector(`[${api.GHOST_ATTR}]`)))
+
+    win.location.search = '?profile=reviewer'
+    list[0]?.cb()
+    check(
+      'a search change alone (same hash) counts as navigation and clears the pending state',
+      ui.list.querySelector(`[${api.GHOST_ATTR}]`) === null &&
+        !ui.btn.hasAttribute(api.PENDING_ATTR) &&
+        !doc.documentElement.hasAttribute(api.WAIT_ATTR) &&
+        h.timers.size === 0
+    )
+  }
+
+  // ── ja locale: the draft placeholder is Japanese and the active tab may use aria-selected ──
+  {
+    const { doc, bodyEl } = makeDoc()
+    const win = { location: { hash: '#/sess-1', pathname: '' } }
+    const { FakeObserver } = makeObserverClass()
+    const api = makeModule(doc, FakeObserver, win)
+    const ui = makeUi(bodyEl)
+
+    ui.ws.setAttribute('data-active', 'false')
+    const draftTab = new FakeNode('div')
+
+    draftTab.setAttribute('data-tree-tab', 'session-tile:draft-ja')
+    draftTab.setAttribute('aria-selected', 'true')
+    const draftLabel = new FakeNode('span')
+
+    draftLabel.setAttribute('data-slot', 'pane-tab-label')
+    draftLabel.textContent = api.MESSAGES.ja.ghost
+    draftTab.appendChild(draftLabel)
+    ui.list.appendChild(draftTab)
+    const h = makeCtx()
+
+    h.ctx.i18n = { t: key => (key === 'newchat.ghost' ? api.MESSAGES.ja.ghost : key) }
+    api.plugin.register(h.ctx)
+    check('the ja draft placeholder bundle carries core ja copy', api.MESSAGES.ja?.ghost === '無題のチャット')
+    h.fire('pointerdown', { target: ui.plusBtn, button: 0 })
+    h.fire('click', eventFor(ui.plusBtn))
+    const graceFired = h.runTimer(api.GRACE_MS)
+
+    check(
+      'a ja-locale untitled draft tab (aria-selected active) still front-drops at the grace: no ghost or cover',
+      graceFired &&
+        !ui.plusBtn.hasAttribute(api.PENDING_ATTR) &&
+        h.timers.size === 0 &&
+        ui.list.querySelector(`[${api.GHOST_ATTR}]`) === null &&
+        !doc.documentElement.hasAttribute(api.WAIT_ATTR)
+    )
+  }
+
+  // ── an INACTIVE draft tab does not make the active real tab a draft ──
+  {
+    const { doc, bodyEl } = makeDoc()
+    const win = { location: { hash: '#/sess-1', pathname: '' } }
+    const { FakeObserver } = makeObserverClass()
+    const api = makeModule(doc, FakeObserver, win)
+    const ui = makeUi(bodyEl)
+    const draftTab = new FakeNode('div')
+
+    draftTab.setAttribute('data-tree-tab', 'session-tile:draft-idle')
+    const draftLabel = new FakeNode('span')
+
+    draftLabel.setAttribute('data-slot', 'pane-tab-label')
+    draftLabel.textContent = 'i18n:ghost'
+    draftTab.appendChild(draftLabel)
+    ui.list.appendChild(draftTab)
+    const h = makeCtx()
+
+    api.plugin.register(h.ctx)
+    h.fire('pointerdown', { target: ui.plusBtn, button: 0 })
+    h.fire('click', eventFor(ui.plusBtn))
+    h.runTimer(api.GRACE_MS)
+    check(
+      'an inactive draft tab beside an active non-draft tab keeps the strip "+" feedback (ghost and cover show)',
+      Boolean(ui.list.querySelector(`[${api.GHOST_ATTR}]`)) && doc.documentElement.hasAttribute(api.WAIT_ATTR)
+    )
+    h.runTimer(api.LIMIT_MS)
+  }
+
+  // ── a non-chat zone's data-zone-pane change is not an arrival ──
+  {
+    const { doc, bodyEl } = makeDoc()
+    const win = { location: { hash: '#/sess-1', pathname: '' } }
+    const { FakeObserver, list } = makeObserverClass()
+    const api = makeModule(doc, FakeObserver, win)
+    const ui = makeUi(bodyEl)
+    const sideZone = new FakeNode('div')
+
+    sideZone.setAttribute('data-tree-group', 'grp-side')
+    sideZone.setAttribute('data-zone-pane', 'files')
+    bodyEl.appendChild(sideZone)
+    const h = makeCtx()
+
+    api.plugin.register(h.ctx)
+    h.fire('pointerdown', { target: ui.btn, button: 0 })
+    h.fire('click', eventFor(ui.btn))
+    h.runTimer(api.GRACE_MS)
+
+    sideZone.setAttribute('data-zone-pane', 'terminal')
+    list[0]?.cb()
+    check(
+      'a non-chat zone pane switch (files to terminal) leaves the pending state alone',
+      Boolean(ui.list.querySelector(`[${api.GHOST_ATTR}]`)) &&
+        ui.btn.hasAttribute(api.PENDING_ATTR) &&
+        doc.documentElement.hasAttribute(api.WAIT_ATTR)
+    )
+
+    const realTab = new FakeNode('div')
+
+    realTab.setAttribute('data-tree-tab', 'session-tile:after-side')
+    ui.list.appendChild(realTab)
+    list[0]?.cb()
+    check(
+      'the real tab still clears the pending state after the ignored side-zone change',
+      ui.list.querySelector(`[${api.GHOST_ATTR}]`) === null && h.timers.size === 0
+    )
+  }
+
+  // ── pathname alone counts as navigation (the pathname branch of locationKey) ──
+  {
+    const { doc, bodyEl } = makeDoc()
+    const win = { location: { hash: '#/sess-1', pathname: '/session/sess-1', search: '' } }
+    const { FakeObserver, list } = makeObserverClass()
+    const api = makeModule(doc, FakeObserver, win)
+    const ui = makeUi(bodyEl)
+    const h = makeCtx()
+
+    api.plugin.register(h.ctx)
+    h.fire('pointerdown', { target: ui.btn, button: 0 })
+    h.fire('click', eventFor(ui.btn))
+    h.runTimer(api.GRACE_MS)
+
+    win.location.pathname = '/settings'
+    list[0]?.cb()
+    check(
+      'a pathname change alone (same hash and search) counts as navigation and clears the pending state',
+      ui.list.querySelector(`[${api.GHOST_ATTR}]`) === null &&
+        !ui.btn.hasAttribute(api.PENDING_ATTR) &&
+        !doc.documentElement.hasAttribute(api.WAIT_ATTR) &&
+        h.timers.size === 0
+    )
+  }
+
+  // ── a chat surface mounted AFTER the grace becomes inert on the next observer pass ──
+  {
+    const { doc, bodyEl } = makeDoc()
+    const win = { location: { hash: '#/sess-1', pathname: '' } }
+    const { FakeObserver, list } = makeObserverClass()
+    const api = makeModule(doc, FakeObserver, win)
+    const ui = makeUi(bodyEl)
+    const h = makeCtx()
+
+    api.plugin.register(h.ctx)
+    h.fire('pointerdown', { target: ui.btn, button: 0 })
+    h.fire('click', eventFor(ui.btn))
+    h.runTimer(api.GRACE_MS)
+
+    const lateSurface = new FakeNode('div')
+
+    lateSurface.setAttribute('data-chat-surface', '')
+    bodyEl.appendChild(lateSurface)
+    list[0]?.cb()
+    check(
+      'a chat surface mounted after the grace becomes inert on the observer pass (ensureWaiting re-runs while pending)',
+      lateSurface.hasAttribute('inert') && doc.documentElement.hasAttribute(api.WAIT_ATTR)
+    )
+    h.runTimer(api.LIMIT_MS)
+    check('cap cleanup clears the late surface inert too', !lateSurface.hasAttribute('inert'))
+  }
+
+  // ── the chat-zone gate via a session-tile strip (no workspace tab, no chat surface yet) ──
+  {
+    const { doc, bodyEl } = makeDoc()
+    const win = { location: { hash: '#/sess-1', pathname: '' } }
+    const { FakeObserver, list } = makeObserverClass()
+    const api = makeModule(doc, FakeObserver, win)
+    const ui = makeUi(bodyEl)
+    const tileZone = new FakeNode('div')
+
+    tileZone.setAttribute('data-tree-group', 'grp-tile')
+    tileZone.setAttribute('data-zone-pane', 'session-tile:old')
+    const tileTab = new FakeNode('div')
+
+    tileTab.setAttribute('data-tree-tab', 'session-tile:old')
+    tileZone.appendChild(tileTab)
+    bodyEl.appendChild(tileZone)
+    const h = makeCtx()
+
+    api.plugin.register(h.ctx)
+    h.fire('pointerdown', { target: ui.btn, button: 0 })
+    h.fire('click', eventFor(ui.btn))
+    h.runTimer(api.GRACE_MS)
+    check('session-tile zone setup: the ghost is up', Boolean(ui.list.querySelector(`[${api.GHOST_ATTR}]`)))
+
+    tileZone.setAttribute('data-zone-pane', 'session-tile:new')
+    list[0]?.cb()
+    check(
+      'a zone that is a chat column only through its session-tile tab counts: its pane switch clears the pending state',
+      ui.list.querySelector(`[${api.GHOST_ATTR}]`) === null && h.timers.size === 0
+    )
+  }
+
+  // ── a keep-alive pane host (data-tree-group + data-pane-host) is not a chat zone ──
+  {
+    const { doc, bodyEl } = makeDoc()
+    const win = { location: { hash: '#/sess-1', pathname: '' } }
+    const { FakeObserver, list } = makeObserverClass()
+    const api = makeModule(doc, FakeObserver, win)
+    const ui = makeUi(bodyEl)
+    const paneHost = new FakeNode('div')
+
+    paneHost.setAttribute('data-tree-group', 'grp-host')
+    paneHost.setAttribute('data-pane-host', 'session-tile:t1')
+    paneHost.setAttribute('data-zone-pane', 'session-tile:a')
+    const hostTab = new FakeNode('div')
+
+    hostTab.setAttribute('data-tree-tab', 'session-tile:t1')
+    paneHost.appendChild(hostTab)
+    bodyEl.appendChild(paneHost)
+    const h = makeCtx()
+
+    api.plugin.register(h.ctx)
+    h.fire('pointerdown', { target: ui.btn, button: 0 })
+    h.fire('click', eventFor(ui.btn))
+    h.runTimer(api.GRACE_MS)
+
+    paneHost.setAttribute('data-zone-pane', 'session-tile:b')
+    list[0]?.cb()
+    check(
+      'a keep-alive pane host data-zone-pane change is ignored (left pending, ghost and cover stay)',
+      Boolean(ui.list.querySelector(`[${api.GHOST_ATTR}]`)) && doc.documentElement.hasAttribute(api.WAIT_ATTR)
+    )
+
+    const realTab = new FakeNode('div')
+
+    realTab.setAttribute('data-tree-tab', 'session-tile:after-host')
+    ui.list.appendChild(realTab)
+    list[0]?.cb()
+    check(
+      'a real session-tile tab still clears the pending state after the ignored pane-host change',
+      ui.list.querySelector(`[${api.GHOST_ATTR}]`) === null && h.timers.size === 0
+    )
+  }
+
+  // ── a non-chat active tab showing the draft placeholder is not a draft tab ──
+  {
+    const { doc, bodyEl } = makeDoc()
+    const win = { location: { hash: '#/sess-1', pathname: '' } }
+    const { FakeObserver } = makeObserverClass()
+    const api = makeModule(doc, FakeObserver, win)
+    const ui = makeUi(bodyEl)
+
+    ui.ws.setAttribute('data-active', 'false')
+    const routeTab = new FakeNode('div')
+
+    routeTab.setAttribute('data-tree-tab', 'route-tile:r1')
+    routeTab.setAttribute('data-active', 'true')
+    const routeLabel = new FakeNode('span')
+
+    routeLabel.setAttribute('data-slot', 'pane-tab-label')
+    routeLabel.textContent = 'i18n:ghost'
+    routeTab.appendChild(routeLabel)
+    ui.list.appendChild(routeTab)
+    const h = makeCtx()
+
+    api.plugin.register(h.ctx)
+    h.fire('pointerdown', { target: ui.plusBtn, button: 0 })
+    h.fire('click', eventFor(ui.plusBtn))
+    h.runTimer(api.GRACE_MS)
+    check(
+      'a route-tile active tab labelled with the placeholder text is not treated as an untitled draft tab: ghost and cover still show',
+      Boolean(ui.list.querySelector(`[${api.GHOST_ATTR}]`)) && doc.documentElement.hasAttribute(api.WAIT_ATTR)
     )
     h.runTimer(api.LIMIT_MS)
   }

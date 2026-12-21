@@ -25,12 +25,16 @@ description: >-
   newchat shows a spinner on the sidebar New chat row, a project row's New
   chat + (or an empty project's row) or the tab-strip + from pointerdown, and if
   no new tab appears within 80 ms, a loading "Untitled chat" ghost tab at
-  the end of the chat tab strip plus a veil over the current chat and an
-  "Opening new chat…" pill at the top of the window, all swapped out on the
-  frame the real tab lands; a repeat click on the same entry while its create
-  is pending is swallowed so it cannot open a second tab and a failed create
-  (core's error toast) clears the pending state at once for a retry (cleared
-  after 8 s at the latest);
+  the end of the chat tab strip plus an opaque cover over the current chat
+  (old transcript hidden, chat inert) and an "Opening new chat…" pill at the top of
+  the window, all swapped out on the frame the real tab lands, the chat
+  column's active pane switches (data-zone-pane) or the route changes; the
+  strip + on an untitled draft tab (core fronts that draft instead of creating
+  one) paints no ghost or cover and drops at 80 ms,
+  and a Browser (preview-tile) tab's + is not a New-chat entry; a repeat click
+  on the same entry while its create is pending is swallowed so it cannot open
+  a second tab and a failed create (core's error toast) clears the pending
+  state at once for a retry (cleared after 8 s at the latest);
   tabs adds a close-other-chat-tabs button at the end of a chat tab strip
   that closes every inactive conversation tab, skipping tabs that are running
   or waiting for input (shown while the strip holds an inactive conversation
