@@ -1039,10 +1039,10 @@ async function gitopsBrowserChecks() {
   const parse = extract(source, ['function parseSuffixes(text) {', '\n// ── files a browser should show'])
   const predicate = extract(source, ['function isBrowserFile(path, suffixes', '\n// porcelain v2 reports'])
   const deleted = extract(source, ['const isDeletedCode = (code) =>', '/** Open one repo-relative path'])
-  const open = extract(source, ['async function openInBrowser(repo, path) {', '\n// ── scoped timers'])
+  const open = extract(source, ['async function openWithSystem(repo, path) {', '\n// ── scoped timers'])
 
   if (!prefLine || !prefsSrc || !parse || !predicate || !deleted || !open) {
-    fail('could not extract PREF_DEFAULTS / prefs / parseSuffixes / isBrowserFile / isDeletedCode / openInBrowser')
+    fail('could not extract PREF_DEFAULTS / prefs / parseSuffixes / isBrowserFile / isDeletedCode / openWithSystem')
 
     return
   }
@@ -1121,18 +1121,18 @@ async function gitopsBrowserChecks() {
       }
     }
     const opened = build(
-      'openInBrowser',
-      ['let ctxRef = null', open, 'return { openInBrowser, setCtx: next => { ctxRef = next } }'].join('\n')
+      'openWithSystem',
+      ['let ctxRef = null', open, 'return { openWithSystem, setCtx: next => { ctxRef = next } }'].join('\n')
     )
 
     if (opened) {
-      const { openInBrowser, setCtx } = opened
+      const { openWithSystem, setCtx } = opened
       const sep = String.fromCharCode(92)
 
       setCtx(osCtx)
       const winRoot = ['D:', 'repo', 'ui'].join(sep) + sep
 
-      check('a page opens on a Windows root', (await openInBrowser(winRoot, 'page.html')) === true)
+      check('a page opens on a Windows root', (await openWithSystem(winRoot, 'page.html')) === true)
       check(
         'the trailing separator is stripped',
         state.opened[0] === ['D:', 'repo', 'ui'].join(sep) + '/page.html',
@@ -1141,30 +1141,30 @@ async function gitopsBrowserChecks() {
       check('a file: URL is never used', !String(state.opened[0]).startsWith('file:'), state.opened[0])
 
       state.opened.length = 0
-      await openInBrowser('/home/me/repo', 'a/b.html')
+      await openWithSystem('/home/me/repo', 'a/b.html')
       check('a POSIX root is left alone', state.opened[0] === '/home/me/repo/a/b.html', state.opened[0])
 
       // Containment: the pane does the join itself, so it is the boundary that reaches the shell.
       state.opened.length = 0
-      check('a parent segment is refused', (await openInBrowser('/repo', '../x.html')) === false)
+      check('a parent segment is refused', (await openWithSystem('/repo', '../x.html')) === false)
       check('a backslash parent segment is refused',
-        (await openInBrowser(['D:', 'repo'].join(sep), ['..', 'x.html'].join(sep))) === false)
-      check('an absolute path is refused', (await openInBrowser('/repo', '/etc/x.html')) === false)
-      check('a drive-qualified path is refused', (await openInBrowser(['D:', 'repo'].join(sep), 'C:/x.html')) === false)
-      check('an empty root is refused', (await openInBrowser('', 'x.html')) === false)
-      check('an empty path is refused', (await openInBrowser('/r', '')) === false)
+        (await openWithSystem(['D:', 'repo'].join(sep), ['..', 'x.html'].join(sep))) === false)
+      check('an absolute path is refused', (await openWithSystem('/repo', '/etc/x.html')) === false)
+      check('a drive-qualified path is refused', (await openWithSystem(['D:', 'repo'].join(sep), 'C:/x.html')) === false)
+      check('an empty root is refused', (await openWithSystem('', 'x.html')) === false)
+      check('an empty path is refused', (await openWithSystem('/r', '')) === false)
       check('nothing reached the OS for a refused path', state.opened.length === 0, state.opened.join())
 
       setCtx(null)
-      check('no OS door answers false', (await openInBrowser('/r', 'x.html')) === false)
+      check('no OS door answers false', (await openWithSystem('/r', 'x.html')) === false)
 
       setCtx(osCtx)
       state.threw = true
-      check('a throwing shell answers false', (await openInBrowser('/r', 'x.html')) === false)
+      check('a throwing shell answers false', (await openWithSystem('/r', 'x.html')) === false)
 
       state.threw = false
       state.answer = false
-      check('a refused open answers false', (await openInBrowser('/r', 'x.html')) === false)
+      check('a refused open answers false', (await openWithSystem('/r', 'x.html')) === false)
     }
   }
 
@@ -1262,7 +1262,7 @@ async function gitopsBrowserChecks() {
   check('the predicate has no fail-open default', !code.includes('function isBrowserFile(path, suffixes ='))
   check(
     'both click paths read the derived list',
-    (code.match(/isBrowserFile\(path, browserSuffixes\) && await openInBrowser\(repo, path\)/g) || []).length === 2
+    (code.match(/isBrowserFile\(path, browserSuffixes\) && await openWithSystem\(repo, path\)/g) || []).length === 2
   )
   {
     // Per piece, inside the handler: assert the guard and the browser call live in the
@@ -1273,7 +1273,7 @@ async function gitopsBrowserChecks() {
     check('the changed-file row is found for the wiring check', Boolean(openBody))
     check('the changed-file row guards on the deletion code', openBody.includes('isDeletedCode(code)'))
     check('the changed-file row keeps its browser door', openBody.includes('isBrowserFile(path, browserSuffixes)'))
-    check('the changed-file row still calls the opener', openBody.includes('openInBrowser(repo, path)'))
+    check('the changed-file row still calls the opener', openBody.includes('openWithSystem(repo, path)'))
   }
   {
     // The search tree lists whatever /files returns, and that answer keeps a tracked path deleted
@@ -1417,6 +1417,79 @@ async function gitopsOpenFolderChecks() {
   }
 }
 
+/** The rows' OS-default door: a file opens in the app the OS associates with it, a directory
+ *  in the file manager. Same renderer door as the repo "open folder" button
+ *  (`ctx.os.openExternal`, bare absolute path), wired on every changed-file row and every
+ *  search-tree row (directories included) — never on a deleted row (nothing on disk). */
+function gitopsOpenPathChecks() {
+  console.log('\n[logic] git-ops · open-with-default-app button (shipped source)')
+
+  const source = fs.readFileSync(path.join(REPO, 'git-ops', 'desktop', 'plugin.js'), 'utf8')
+  const code = stripJsComments(source)
+
+  check('the shared handler delegates to the OS-default door',
+    /async function openWithSystem\(repo, path\)/.test(code) &&
+      /const openWithDefault = useCallback\(async \(path\) => \{[\s\S]{0,160}await openWithSystem\(repo, path\)/.test(code))
+  check('a refused open reports a toast instead of failing silently',
+    code.includes("if (!await openWithSystem(repo, path)) toast(t('toast.openWithFailed', path), 'error')"))
+  check('a row click on the button never triggers the row own click',
+    /function OpenPathButton\(\{ isDir, onOpen, path \}\)[\s\S]{0,400}onClick: \(e\) => \{\s*e\.stopPropagation\(\)/.test(code))
+  check('the button label follows its row being a directory',
+    code.includes("const label = t(isDir ? 'tip.openDir' : 'tip.openWith')"))
+  check('both lists render the shared open button',
+    (code.match(/jsx\(OpenPathButton, \{/g) || []).length === 2)
+  check('a deleted changed-file row carries no open button',
+    code.includes('isDeletedCode(f.code) ? null : jsx(OpenPathButton, { path: f.path, onOpen: onOpenWith })'))
+  check('a tree row hands its isDir flag to the button',
+    code.includes('jsx(OpenPathButton, { path: it.path, isDir: it.isDir, onOpen: onOpenWith })'))
+  // Trailing \b on every identifier: a plain prefix substring let `openWithDefault2` pass.
+  check('the pane passes the handler to both lists',
+    /onOpen: openItem, onOpenWith: openWithDefault\b/.test(code) &&
+      /onOpen: openInEditor,\s*\n\s*onOpenWith: openWithDefault\b/.test(code))
+  check('both lists destructure the handler prop and forward it',
+    /function FileList\(\{[^}]*\bonOpenWith\b[^}]*\}\)/.test(code) &&
+      /function SearchList\(\{[^}]*\bonOpenWith\b[^}]*\}\)/.test(code) &&
+      (code.match(/onOpen: onOpenWith\b/g) || []).length === 2)
+
+  // Parsed, not substring-matched: a commented-out key never becomes an own property, so
+  // this check cannot be satisfied by dead text left in the bundle.
+  {
+    const start = source.indexOf('const MESSAGES = {')
+    const stop = source.indexOf('\nasync function api(path, body) {')
+    const literal = start < 0 || stop < 0 ? '' : source.slice(start, stop)
+    let messages = null
+    try {
+      messages = new Function(`${literal}\nreturn MESSAGES`)()
+    } catch (error) {
+      fail(`the MESSAGES literal did not evaluate: ${error.message}`)
+    }
+
+    if (messages) {
+      for (const locale of ['zh', 'en']) {
+        const tip = messages[locale] && messages[locale].tip
+        const toast = messages[locale] && messages[locale].toast
+        check(`the ${locale} bundle carries the open-with labels`,
+          Boolean(tip) && typeof tip.openWith === 'string' && tip.openWith.length > 0 &&
+            typeof tip.openDir === 'string' && tip.openDir.length > 0 &&
+            Boolean(toast) && typeof toast.openWithFailed === 'function' &&
+            toast.openWithFailed('X').length > 0)
+      }
+    }
+  }
+
+  // Same CSS-only hover reveal as the copy button — a Tailwind group-hover reveal is dead in
+  // the app, so neither right-hand button may fall back to one. The reveal rule must carry
+  // pointer-events: auto, or the button fades in and every click lands on the row underneath.
+  const css = (/const CSS = `([\s\S]*?)`/.exec(source)?.[1] ?? '').replace(/\$\{[^}]*\}/g, 'ease')
+  const reveal = /\.gitops-row:hover \.gitops-reveal,\s*\n\.gitops-row:focus-within \.gitops-reveal,\s*\n\.gitops-reveal\[data-copied='true'\] \{([^}]*)\}/.exec(css)?.[1] ?? ''
+  check('the open button shares the CSS-only hover reveal',
+    reveal.includes('pointer-events: auto') && reveal.includes('opacity: 1') &&
+      /\.gitops-reveal \{[^}]*pointer-events: none;/.test(css))
+  check('no right-hand button class relies on a group-hover variant',
+    !/group-hover/.test(css) &&
+      ![...source.matchAll(/className: '([^']*)'/g)].some((m) => m[1].includes('group-hover')))
+}
+
 /** The two copy buttons (changed-file rows and the search tree) reveal from React state, so the
  *  hit area follows the fade. A CSS-only reveal is what silently broke them: `group-hover:` is not
  *  an emitted utility for a plugin, so the button looked right, faded in, and never took a click
@@ -1434,8 +1507,8 @@ function gitopsCopyChecks() {
   check('both rows carry the CSS hover scope class', rowClasses === 2, `found ${rowClasses}`)
   check('both lists render the shared copy button', sharedButtons === 2, `found ${sharedButtons}`)
   check('the copy reveal is pure CSS on row hover/focus',
-    /\.gitops-row:hover \.gitops-copy,\s*\n\.gitops-row:focus-within \.gitops-copy,\s*\n\.gitops-copy\[data-copied='true'\] \{[^}]*opacity: 1;[^}]*pointer-events: auto;/.test(css) &&
-      /\.gitops-copy \{[^}]*opacity: 0;[^}]*pointer-events: none;/.test(css))
+    /\.gitops-row:hover \.gitops-reveal,\s*\n\.gitops-row:focus-within \.gitops-reveal,\s*\n\.gitops-reveal\[data-copied='true'\] \{[^}]*opacity: 1;[^}]*pointer-events: auto;/.test(css) &&
+      /\.gitops-reveal \{[^}]*opacity: 0;[^}]*pointer-events: none;/.test(css))
   check('a click answers with a copied state that reverts',
     source.includes('children: copied ? jsx(CheckIcon, {}) : jsx(CopyIcon, {})')
       && /const COPIED_MS = \d+/.test(source)
@@ -1522,7 +1595,7 @@ function gitopsSearchExpandChecks() {
       reduced.includes(".gitops-search-body[data-open='true']") &&
       reduced.includes('.gitops-search-content,') &&
       reduced.includes('.gitops-chevron,') &&
-      reduced.includes('.gitops-copy {') &&
+      reduced.includes('.gitops-reveal {') &&
       reduced.includes('transition: none;')
   )
   check(
@@ -9744,7 +9817,7 @@ async function gitopsFixRegressionChecks() {
   // D6：filterActive 用 trim 后的过滤值。
   check('filterActive is derived from the trimmed filter values',
     source.includes('filterActive: Boolean(debTerm.trim() || debSuffix.trim())') &&
-      source.includes('onOpen: openInEditor\n            }, repo)'))
+      source.includes('onOpen: openInEditor,\n              onOpenWith: openWithDefault\n            }, repo)'))
 
   // C3：ShipSplit 菜单项与 onSelect 都看外层 disabled；run() 自己复核门闩。
   check('ship-split menu items honour the outer disabled and re-check it on select',
@@ -9974,6 +10047,7 @@ if (targets.includes('git-ops')) {
   await gitopsBranchMenuChecks()
   await gitopsRemoteBranchMenuChecks()
   gitopsCopyChecks()
+  gitopsOpenPathChecks()
   gitopsSearchExpandChecks()
   await gitopsBrowserChecks()
   await gitopsOpenFolderChecks()

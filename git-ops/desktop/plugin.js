@@ -225,10 +225,14 @@ const isDeletedCode = (code) => String(code || '').includes('D')
 const EDITOR_NAMES = { winc: 'Winc', vscode: 'VS Code', visualstudio: 'Visual Studio' }
 const editorName = (editor) => EDITOR_NAMES[editor] || EDITOR_NAMES.winc
 
-/** Open one repo-relative path with the OS default app. False when this host has no OS door
+/** Open one repo-relative path with the OS default handler — a file in whatever app the OS
+ *  associates with it, a directory in the file manager. False when this host has no OS door
  *  (the browser-hosted webapp), when the path is not one this pane may hand over, or when the
- *  call threw — every caller keeps its own fallback for exactly those cases. */
-async function openInBrowser(repo, path) {
+ *  call threw — every caller keeps its own fallback for exactly those cases.
+ *  The path handed over must be a BARE absolute path: this app routes a `file:` URL to
+ *  reveal-in-file-manager on purpose (apps/desktop/electron/external-open.ts), so a URL would
+ *  open the parent folder instead of the target. */
+async function openWithSystem(repo, path) {
   const bridgeOs = ctxRef && ctxRef.os
   const root = String(repo || '').replace(/[\\/]+$/, '')
   const rel = String(path || '')
@@ -245,7 +249,7 @@ async function openInBrowser(repo, path) {
   try {
     return await bridgeOs.openExternal(abs)
   } catch (err) {
-    console.warn('[git-ops] openInBrowser', err && err.message)
+    console.warn('[git-ops] openWithSystem', err && err.message)
 
     return false
   }
@@ -376,6 +380,8 @@ const MESSAGES = {
       openFile: (name) => `点击用编辑器打开（${name}）`,
       openHtml: '点击用默认浏览器打开',
       openFolder: (path) => `在文件管理器中打开 ${path}`,
+      openWith: '用系统默认软件打开',
+      openDir: '在文件管理器中打开该目录',
       copyPath: '复制工程内路径',
       copied: '已复制',
       untracked: '新文件：放弃修改不会删除它'
@@ -440,6 +446,7 @@ const MESSAGES = {
       filesFailed: (m) => `加载文件列表失败: ${m}`,
       openFailed: (m) => `无法用编辑器打开: ${m}`,
       folderFailed: (path) => `无法打开目录: ${path}`,
+      openWithFailed: (path) => `无法打开: ${path}`,
       opContinued: (what) => `${what}已收尾`,
       opAborted: (what) => `已中止${what}`,
       prefsSaved: '设置已保存'
@@ -534,6 +541,8 @@ const MESSAGES = {
       openFile: (name) => `Click to open in the editor (${name})`,
       openHtml: 'Click to open in the default browser',
       openFolder: (path) => `Open in the file manager: ${path}`,
+      openWith: 'Open with the system default app',
+      openDir: 'Open this folder in the file manager',
       copyPath: 'Copy the repo-relative path',
       copied: 'Copied',
       untracked: 'New file: discarding never deletes it'
@@ -596,6 +605,7 @@ const MESSAGES = {
       filesFailed: (m) => `Cannot load the file list: ${m}`,
       openFailed: (m) => `Cannot open it in the editor: ${m}`,
       folderFailed: (path) => `Cannot open the folder: ${path}`,
+      openWithFailed: (path) => `Cannot open it: ${path}`,
       opContinued: (what) => `${what} finished`,
       opAborted: (what) => `${what} aborted`,
       prefsSaved: 'Settings saved'
@@ -730,15 +740,15 @@ const CSS = `.gitops-search-body {
 .gitops-repo-row {
   transition: background-color 120ms ease-out, border-color 120ms ease-out;
 }
-.gitops-copy {
+.gitops-reveal {
   opacity: 0;
   pointer-events: none;
   transform: translateX(-2px);
   transition: opacity 140ms ease-out, transform 140ms ease-out;
 }
-.gitops-row:hover .gitops-copy,
-.gitops-row:focus-within .gitops-copy,
-.gitops-copy[data-copied='true'] {
+.gitops-row:hover .gitops-reveal,
+.gitops-row:focus-within .gitops-reveal,
+.gitops-reveal[data-copied='true'] {
   opacity: 1;
   pointer-events: auto;
   transform: none;
@@ -751,7 +761,7 @@ const CSS = `.gitops-search-body {
   .gitops-chevron,
   .gitops-row,
   .gitops-repo-row,
-  .gitops-copy {
+  .gitops-reveal {
     transition: none;
   }
 }`
@@ -863,7 +873,7 @@ function CheckIcon() {
 const COPIED_MS = 1200
 
 // The row's copy door, shared by the changed-file rows and the search/tree rows (directories
-// included). Its reveal and hit area are pure CSS (`.gitops-copy` / `.gitops-row:hover`), so
+// included). Its reveal and hit area are pure CSS (`.gitops-reveal` / `.gitops-row:hover`), so
 // hovering a row costs no React render and the fade starts on the same frame as the pointer;
 // a click answers with a check for a moment (kept visible via `data-copied` if the pointer
 // leaves).
@@ -875,7 +885,7 @@ function CopyPathButton({ path }) {
   const label = copied ? t('tip.copied') : t('tip.copyPath')
   return jsx('button', {
     type: 'button',
-    className: 'gitops-copy ml-1 shrink-0 cursor-pointer rounded px-1 py-0.5',
+    className: 'gitops-reveal ml-1 shrink-0 cursor-pointer rounded px-1 py-0.5',
     'data-copied': copied ? 'true' : 'false',
     title: label,
     'aria-label': label,
@@ -890,6 +900,39 @@ function CopyPathButton({ path }) {
       }, COPIED_MS)
     },
     children: copied ? jsx(CheckIcon, {}) : jsx(CopyIcon, {})
+  })
+}
+
+// A file/arrow-out glyph for the row's OS door — same 13px slot as the copy glyph, so the
+// two right-hand buttons line up in every row.
+function OpenIcon() {
+  return jsx('svg', {
+    className: 'shrink-0', viewBox: '0 0 16 16', width: 13, height: 13,
+    fill: 'none', 'aria-hidden': true, style: { color: 'var(--ui-text-tertiary)' },
+    children: jsx('path', {
+      d: 'M9 2.5h4.5V7M13.5 2.5 7.5 8.5M12 9.5V12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h2.5',
+      stroke: 'currentColor', strokeWidth: 1.2, strokeLinecap: 'round', strokeLinejoin: 'round'
+    })
+  })
+}
+
+// The row's OS door: a file opens in whatever app the OS associates with it, a directory in
+// the file manager (the backend-independent renderer door `ctx.os.openExternal`, bare absolute
+// path). Shares the copy button's hover reveal; stopPropagation keeps the row's own click
+// (diff / editor / expand) from firing too.
+function OpenPathButton({ isDir, onOpen, path }) {
+  const t = usePluginI18n(ID)
+  const label = t(isDir ? 'tip.openDir' : 'tip.openWith')
+  return jsx('button', {
+    type: 'button',
+    className: 'gitops-reveal ml-1 shrink-0 cursor-pointer rounded px-1 py-0.5',
+    title: label,
+    'aria-label': label,
+    onClick: (e) => {
+      e.stopPropagation()
+      void onOpen(path)
+    },
+    children: jsx(OpenIcon, {})
   })
 }
 
@@ -1009,7 +1052,7 @@ function useWindowScroll(total, virtual) {
 // repo with hundreds of selected files felt on every render. Memoised: typing in the commit
 // message or the search inputs re-renders the pane every keystroke, and the list must not
 // follow it while none of its props moved.
-const FileList = memo(function FileList({ browserSuffixes, files, pickedSet, onPick, onOpen }) {
+const FileList = memo(function FileList({ browserSuffixes, files, pickedSet, onPick, onOpen, onOpenWith }) {
   const t = usePluginI18n(ID)
   const ref = useRef(null)
   const total = files.length
@@ -1046,9 +1089,12 @@ const FileList = memo(function FileList({ browserSuffixes, files, pickedSet, onP
             jsx('span', { className: 'truncate font-medium', style: stStyle, children: f.path.split('/').pop() })
           ]
         }),
-        // Same door as a tree row: the row body opens the diff, so copying the repo-relative
-        // path needs its own button. Pure CSS reveal (see `.gitops-copy`), so the row hover
-        // costs no render and the hit area turns clickable in the same style pass.
+        // Same doors as a tree row: the row body opens the diff, so the OS default handler and
+        // the repo-relative path copy each need their own button. Pure CSS reveal (see
+        // `.gitops-reveal`), so the row hover costs no render and the hit area turns clickable
+        // in the same style pass. A deletion has nothing on disk to hand over, so its open
+        // button is left out.
+        isDeletedCode(f.code) ? null : jsx(OpenPathButton, { path: f.path, onOpen: onOpenWith }),
         jsx(CopyPathButton, { path: f.path })
       ]
     }, f.path + f.code)
@@ -1079,7 +1125,7 @@ const FileList = memo(function FileList({ browserSuffixes, files, pickedSet, onP
 //
 // File rows share one click/hover contract in both modes: click = open in the editor,
 // hover = reveal the copy button.
-const SearchList = memo(function SearchList({ all, browserSuffixes, deleted, files, filterActive, onOpen }) {
+const SearchList = memo(function SearchList({ all, browserSuffixes, deleted, files, filterActive, onOpen, onOpenWith }) {
   const t = usePluginI18n(ID)
   // Only the tooltip needs it: which editor a file row opens comes from the /open door the
   // pane sends, so the tree quotes that same preference instead of a fixed "Winc / VS Code".
@@ -1183,8 +1229,10 @@ const SearchList = memo(function SearchList({ all, browserSuffixes, deleted, fil
           style: it.isDir ? undefined : MUTED,
           children: it.name
         }),
-        // The row opens the file (or toggles the folder), so copying its repo-relative path
-        // needs its own door — directory rows included. Pure CSS reveal (see `.gitops-copy`).
+        // The row opens the file (or toggles the folder), so the OS default handler and the
+        // repo-relative path copy each need their own door — directory rows included (a
+        // directory hands to the file manager). Pure CSS reveal (see `.gitops-reveal`).
+        jsx(OpenPathButton, { path: it.path, isDir: it.isDir, onOpen: onOpenWith }),
         jsx(CopyPathButton, { path: it.path })
       ]
     }, it.path)
@@ -2334,7 +2382,7 @@ function GitPane() {
   // without an OS door answers false, so the editor chain still runs as the fallback.
   const openInEditor = useCallback(async (path) => {
     if (!repo) return
-    if (isBrowserFile(path, browserSuffixes) && await openInBrowser(repo, path)) return
+    if (isBrowserFile(path, browserSuffixes) && await openWithSystem(repo, path)) return
     let lastError = null
     for (const route of ['/open', '/vscode']) {
       try {
@@ -2355,6 +2403,14 @@ function GitPane() {
     if (!await openDirectory(repo)) toast(t('toast.folderFailed', repo), 'error')
   }, [repo, t, toast])
 
+  // Row button: hand the path to the OS default handler — a file in its associated app, a
+  // directory in the file manager. Same renderer OS door as the repo "open folder" button,
+  // so a host without it (or a refused open) reports a toast instead of failing silently.
+  const openWithDefault = useCallback(async (path) => {
+    if (!repo) return
+    if (!await openWithSystem(repo, path)) toast(t('toast.openWithFailed', path), 'error')
+  }, [repo, t, toast])
+
   // Row click: TortoiseGit's own window → the file in the chosen editor → the in-pane
   // dialog. Any /tgit failure falls through (not installed, a path it
   // refuses, a transient backend error), and a binary has no text diff at all, so the
@@ -2366,7 +2422,7 @@ function GitPane() {
   // trip plus the git spawn behind that refusal.
   const openItem = useCallback(async (path, code) => {
     if (!repo) return
-    if (!isDeletedCode(code) && isBrowserFile(path, browserSuffixes) && await openInBrowser(repo, path)) return
+    if (!isDeletedCode(code) && isBrowserFile(path, browserSuffixes) && await openWithSystem(repo, path)) return
     for (const route of code === '??' ? ['/open', '/vscode'] : ['/tgit', '/open', '/vscode']) {
       try {
         await api(route, { repo, path, cwd: base || repo, editor: prefs.editor })
@@ -2629,7 +2685,8 @@ function GitPane() {
               deleted: deletedPaths,
               files: visibleFiles,
               filterActive: Boolean(debTerm.trim() || debSuffix.trim()),
-              onOpen: openInEditor
+              onOpen: openInEditor,
+              onOpenWith: openWithDefault
             }, repo)
           ] })
         })
@@ -2741,7 +2798,7 @@ function GitPane() {
           })
         : null,
       files.length
-        ? jsx(FileList, { browserSuffixes, files, pickedSet, onPick, onOpen: openItem })
+        ? jsx(FileList, { browserSuffixes, files, pickedSet, onPick, onOpen: openItem, onOpenWith: openWithDefault })
         : jsx('div', {
             className: 'min-h-0 flex-1 overflow-auto rounded border p-1 text-xs',
             style: { ...STROKE, ...MUTED },
