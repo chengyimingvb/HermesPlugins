@@ -24,7 +24,7 @@
 
 - 目录输入框（记住上次目录，`ctx.storage`）
 - 「选择目录…」：`ctx.os.pickOpenPath` 透传 `directories: true`，走 Electron 的目录对话框；老版本桌面端无该能力时会提示直接填路径
-- Profile 勾选列表：进页面读 `GET /profiles`，默认只勾当前 profile，可多选；不勾直接点导入会提示先勾至少一个。列表读不到时（老后端 / 网关还没重启）请求不带 `profiles`，退回旧行为只装当前 profile
+- Profile 勾选列表：进页面读 `GET /profiles`，默认全选（全部勾上），可多选；不勾直接点导入会提示先勾至少一个。列表读不到时（老后端 / 网关还没重启）请求不带 `profiles`，退回旧行为只装当前 profile
 - 「导入全部插件」：`POST /api/plugins/plugin-importer/import`（带 `profiles: [...]`），返回逐条结果（两半状态、Python 半边逐 profile 目标路径、启用失败、解析错误、忽略目录）
 
 ## 后端

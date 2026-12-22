@@ -4,7 +4,7 @@
  * Settings ▸ Plugins ▸ Plugin importer 提供：目录输入框（记住上次目录到
  * ctx.storage）、「选择目录…」按钮（ctx.os.pickOpenPath 透传 directories: true，
  * 走 Electron 的 selectPaths 目录对话框）、Profile 勾选列表（GET /profiles，
- * 默认只勾当前 profile）与「导入全部插件」按钮。导入请求 POST 到自己后端
+ * 默认全选）与「导入全部插件」按钮。导入请求 POST 到自己后端
  * /import（dashboard/plugin_api.py）：扫描目录下每个含 plugin.yaml 的子目录，
  * 桌面半边复制到 <根 HERMES_HOME>/desktop-plugins/<name>/（全局共用，应用
  * fs-watch 自动加载/重载），Python 半边只复制到勾选的 profile 的 plugins/<name>/
@@ -289,10 +289,9 @@ function SettingsPage() {
         }
 
         const list = Array.isArray(res.data && res.data.profiles) ? res.data.profiles : []
-        const activeName = (res.data && res.data.active) || ((list.find(p => p.active) || {}).name || '')
 
         setProfiles(list)
-        setPicked(activeName ? [activeName] : [])
+        setPicked(list.map(p => p && p.name).filter(Boolean))
       } catch (e) {
         if (!cancelled && alive.current) {
           setProfilesError(e && e.message ? e.message : String(e))
