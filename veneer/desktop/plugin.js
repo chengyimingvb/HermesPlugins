@@ -3423,8 +3423,9 @@ function createSidebarToolkitModule() {
  * sidebar-toolkit — fixes and enhancements for the conversation (Sessions)
  * sidebar of the Hermes desktop app.
  *
- * 1. Agent-card outline: the Portal sidebar's agent card draws a brand-coloured
- *    outline it should not wear, and loses its own neutral rule when collapsed.
+ * 1. Agent-card outline: the Portal sidebar's agent card draws its brand
+ *    outline through an SVG stroke, and loses its own neutral rule when it
+ *    was expanded once.
  *  - Expanding a card replays a redraw that starts at opacity .6, fades to 0
  *    over 90ms and draws again (a visible flash in stock).
  *  - Collapsing keeps the SVG at opacity .60 (`settleOutline(rect, keep)` with
@@ -3435,11 +3436,13 @@ function createSidebarToolkitModule() {
  *    collapsed loses its faint neutral rim (a never-expanded card keeps it).
  *
  * The SDK has no slot for the agent card's chrome, so this is a stylesheet
- * job: hide the SVG outline (`.portal-agent-outline`) outright, and where
- * core's `[data-outline-visible]` would blank the card's own rule, restore it
- * (`outline-color: var(--portal-agent-card-rule)`). No brand outline is
- * painted, so:
- *   - expanded, collapsed and non-foldable cards keep the card's own 1px rule;
+ * job: hide the SVG outline (`.portal-agent-outline`) outright, paint the
+ * expanded card's 1px brand outline from the disclosure button's
+ * `aria-expanded="true"` (static, no redraw), and where core's
+ * `[data-outline-visible]` would blank the card's own rule, restore it
+ * (`outline-color: var(--portal-agent-card-rule)`). So:
+ *   - expanded cards show the brand outline (60% brand);
+ *   - collapsed and non-foldable cards keep the card's own 1px rule;
  *   - the running-agent arc still overlays that rule while a chat is live;
  *   - the keyboard focus-visible ring still wins.
  *
@@ -3524,15 +3527,20 @@ const STYLE_ID = 'sidebar-toolkit-css'
 
 /**
  * Portal shell only: an agent card is `[data-slot='agent-heading']` inside
- * `.portal-sidebar`. Core's SVG stroke is always hidden; whenever core's
- * `[data-outline-visible]` rule would blank the card's own 1px rule, restore
- * that rule from the card's token (the focus-visible ring still wins).
+ * `.portal-sidebar`. Core's SVG stroke is always hidden; the expanded card
+ * (disclosure button `aria-expanded="true"`) paints the brand outline, and
+ * wherever core's `[data-outline-visible]` rule would blank the card's own
+ * 1px rule, that rule is restored from the card's token (the focus-visible
+ * ring still wins).
  */
 const CSS = `.portal-sidebar [data-slot='agent-heading'] .portal-agent-outline {
   display: none;
 }
 .portal-sidebar [data-slot='agent-heading'][data-outline-visible]:not(:has(.portal-agent-chat:focus-visible)) {
   outline-color: var(--portal-agent-card-rule);
+}
+.portal-sidebar [data-slot='agent-heading'][data-outline-visible]:has(.portal-agent-collapse[aria-expanded='true']):not(:has(.portal-agent-chat:focus-visible)) {
+  outline-color: color-mix(in srgb, var(--portal-text-brand) 60%, transparent);
 }
 .portal-project-chats .portal-session-item[data-stk-hidden='true'],
 .portal-project-chats .portal-session-cluster[data-stk-hidden='true'] {
@@ -5161,7 +5169,7 @@ function SettingsPage() {
 return {
   id: ID,
   name: 'Sidebar toolkit',
-  description: 'Sidebar fixes: Agent card rule (card token, no brand outline), running-agent arc, folded project chats, expand / collapse animation, mouse-click-safe roll-up — knobs on the Veneer settings page.',
+  description: 'Sidebar fixes: Agent card outline (brand outline expanded, card token collapsed), running-agent arc, folded project chats, expand / collapse animation, mouse-click-safe roll-up — knobs on the Veneer settings page.',
   messages: MESSAGES,
   settings: SettingsPage,
   register(ctx) {

@@ -4531,9 +4531,16 @@ function sidebarToolkitChecks() {
     )
   )
   check(
-    'restored rule uses the card token and paints no brand outline',
+    'restored rule uses the card token and the expanded card paints the brand outline',
     /outline-color:\s*var\(--portal-agent-card-rule\);/.test(css) &&
-      (css.match(/outline-color:/g) || []).length === 1
+      /outline-color:\s*color-mix\(in srgb, var\(--portal-text-brand\) 60%, transparent\);/.test(css) &&
+      (css.match(/outline-color:/g) || []).length === 2
+  )
+  check(
+    'brand outline is scoped to the expanded card and yields to the focus-visible ring',
+    /\[data-outline-visible\]:has\(\.portal-agent-collapse\[aria-expanded='true'\]\):not\(:has\(\.portal-agent-chat:focus-visible\)\) \{\s*outline-color:\s*color-mix\(in srgb, var\(--portal-text-brand\) 60%, transparent\);\s*\}/.test(
+      css
+    )
   )
   check(
     'restored card rule yields to the core keyboard focus-visible ring',
@@ -5115,7 +5122,8 @@ function sidebarToolkitChecks() {
   )
 
   // Running-agent arc: the agent card overlays core's travelling ring while any
-  // chat under the agent runs; the card's own 1px rule stays underneath (no brand outline).
+  // chat under the agent runs; the expanded card's brand outline / collapsed
+  // card's own 1px rule stay underneath.
   check(
     'agent arc CSS reuses core .arc-border in the brand colour over the card',
     css.includes(".portal-sidebar [data-slot='agent-heading'] > .arc-border.arc-row.stk-agent-arc {") &&
@@ -5125,9 +5133,10 @@ function sidebarToolkitChecks() {
       css.includes('z-index: 2;')
   )
   check(
-    'card rule is restored without a brand outline (the arc is an overlay)',
+    'card rule stays under the arc and the brand outline is scoped to the expanded card',
     css.includes('outline-color: var(--portal-agent-card-rule);') &&
-      !css.includes('outline-color: color-mix(in srgb, var(--portal-text-brand)')
+      css.includes(":has(.portal-agent-collapse[aria-expanded='true'])") &&
+      css.includes('outline-color: color-mix(in srgb, var(--portal-text-brand) 60%, transparent);')
   )
   check(
     'the sweep snapshots clip animations before writes and runs the arc pass after the live marks',
