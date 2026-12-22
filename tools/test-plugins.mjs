@@ -4452,18 +4452,19 @@ function sidebarToolkitChecks() {
     /\.portal-sidebar \[data-slot='agent-heading'\] \.portal-agent-outline \{\s*display: none;\s*\}/.test(css)
   )
   check(
-    'brand outline only when a card disclosure reports expanded',
+    'card own rule restored whenever core marks the outline visible',
     css.includes(
-      ".portal-sidebar [data-slot='agent-heading'][data-outline-visible]:has(.portal-agent-collapse[aria-expanded='true'])"
+      ".portal-sidebar [data-slot='agent-heading'][data-outline-visible]:not(:has(.portal-agent-chat:focus-visible))"
     )
   )
   check(
-    'brand outline uses the core token at the outline rect settled 60% opacity',
-    css.includes('outline-color: color-mix(in srgb, var(--portal-text-brand) 60%, transparent);')
+    'restored rule uses the card token and paints no brand outline',
+    /outline-color:\s*var\(--portal-agent-card-rule\);/.test(css) &&
+      (css.match(/outline-color:/g) || []).length === 1
   )
   check(
-    'expanded brand outline yields to the core keyboard focus-visible ring',
-    /\.portal-sidebar \[data-slot='agent-heading'\]\[data-outline-visible\]:has\(\.portal-agent-collapse\[aria-expanded='true'\]\):not\(:has\(\.portal-agent-chat:focus-visible\)\) \{\s*outline-color:/.test(
+    'restored card rule yields to the core keyboard focus-visible ring',
+    /\.portal-sidebar \[data-slot='agent-heading'\]\[data-outline-visible\]:not\(:has\(\.portal-agent-chat:focus-visible\)\) \{\s*outline-color:\s*var\(--portal-agent-card-rule\);\s*\}/.test(
       css
     )
   )
@@ -5041,7 +5042,7 @@ function sidebarToolkitChecks() {
   )
 
   // Running-agent arc: the agent card overlays core's travelling ring while any
-  // chat under the agent runs; the expanded brand outline stays underneath.
+  // chat under the agent runs; the card's own 1px rule stays underneath (no brand outline).
   check(
     'agent arc CSS reuses core .arc-border in the brand colour over the card',
     css.includes(".portal-sidebar [data-slot='agent-heading'] > .arc-border.arc-row.stk-agent-arc {") &&
@@ -5051,8 +5052,9 @@ function sidebarToolkitChecks() {
       css.includes('z-index: 2;')
   )
   check(
-    'expanded brand outline rule is kept (the arc is an overlay, option 2)',
-    css.includes('outline-color: color-mix(in srgb, var(--portal-text-brand) 60%, transparent);')
+    'card rule is restored without a brand outline (the arc is an overlay)',
+    css.includes('outline-color: var(--portal-agent-card-rule);') &&
+      !css.includes('outline-color: color-mix(in srgb, var(--portal-text-brand)')
   )
   check(
     'the sweep snapshots clip animations before writes and runs the arc pass after the live marks',

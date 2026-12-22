@@ -1,5 +1,5 @@
 name: veneer
-version: "0.2.9"
+version: "0.2.10"
 description: >-
   One appearance bundle for the Hermes desktop UI plus two tools, assembled
   from six factory-scoped modules (bubble-layout, bubble-process,
@@ -19,7 +19,8 @@ description: >-
   bubble-process line height 16 px, gap 12 px, one neutral status line (no tool
   names or commands), tool + reasoning rows hidden across the transcript and
   the settled work line read-only (time only); sidebar-toolkit fold limit 5,
-  agent arc on, project expand-collapse tween 180 ms linear, and Agent card
+  agent arc on, agent card keeps its own 1px rule (core's brand outline hidden),
+  project expand-collapse tween 180 ms linear, and Agent card
   expand / collapse easing overrides (cubic-bezier(0.45, 0, 0.55, 1) and
   ease-in, core timings unchanged); chat-switch fade 220 ms, offset 0, ease-out;
   newchat shows a spinner on the sidebar New chat row, a project row's New

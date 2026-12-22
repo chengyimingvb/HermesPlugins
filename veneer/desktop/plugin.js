@@ -88,7 +88,7 @@ const VENEER_MESSAGES = {
       },
       sidebar: {
         label: '侧边栏修复与增强',
-        hint: 'Agent 卡片描边、项目内旧对话折叠、鼠标点击后的状态显示、Agent 运行中流光；参数见下方。'
+        hint: 'Agent 卡片描边（保留卡片自身 1px 细线）、项目内旧对话折叠、鼠标点击后的状态显示、Agent 运行中流光；参数见下方。'
       },
       fade: {
         label: '切换对话淡入',
@@ -121,7 +121,7 @@ const VENEER_MESSAGES = {
       },
       sidebar: {
         label: 'Sidebar fixes and enhancements',
-        hint: 'Agent card outline, project chat fold, mouse-click-safe status, running-agent arc; knobs below.'
+        hint: "Agent card rule (keeps the card's own 1px rule), project chat fold, mouse-click-safe status, running-agent arc; knobs below."
       },
       fade: {
         label: 'Chat switch fade',
@@ -3423,25 +3423,25 @@ function createSidebarToolkitModule() {
  * sidebar-toolkit — fixes and enhancements for the conversation (Sessions)
  * sidebar of the Hermes desktop app.
  *
- * 1. Agent-card outline fix: the Portal sidebar's agent card keeps a
- *    brand-coloured outline it should not wear.
+ * 1. Agent-card outline: the Portal sidebar's agent card draws a brand-coloured
+ *    outline it should not wear, and loses its own neutral rule when collapsed.
  *  - Expanding a card replays a redraw that starts at opacity .6, fades to 0
- *    over 90ms and draws again — hiding the collapsed outline exposed that
- *    first frame as a visible flash.
- *  - An agent with no projects / chats is not foldable, so it has no
- *    `.portal-agent-collapse` button and stays `open` (default true): core's
- *    `useAgentOutline(open, deviceOpen)` draws its SVG outline on mount and
- *    nothing ever hides it, leaving a permanent border.
+ *    over 90ms and draws again (a visible flash in stock).
+ *  - Collapsing keeps the SVG at opacity .60 (`settleOutline(rect, keep)` with
+ *    `shown.current` true) and leaves `data-outline-visible` on the heading,
+ *    so core's outline never fades.
+ *  - Core's `[data-outline-visible]` rule also makes the card's own 1px rule
+ *    transparent while the SVG paints, so a card that was expanded and then
+ *    collapsed loses its faint neutral rim (a never-expanded card keeps it).
  *
  * The SDK has no slot for the agent card's chrome, so this is a stylesheet
- * job: hide the SVG outline (`.portal-agent-outline`) outright, and paint the
- * expanded card's 1px brand outline with the card's own `outline` property —
- * only when the card's disclosure button reports `aria-expanded="true"`.
- * Core's `[data-outline-visible]` rule keeps the card `outline-color`
- * transparent everywhere else, so:
- *   - expanded cards show the brand outline, statically (no redraw, no flash);
- *   - collapsed cards show none;
- *   - non-foldable cards (no button) show none — the permanent-border case.
+ * job: hide the SVG outline (`.portal-agent-outline`) outright, and where
+ * core's `[data-outline-visible]` would blank the card's own rule, restore it
+ * (`outline-color: var(--portal-agent-card-rule)`). No brand outline is
+ * painted, so:
+ *   - expanded, collapsed and non-foldable cards keep the card's own 1px rule;
+ *   - the running-agent arc still overlays that rule while a chat is live;
+ *   - the keyboard focus-visible ring still wins.
  *
  * 2. Project chat fold: inside each Agent card, every project shows at most
  *    `limit` (default 5) chats by display order; rows past that position fold
@@ -3524,15 +3524,15 @@ const STYLE_ID = 'sidebar-toolkit-css'
 
 /**
  * Portal shell only: an agent card is `[data-slot='agent-heading']` inside
- * `.portal-sidebar`; its disclosure button is `.portal-agent-collapse` with
- * `aria-expanded` mirroring the card's open state. Core's SVG stroke is always
- * hidden; the card's own 1px outline paints the expanded state.
+ * `.portal-sidebar`. Core's SVG stroke is always hidden; whenever core's
+ * `[data-outline-visible]` rule would blank the card's own 1px rule, restore
+ * that rule from the card's token (the focus-visible ring still wins).
  */
 const CSS = `.portal-sidebar [data-slot='agent-heading'] .portal-agent-outline {
   display: none;
 }
-.portal-sidebar [data-slot='agent-heading'][data-outline-visible]:has(.portal-agent-collapse[aria-expanded='true']):not(:has(.portal-agent-chat:focus-visible)) {
-  outline-color: color-mix(in srgb, var(--portal-text-brand) 60%, transparent);
+.portal-sidebar [data-slot='agent-heading'][data-outline-visible]:not(:has(.portal-agent-chat:focus-visible)) {
+  outline-color: var(--portal-agent-card-rule);
 }
 .portal-project-chats .portal-session-item[data-stk-hidden='true'],
 .portal-project-chats .portal-session-cluster[data-stk-hidden='true'] {
@@ -5161,7 +5161,7 @@ function SettingsPage() {
 return {
   id: ID,
   name: 'Sidebar toolkit',
-  description: 'Sidebar fixes: stable Agent card outline, running-agent arc, folded project chats, expand / collapse animation, mouse-click-safe roll-up — knobs on the Veneer settings page.',
+  description: 'Sidebar fixes: Agent card rule (card token, no brand outline), running-agent arc, folded project chats, expand / collapse animation, mouse-click-safe roll-up — knobs on the Veneer settings page.',
   messages: MESSAGES,
   settings: SettingsPage,
   register(ctx) {

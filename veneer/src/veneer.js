@@ -68,7 +68,7 @@ const VENEER_MESSAGES = {
       },
       sidebar: {
         label: '侧边栏修复与增强',
-        hint: 'Agent 卡片描边、项目内旧对话折叠、鼠标点击后的状态显示、Agent 运行中流光；参数见下方。'
+        hint: 'Agent 卡片描边（保留卡片自身 1px 细线）、项目内旧对话折叠、鼠标点击后的状态显示、Agent 运行中流光；参数见下方。'
       },
       fade: {
         label: '切换对话淡入',
@@ -101,7 +101,7 @@ const VENEER_MESSAGES = {
       },
       sidebar: {
         label: 'Sidebar fixes and enhancements',
-        hint: 'Agent card outline, project chat fold, mouse-click-safe status, running-agent arc; knobs below.'
+        hint: "Agent card rule (keeps the card's own 1px rule), project chat fold, mouse-click-safe status, running-agent arc; knobs below."
       },
       fade: {
         label: 'Chat switch fade',
