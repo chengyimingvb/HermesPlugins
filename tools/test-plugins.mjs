@@ -7204,9 +7204,9 @@ function quickCommandsChecks() {
 
   const wrapped =
     `function build() {\n${body.slice(0, moduleReturn)}const plugin = {${body.slice(moduleReturn + 'return {'.length)}\n` +
-    'return { plugin, ID, PREF_KEY, PREF_DEFAULTS, DEFAULT_COMMANDS, MAX_COMMANDS, LABEL_MAX, PROMPT_MAX, CATEGORY_MAX, ' +
+    'return { plugin, ID, PREF_KEY, PREF_DEFAULTS, DEFAULT_COMMANDS, MAX_COMMANDS, LABEL_MAX, PROMPT_MAX, sentence, ' +
     'STYLE_ID, CSS, CHIP_COLORS, CHIP_COLOR_KEYS, MESSAGES, FALLBACK_STRINGS, normalizeCommand, normalizeCommands, ' +
-    'readPrefsFrom, savePrefs, groupCommands, chipStyle, focusedSession, clearButtonActive, togglePanel, scanComposers, ' +
+    'readPrefsFrom, savePrefs, chipStyle, focusedSession, clearButtonActive, togglePanel, scanComposers, ' +
     'createButton, closePanel, buildPanel, BUTTON_ATTR, PANEL_ATTR, CHIP_ATTR, ICON, SettingsPage }\n}'
 
   const atomStub = initial => {
@@ -7415,15 +7415,26 @@ function quickCommandsChecks() {
 
   check('module id + pref key are the stable names', api.ID === 'quick-commands' && api.PREF_KEY === 'prefs')
   check(
-    'default commands carry the four original labels plus more, each with a category and a palette colour',
+    'default commands carry the four original labels plus more, each with a palette colour and no category field',
     api.PREF_DEFAULTS.commands.length >= 6 &&
       ['执行', '修复', '增加需求', '定位到'].every(label =>
         api.PREF_DEFAULTS.commands.some(command => command.label === label)
       ) &&
       api.PREF_DEFAULTS.commands.every(
-        command => typeof command.category === 'string' && command.category && api.CHIP_COLOR_KEYS.includes(command.color)
+        command => api.CHIP_COLOR_KEYS.includes(command.color) && !('category' in command)
       ) &&
-      new Set(api.PREF_DEFAULTS.commands.map(command => command.category)).size >= 2
+      api.PREF_DEFAULTS.commands.some(
+        command => command.label === '问答' && command.prompt === '只读取，不做修改。' && command.color === 'pink'
+      ) &&
+      api.PREF_DEFAULTS.commands.some(
+        command => command.label === '查一下' && command.prompt === '查一下这个问题，先不做修改。'
+      ) &&
+      api.PREF_DEFAULTS.commands.some(command => command.label === '修改' && command.prompt === '修改一下。') &&
+      api.PREF_DEFAULTS.commands.every(
+        command => (command.label === '执行' ? command.prompt === '执行' : command.prompt.endsWith('。'))
+      ) &&
+      api.sentence('已有。') === '已有。' &&
+      api.sentence('没有句号') === '没有句号。'
   )
 
   // i18n parity: the settings page reads `settings.*`, the DOM panel reads the rest.
@@ -7437,7 +7448,6 @@ function quickCommandsChecks() {
     'settings.intro',
     'settings.labelPlaceholder',
     'settings.promptPlaceholder',
-    'settings.categoryPlaceholder',
     'settings.add',
     'settings.edit',
     'settings.done',
@@ -7489,8 +7499,8 @@ function quickCommandsChecks() {
       }).commands
     ) ===
       JSON.stringify([
-        { label: 'A', prompt: 'P', category: '分组', color: 'blue' },
-        { label: 'C', prompt: 'Q', category: '', color: 'neutral' }
+        { label: 'A', prompt: 'P', color: 'blue' },
+        { label: 'C', prompt: 'Q', color: 'neutral' }
       ])
   )
   const many = Array.from({ length: api.MAX_COMMANDS + 15 }, (_, index) => ({ label: `L${index}`, prompt: 'P' }))
@@ -7500,23 +7510,13 @@ function quickCommandsChecks() {
     'label and prompt are clamped to their maximum length',
     longRow.label.length === api.LABEL_MAX && longRow.prompt.length === api.PROMPT_MAX
   )
-  const longCategory = api.normalizeCommand({ label: 'X', prompt: 'Y', category: 'c'.repeat(api.CATEGORY_MAX + 5) })
-  check('category is clamped to its maximum length', longCategory.category.length === api.CATEGORY_MAX)
-
-  // Grouping + tint + stylesheet contract.
   check(
-    'groupCommands keeps first-seen category order and puts uncategorised commands last',
-    JSON.stringify(
-      api
-        .groupCommands([
-          { label: 'a', category: '' },
-          { label: 'b', category: '乙' },
-          { label: 'c', category: '甲' },
-          { label: 'd', category: '乙' }
-        ])
-        .map(group => `${group.category}:${group.items.map(item => item.label).join('')}`)
-    ) === JSON.stringify(['乙:bd', '甲:c', ':a'])
+    'a stale category field in a stored record is ignored, never echoed back',
+    JSON.stringify(api.normalizeCommand({ label: 'X', prompt: 'Y', category: '旧分组' })) ===
+      JSON.stringify({ label: 'X', prompt: 'Y', color: 'neutral' })
   )
+
+  // Tint + stylesheet contract.
   check(
     'chip tints come from the palette and the stylesheet consumes them',
     api.chipStyle('green')['--veneer-qc-bg'].includes('color-mix') &&
@@ -7527,7 +7527,7 @@ function quickCommandsChecks() {
       !api.CSS.includes('!important')
   )
   check(
-    'the panel sits outside the card: same-width row, one horizontal scrolling lane, hover tooltip, rise-in animation',
+    'the panel sits outside the card: same-width flat row, one horizontal scrolling lane, hover tooltip, rise-in animation, no category chrome',
     api.CSS.includes('[data-veneer-qc-panel] {') &&
       api.CSS.includes('width: 100%;') &&
       api.CSS.includes('animation: veneer-qc-in 140ms cubic-bezier(0.16, 1, 0.3, 1);') &&
@@ -7538,7 +7538,9 @@ function quickCommandsChecks() {
       api.CSS.includes('overflow-x: auto;') &&
       api.CSS.includes('[data-veneer-qc-chip]::after {') &&
       api.CSS.includes('content: attr(data-prompt);') &&
-      !api.CSS.includes('flex-wrap')
+      !api.CSS.includes('flex-wrap') &&
+      !api.CSS.includes('data-veneer-qc-cat') &&
+      !api.CSS.includes('data-veneer-qc-group')
   )
 
   // Register contract: style inject, button injection, observer, button/panel flow, teardown.
@@ -7624,8 +7626,8 @@ function quickCommandsChecks() {
 
   api.savePrefs({
     commands: [
-      { label: '运行它', prompt: '请执行这个方案', category: '推进', color: 'green' },
-      { label: '查一下', prompt: '定位到出问题的位置', category: '排查', color: 'amber' },
+      { label: '运行它', prompt: '请执行这个方案', color: 'green' },
+      { label: '查一下', prompt: '定位到出问题的位置', color: 'amber' },
       { label: '随手', prompt: '随便说两句' }
     ]
   })
@@ -7643,14 +7645,14 @@ function quickCommandsChecks() {
   )
   const chips = panel ? chipsIn(panel) : []
   const laneNode = panel ? findNode(panel, node => 'data-veneer-qc-lane' in node.attrs)[0] : null
-  const groups = panel ? findNode(panel, node => 'data-veneer-qc-group' in node.attrs) : []
-  const cats = panel ? findNode(panel, node => 'data-veneer-qc-cat' in node.attrs) : []
   const closeNode = panel ? findNode(panel, node => 'data-veneer-qc-close' in node.attrs)[0] : null
   check(
-    'the panel lays the chips out in one horizontal lane, grouped inline, with the close button on the right',
-    Boolean(laneNode) && groups.length === 3 &&
+    'the panel lays the chips out flat in one horizontal lane, with the close button on the right',
+    Boolean(laneNode) &&
       panel.children[0] === laneNode && panel.children[1] === closeNode &&
-      cats.map(node => node.textContent).join(',') === '推进,排查' &&
+      laneNode.children.length === 3 &&
+      laneNode.children.every(child => api.CHIP_ATTR in child.attrs) &&
+      !findNode(panel, node => node.attrs && ('data-veneer-qc-cat' in node.attrs || 'data-veneer-qc-group' in node.attrs)).length &&
       closeNode.textContent === 'T(commands.close)' &&
       (closeNode.listeners.click || []).length === 1
   )
@@ -7735,7 +7737,7 @@ function quickCommandsChecks() {
   check('switching back to the first composer moves the panel back', panelNode() !== null && stripB.children.length === 0)
 
   // Saving a new list re-renders the open panel in place.
-  api.savePrefs({ commands: [{ label: '新指令', prompt: '新的提示词', category: '新类', color: 'blue' }] })
+  api.savePrefs({ commands: [{ label: '新指令', prompt: '新的提示词', color: 'blue' }] })
   const rebuilt = panelNode()
   check(
     'saving prefs re-renders an open panel with the new commands',
@@ -7761,7 +7763,7 @@ function quickCommandsChecks() {
   check(
     'savePrefs writes normalized commands into the namespaced prefs record',
     JSON.stringify(storageData.prefs) ===
-      JSON.stringify({ commands: [{ label: '执行', prompt: '按方案执行', category: '', color: 'neutral' }] }) &&
+      JSON.stringify({ commands: [{ label: '执行', prompt: '按方案执行', color: 'neutral' }] }) &&
       JSON.stringify(saved) === JSON.stringify(storageData.prefs)
   )
   check('savePrefs({}) keeps the stored commands instead of wiping them', api.savePrefs({}).commands.length === 1)
@@ -7804,8 +7806,8 @@ function quickCommandsChecks() {
 
   api.savePrefs({
     commands: [
-      { label: '甲', prompt: '提示 A', category: '推进', color: 'green' },
-      { label: '乙', prompt: '提示 B', category: '排查', color: 'red' }
+      { label: '甲', prompt: '提示 A', color: 'green' },
+      { label: '乙', prompt: '提示 B', color: 'red' }
     ]
   })
   settingsCells = []
@@ -7821,8 +7823,9 @@ function quickCommandsChecks() {
   check(
     'clicking 编辑 expands only that row into the full editor',
     findAll(settingsTree, item => item.type === 'Textarea').length === 1 &&
-      findAll(settingsTree, item => item.type === 'Input').length === 2 &&
+      findAll(settingsTree, item => item.type === 'Input').length === 1 &&
       findAll(settingsTree, item => item.type === 'Input')[0].props.value === '甲' &&
+      findAll(settingsTree, item => item.type === 'Select').length === 1 &&
       settingsButton(settingsTree, 'commands.settings.done').length === 1 &&
       settingsButton(settingsTree, 'commands.settings.edit').length === 1
   )

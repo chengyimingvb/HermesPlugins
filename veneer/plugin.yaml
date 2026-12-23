@@ -45,14 +45,14 @@ description: >-
   force the Portal two-row layout) that opens a same-width command panel above
   the input — outside the composer card, as the composer-above strip's own row
   (DOM seam; no render slot exists outside the card; one horizontal scrolling
-  row of chips with category labels inline and a close button at the right,
+  row of chips and a close button at the right,
   rising in over 140 ms and off under prefers-reduced-motion; default 执行,
-  修复, 增加需求, 定位到 plus 继续, 测试, 解释, 评审, 总结) and appends the picked
+  修复, 增加需求, 定位到 plus 继续, 测试, 解释, 评审, 总结, 问答, 查一下, 修改) and appends the picked
   prompt to the end of the composer whose button opened it
   (host.composer.insertText block mode: session id, or 'new' for a fresh
   draft; the panel shows each command as a tinted chip — label only, prompt on
-  hover — grouped by its optional category, colour picked from an 8-tone
-  palette, command list edited under its switch, an empty list kept as empty).
+  hover — colour picked from an 8-tone palette, command list edited under its
+  switch, an empty list kept as empty).
   The HUD band is left untouched
   and the four appearance modules stay portal-scoped; newchat is portal-only;
   tabs adds its button to the

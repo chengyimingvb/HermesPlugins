@@ -18,8 +18,8 @@
  * geometry untouched.
  *
  * The panel lists commands as tinted chips (label only; the prompt is the
- * `::after` hover tooltip), grouped inline in one horizontal scrolling row,
- * with the close button at the right. Picking one inserts through
+ * `::after` hover tooltip) in one horizontal scrolling row in settings order
+ * (no category grouping), with the close button at the right. Picking one inserts through
  * `host.composer.insertText(target, prompt, { mode: 'block' })` — a paragraph
  * appended at the end of that draft — addressing the focused runtime session
  * recorded at button-click time, or `'new'` for a fresh draft (`null` would
@@ -28,8 +28,8 @@
  *
  * Commands are edited on the Veneer settings page (Settings ▸ Plugins ▸
  * Veneer, under this module's switch) and stored in `commands.prefs`. The
- * reader coerces every field (label, prompt, optional category, palette
- * colour): a hand-edited record cannot poison the panel, and an empty list is
+ * reader coerces every field (label, prompt, palette colour): a hand-edited
+ * record cannot poison the panel, and an empty list is
  * a real value ("no commands"), never a fallback to the defaults.
  *
  * Plain ESM; only react / react/jsx-runtime / @hermes/plugin-sdk resolve.
@@ -61,7 +61,6 @@ const PREF_KEY = 'prefs'
 const MAX_COMMANDS = 30
 const LABEL_MAX = 40
 const PROMPT_MAX = 4000
-const CATEGORY_MAX = 20
 
 /** Stable element id: renaming it strands the old <style> in the document. */
 const STYLE_ID = 'veneer-commands-css'
@@ -133,18 +132,6 @@ const CSS = [
   '}',
   '[data-veneer-qc-lane]::-webkit-scrollbar {',
   '  display: none;',
-  '}',
-  '[data-veneer-qc-group] {',
-  '  display: inline-flex;',
-  '  align-items: center;',
-  '  gap: 6px;',
-  '  flex: none;',
-  '}',
-  '[data-veneer-qc-cat] {',
-  '  flex: none;',
-  '  font-size: 0.6875rem;',
-  '  font-weight: 500;',
-  '  color: var(--ui-text-tertiary);',
   '}',
   '[data-veneer-qc-empty] {',
   '  font-size: 0.75rem;',
@@ -242,16 +229,22 @@ const CHIP_COLORS = {
 
 const CHIP_COLOR_KEYS = Object.keys(CHIP_COLORS)
 
+/** Default prompts end in a full stop (except 执行); an existing one stays put. */
+const sentence = text => (text.endsWith('。') ? text : `${text}。`)
+
 const DEFAULT_COMMANDS = [
-  { label: '执行', prompt: '执行', category: '推进', color: 'green' },
-  { label: '继续', prompt: '继续', category: '推进', color: 'green' },
-  { label: '测试', prompt: '跑一下测试', category: '推进', color: 'cyan' },
-  { label: '修复', prompt: '修复', category: '排查', color: 'red' },
-  { label: '定位到', prompt: '定位到', category: '排查', color: 'amber' },
-  { label: '解释', prompt: '解释一下', category: '排查', color: 'purple' },
-  { label: '增加需求', prompt: '增加需求', category: '需求', color: 'blue' },
-  { label: '评审', prompt: '评审一下刚才的改动', category: '需求', color: 'purple' },
-  { label: '总结', prompt: '总结一下上面的内容', category: '需求', color: 'neutral' }
+  { label: '执行', prompt: '执行', color: 'green' },
+  { label: '继续', prompt: sentence('继续'), color: 'green' },
+  { label: '测试', prompt: sentence('跑一下测试'), color: 'cyan' },
+  { label: '修复', prompt: sentence('修复'), color: 'red' },
+  { label: '定位到', prompt: sentence('定位到'), color: 'amber' },
+  { label: '解释', prompt: sentence('解释一下'), color: 'purple' },
+  { label: '增加需求', prompt: sentence('增加需求'), color: 'blue' },
+  { label: '评审', prompt: sentence('评审一下刚才的改动'), color: 'purple' },
+  { label: '总结', prompt: sentence('总结一下上面的内容'), color: 'neutral' },
+  { label: '问答', prompt: sentence('只读取，不做修改'), color: 'pink' },
+  { label: '查一下', prompt: sentence('查一下这个问题，先不做修改'), color: 'blue' },
+  { label: '修改', prompt: sentence('修改一下'), color: 'cyan' }
 ]
 
 const PREF_DEFAULTS = { commands: DEFAULT_COMMANDS.map(command => ({ ...command })) }
@@ -266,14 +259,13 @@ const MESSAGES = {
       intro: '配置输入框旁「快捷指令」按钮打开的面板中的指令。名称为空或提示词为空的条目不会保存。',
       labelPlaceholder: '名称，例如：执行',
       promptPlaceholder: '点击后追加到输入框的提示词',
-      categoryPlaceholder: '分类（可选）',
       add: '添加指令',
       edit: '编辑',
       done: '完成',
       untitled: '未命名',
       remove: '删除',
       limit: n => `最多 ${n} 条`,
-      droppedHint: '保存时，名称或提示词为空的行会被丢弃；同分类的标签在面板里归一组。',
+      droppedHint: '保存时，名称或提示词为空的行会被丢弃；面板按下方顺序横排显示。',
       colors: {
         neutral: '默认（无色）',
         blue: '蓝',
@@ -298,14 +290,13 @@ const MESSAGES = {
         'Configure the commands offered by the Quick commands button beside the composer. A command needs both a name and a prompt to be saved.',
       labelPlaceholder: 'Name, e.g. Run',
       promptPlaceholder: 'Prompt appended to the input when clicked',
-      categoryPlaceholder: 'Category (optional)',
       add: 'Add command',
       edit: 'Edit',
       done: 'Done',
       untitled: 'Untitled',
       remove: 'Remove',
       limit: n => `Up to ${n}`,
-      droppedHint: 'Rows with an empty name or prompt are dropped when saving; chips sharing a category are grouped in the panel.',
+      droppedHint: 'Rows with an empty name or prompt are dropped when saving; the panel lays the list below out in one row in this order.',
       colors: {
         neutral: 'Default (no tint)',
         blue: 'Blue',
@@ -367,10 +358,9 @@ function normalizeCommand(raw) {
 
   const label = typeof raw.label === 'string' ? raw.label.trim().slice(0, LABEL_MAX) : ''
   const prompt = typeof raw.prompt === 'string' ? raw.prompt.trim().slice(0, PROMPT_MAX) : ''
-  const category = typeof raw.category === 'string' ? raw.category.trim().slice(0, CATEGORY_MAX) : ''
   const color = typeof raw.color === 'string' && hasOwn(CHIP_COLORS, raw.color) ? raw.color : 'neutral'
 
-  return label && prompt ? { label, prompt, category, color } : null
+  return label && prompt ? { label, prompt, color } : null
 }
 
 function normalizeCommands(value) {
@@ -435,28 +425,6 @@ function savePrefs(next) {
 }
 
 const $prefs = atom(PREF_DEFAULTS)
-
-/** Group commands by their optional category: named categories in first-seen
- *  order, then the uncategorised ones (no label) last. */
-function groupCommands(commands) {
-  const order = []
-  const byCategory = new Map()
-
-  for (const command of Array.isArray(commands) ? commands : []) {
-    const category = command && typeof command.category === 'string' ? command.category : ''
-
-    if (!byCategory.has(category)) {
-      byCategory.set(category, [])
-      order.push(category)
-    }
-
-    byCategory.get(category).push(command)
-  }
-
-  const groups = order.map(category => ({ category, items: byCategory.get(category) }))
-
-  return [...groups.filter(group => group.category), ...groups.filter(group => !group.category)]
-}
 
 /** Inline custom properties the module stylesheet consumes for the chip tint. */
 function chipStyle(color) {
@@ -618,42 +586,32 @@ function buildPanel(target) {
   if (!commands.length) {
     lane.appendChild(nodeElement('span', { 'data-veneer-qc-empty': '' }, translate('empty')))
   } else {
-    for (const group of groupCommands(commands)) {
-      const groupNode = nodeElement('div', { 'data-veneer-qc-group': '' })
+    for (const command of commands) {
+      const chip = nodeElement(
+        'button',
+        { type: 'button', [CHIP_ATTR]: '', 'data-prompt': command.prompt },
+        command.label
+      )
+      const tint = chipStyle(command.color)
 
-      if (group.category) {
-        groupNode.appendChild(nodeElement('span', { 'data-veneer-qc-cat': '' }, group.category))
+      for (const key of Object.keys(tint)) {
+        if (chip.style && typeof chip.style.setProperty === 'function') {
+          chip.style.setProperty(key, tint[key])
+        }
       }
 
-      for (const command of group.items) {
-        const chip = nodeElement(
-          'button',
-          { type: 'button', [CHIP_ATTR]: '', 'data-prompt': command.prompt },
-          command.label
-        )
-        const tint = chipStyle(command.color)
-
-        for (const key of Object.keys(tint)) {
-          if (chip.style && typeof chip.style.setProperty === 'function') {
-            chip.style.setProperty(key, tint[key])
-          }
+      chip.addEventListener('click', event => {
+        if (event && typeof event.preventDefault === 'function') {
+          event.preventDefault()
         }
 
-        chip.addEventListener('click', event => {
-          if (event && typeof event.preventDefault === 'function') {
-            event.preventDefault()
-          }
+        if (event && typeof event.stopPropagation === 'function') {
+          event.stopPropagation()
+        }
 
-          if (event && typeof event.stopPropagation === 'function') {
-            event.stopPropagation()
-          }
-
-          pickCommand(command, target)
-        })
-        groupNode.appendChild(chip)
-      }
-
-      lane.appendChild(groupNode)
+        pickCommand(command, target)
+      })
+      lane.appendChild(chip)
     }
   }
 
@@ -885,7 +843,7 @@ function SettingsPage() {
     setDraft(previous =>
       previous.commands.length >= MAX_COMMANDS
         ? previous
-        : { ...previous, commands: [...previous.commands, { label: '', prompt: '', category: '', color: 'neutral' }] }
+        : { ...previous, commands: [...previous.commands, { label: '', prompt: '', color: 'neutral' }] }
     )
   }
 
@@ -933,29 +891,20 @@ function SettingsPage() {
                       })
                     ]
                   }),
-                  jsxs('div', {
+                  jsx('div', {
                     className: 'flex gap-2',
-                    children: [
-                      jsx(Input, {
-                        value: row.category || '',
-                        maxLength: CATEGORY_MAX,
-                        placeholder: t('settings.categoryPlaceholder'),
-                        style: { flex: 1, minWidth: 0 },
-                        onChange: event => update(index, 'category', event.target.value)
-                      }),
-                      jsxs(Select, {
-                        value: hasOwn(CHIP_COLORS, row.color) ? row.color : 'neutral',
-                        onValueChange: value => update(index, 'color', value),
-                        children: [
-                          jsx(SelectTrigger, { style: { width: '9rem' }, children: jsx(SelectValue, {}) }),
-                          jsx(SelectContent, {
-                            children: CHIP_COLOR_KEYS.map(key =>
-                              jsx(SelectItem, { value: key, children: t(`settings.colors.${key}`) }, key)
-                            )
-                          })
-                        ]
-                      })
-                    ]
+                    children: jsxs(Select, {
+                      value: hasOwn(CHIP_COLORS, row.color) ? row.color : 'neutral',
+                      onValueChange: value => update(index, 'color', value),
+                      children: [
+                        jsx(SelectTrigger, { style: { width: '9rem' }, children: jsx(SelectValue, {}) }),
+                        jsx(SelectContent, {
+                          children: CHIP_COLOR_KEYS.map(key =>
+                            jsx(SelectItem, { value: key, children: t(`settings.colors.${key}`) }, key)
+                          )
+                        })
+                      ]
+                    })
                   }),
                   jsx(Textarea, {
                     value: row.prompt,
@@ -995,9 +944,6 @@ function SettingsPage() {
                         },
                         children: row.label || t('settings.untitled')
                       }),
-                      row.category
-                        ? jsx('span', { className: 'text-xs', style: MUTED, children: row.category })
-                        : null,
                       jsx(Button, {
                         size: 'sm',
                         variant: 'secondary',
