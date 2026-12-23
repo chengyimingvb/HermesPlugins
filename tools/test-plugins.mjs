@@ -7045,7 +7045,9 @@ function veneerChecks() {
       'project expand-collapse tween 180 ms linear',
       'cubic-bezier(0.45, 0, 0.55, 1) and ease-in',
       'chat-switch fade 220 ms, offset 0, ease-out',
-      'commands adds a Quick commands row to the composer + menu (default 执行, 修复, 增加需求, 定位到)'
+      'commands injects a bolt button right of the composer +',
+      'opens a same-width command panel above the input',
+      'default 执行, 修复, 增加需求, 定位到 plus 继续, 测试, 解释, 评审, 总结'
     ]
     const text = desc.join(' ').replace(/\s+/g, ' ')
     const missingDefaults = expectedPhrases.filter(phrase => !text.includes(phrase))
@@ -7181,7 +7183,7 @@ function veneerChecks() {
 
 // ── 2f-commands. veneer commands module: "+" menu row + quick commands panel ──
 function quickCommandsChecks() {
-  console.log('\n[logic] veneer · commands module (quick-commands "+" row + panel)')
+  console.log('\n[logic] veneer · commands module (injected button right of "+" + outside-above panel)')
 
   const source = fs.readFileSync(path.join(REPO, 'veneer', 'desktop', 'plugin.js'), 'utf8')
   const fnStart = source.indexOf('function createQuickCommandsModule() {')
@@ -7204,7 +7206,8 @@ function quickCommandsChecks() {
     `function build() {\n${body.slice(0, moduleReturn)}const plugin = {${body.slice(moduleReturn + 'return {'.length)}\n` +
     'return { plugin, ID, PREF_KEY, PREF_DEFAULTS, DEFAULT_COMMANDS, MAX_COMMANDS, LABEL_MAX, PROMPT_MAX, CATEGORY_MAX, ' +
     'STYLE_ID, CSS, CHIP_COLORS, CHIP_COLOR_KEYS, MESSAGES, FALLBACK_STRINGS, normalizeCommand, normalizeCommands, ' +
-    'readPrefsFrom, savePrefs, groupCommands, chipStyle, ownsPanel, insertTarget, QuickCommandsPanel, SettingsPage }\n}'
+    'readPrefsFrom, savePrefs, groupCommands, chipStyle, focusedSession, clearButtonActive, togglePanel, scanComposers, ' +
+    'createButton, closePanel, buildPanel, BUTTON_ATTR, PANEL_ATTR, CHIP_ATTR, ICON, SettingsPage }\n}'
 
   const atomStub = initial => {
     let value = initial
@@ -7224,7 +7227,7 @@ function quickCommandsChecks() {
       }
     }
   }
-  const calls = { insert: [], notify: [], registered: [], disposed: [], session: { sessionId: null, storedSessionId: null }, focused: 'rt-1' }
+  const calls = { insert: [], notify: [], focused: 'rt-1' }
   let useStateImpl = value => [typeof value === 'function' ? value() : value, () => {}]
   const hostStub = {
     state: { focusedSessionId: { get: () => calls.focused } },
@@ -7242,75 +7245,172 @@ function quickCommandsChecks() {
     jsx: tag,
     jsxs: tag,
     Button: 'Button',
-    Dialog: 'Dialog',
-    DialogContent: 'DialogContent',
-    DialogDescription: 'DialogDescription',
-    DialogHeader: 'DialogHeader',
-    DialogTitle: 'DialogTitle',
     Input: 'Input',
     Select: 'Select',
     SelectContent: 'SelectContent',
     SelectItem: 'SelectItem',
     SelectTrigger: 'SelectTrigger',
     SelectValue: 'SelectValue',
-    Textarea: 'Textarea',
-    Tip: 'Tip'
+    Textarea: 'Textarea'
   }
-  const styles = []
-  let effectHost = null
-  let effectCursor = 0
-  const useEffectImpl = (fn, deps) => {
-    const host = effectHost
-    const index = effectCursor++
-    const previous = host.effects[index]
-    const changed =
-      !previous ||
-      !deps ||
-      !previous.deps ||
-      deps.length !== previous.deps.length ||
-      deps.some((dep, at) => !Object.is(dep, previous.deps[at]))
 
-    if (!changed) {
-      previous.run = fn
-      return
-    }
-
-    host.effects[index] = {
-      cleanup: previous ? previous.cleanup : null,
-      deps: deps ? [...deps] : null,
-      pending: true,
-      pendingCleanup: Boolean(previous),
-      run: fn
-    }
-  }
-  const documentStub = {
-    head: { appendChild: el => styles.push(el) },
-    getElementById: id => styles.find(el => el.id === id) || null,
-    createElement: () => ({
-      id: '',
+  // ── tiny DOM for the injected button + outside-above panel ───────────────
+  const dom = { inserts: [], nodes: [], observers: [], styles: [] }
+  const makeNode = tag => {
+    const node = {
+      tag,
+      attrs: {},
+      children: [],
+      parentNode: null,
+      listeners: {},
       textContent: '',
+      innerHTML: '',
       removed: false,
+      style: { props: {}, setProperty(name, value) { this.props[name] = value } },
+      setAttribute(name, value) {
+        this.attrs[name] = String(value)
+      },
+      removeAttribute(name) {
+        delete this.attrs[name]
+      },
+      addEventListener(type, fn) {
+        ;(this.listeners[type] ||= []).push(fn)
+      },
+      click(event = { preventDefault() {}, stopPropagation() {} }) {
+        ;(this.listeners.click || []).forEach(fn => fn(event))
+      },
+      appendChild(child) {
+        child.parentNode = this
+        this.children.push(child)
+
+        return child
+      },
+      insertBefore(child, ref) {
+        child.parentNode = this
+        const at = ref ? this.children.indexOf(ref) : -1
+
+        if (at === -1) {
+          this.children.push(child)
+        } else {
+          this.children.splice(at, 0, child)
+        }
+
+        return child
+      },
       remove() {
+        if (this.parentNode) {
+          this.parentNode.children = this.parentNode.children.filter(child => child !== this)
+          this.parentNode = null
+        }
+
         this.removed = true
+      },
+      get firstChild() {
+        return this.children[0] || null
+      },
+      closest() {
+        return null
       }
-    })
+    }
+
+    dom.nodes.push(node)
+
+    return node
   }
+  const strip = makeNode('div')
+  const dock = makeNode('div')
+  const attachEl = makeNode('button')
+  attachEl.insertAdjacentElement = (position, el) => {
+    dom.inserts.push([position, el])
+    el.parentNode = container
+    container.children.push(el)
+
+    return el
+  }
+  const iconEl = { closest: selector => (selector === 'button' ? attachEl : null) }
+  const container = makeNode('div')
+  container.querySelector = selector => {
+    if (selector === '[data-veneer-qc-btn]') {
+      return container.children.find(child => child && child.attrs && 'data-veneer-qc-btn' in child.attrs) || null
+    }
+
+    if (selector === '.codicon-add') {
+      return iconEl
+    }
+
+    if (selector === 'button') {
+      return attachEl
+    }
+
+    return null
+  }
+  dock.querySelector = selector => (selector === '[data-slot="composer-above"]' ? strip : null)
+  const documentStub = {
+    head: { appendChild: el => dom.styles.push(el) },
+    body: {},
+    getElementById: id => dom.styles.find(el => el.id === id) || null,
+    createElement: tag => {
+      if (tag === 'style') {
+        return {
+          id: '',
+          textContent: '',
+          removed: false,
+          remove() {
+            this.removed = true
+          }
+        }
+      }
+
+      return makeNode(tag)
+    },
+    querySelectorAll: selector => {
+      if (selector === '[data-slot="composer-leading-actions"]') {
+        return [container]
+      }
+
+      if (selector === '[data-veneer-qc-btn]') {
+        return dom.nodes.filter(node => 'data-veneer-qc-btn' in node.attrs && !node.removed)
+      }
+
+      if (selector === '[data-veneer-qc-btn][data-open]') {
+        return dom.nodes.filter(
+          node => 'data-veneer-qc-btn' in node.attrs && 'data-open' in node.attrs && !node.removed
+        )
+      }
+
+      return []
+    }
+  }
+  class MutationObserverStub {
+    constructor(callback) {
+      this.callback = callback
+      this.observed = null
+      this.disconnected = false
+      dom.observers.push(this)
+    }
+
+    observe(target, options) {
+      this.observed = { target, options }
+    }
+
+    disconnect() {
+      this.disconnected = true
+    }
+  }
+
   const api = new Function(
-    'atom', 'useEffect', 'useState', 'jsx', 'jsxs', 'Button', 'Dialog', 'DialogContent', 'DialogDescription',
-    'DialogHeader', 'DialogTitle', 'host', 'Input', 'Select', 'SelectContent', 'SelectItem', 'SelectTrigger',
-    'SelectValue', 'Textarea', 'Tip', 'useComposerSession', 'usePluginI18n', 'useValue', 'document',
+    'atom', 'useState', 'jsx', 'jsxs', 'Button', 'host', 'Input', 'Select', 'SelectContent', 'SelectItem',
+    'SelectTrigger', 'SelectValue', 'Textarea', 'usePluginI18n', 'useValue', 'document', 'MutationObserver',
     `${wrapped}\nreturn build();`
   )(
     atomStub,
-    useEffectImpl,
     (...args) => useStateImpl(...args),
-    ui.jsx, ui.jsxs, ui.Button, ui.Dialog, ui.DialogContent, ui.DialogDescription, ui.DialogHeader, ui.DialogTitle,
-    hostStub, ui.Input, ui.Select, ui.SelectContent, ui.SelectItem, ui.SelectTrigger, ui.SelectValue, ui.Textarea,
-    ui.Tip,
-    () => (effectHost ? effectHost.info : calls.session),
+    ui.jsx, ui.jsxs, ui.Button, hostStub, ui.Input, ui.Select, ui.SelectContent, ui.SelectItem, ui.SelectTrigger,
+    ui.SelectValue, ui.Textarea,
     () => key => key,
     value => (value && typeof value.get === 'function' ? value.get() : value),
-    documentStub
+    documentStub,
+    MutationObserverStub
   )
 
   check('module id + pref key are the stable names', api.ID === 'quick-commands' && api.PREF_KEY === 'prefs')
@@ -7326,13 +7426,12 @@ function quickCommandsChecks() {
       new Set(api.PREF_DEFAULTS.commands.map(command => command.category)).size >= 2
   )
 
-  // i18n parity: the settings page reads `settings.*`, the dialog reads the rest.
+  // i18n parity: the settings page reads `settings.*`, the DOM panel reads the rest.
   const zhPaths = leafPaths(api.MESSAGES.zh).sort()
   const enPaths = leafPaths(api.MESSAGES.en).sort()
   const requiredCopy = [
     'menuLabel',
-    'dialogTitle',
-    'dialogDesc',
+    'close',
     'empty',
     'insertFailed',
     'settings.intro',
@@ -7357,7 +7456,12 @@ function quickCommandsChecks() {
     JSON.stringify(zhPaths) === JSON.stringify(enPaths) && missingCopy.length === 0,
     missingCopy.join(', ')
   )
-  check('provider fallback label stays Chinese copy', api.FALLBACK_STRINGS.menuLabel === '快捷指令')
+  check(
+    'DOM fallbacks cover every key the injected button and panel read',
+    ['menuLabel', 'close', 'empty', 'insertFailed'].every(
+      key => typeof api.FALLBACK_STRINGS[key] === 'string' && api.FALLBACK_STRINGS[key].length > 0
+    )
+  )
 
   // Preference coercion: a hand-edited record must not poison the panel.
   const defaults = api.PREF_DEFAULTS.commands.map(command => ({ ...command }))
@@ -7399,7 +7503,7 @@ function quickCommandsChecks() {
   const longCategory = api.normalizeCommand({ label: 'X', prompt: 'Y', category: 'c'.repeat(api.CATEGORY_MAX + 5) })
   check('category is clamped to its maximum length', longCategory.category.length === api.CATEGORY_MAX)
 
-  // Grouping + tint contract.
+  // Grouping + tint + stylesheet contract.
   check(
     'groupCommands keeps first-seen category order and puts uncategorised commands last',
     JSON.stringify(
@@ -7414,22 +7518,32 @@ function quickCommandsChecks() {
     ) === JSON.stringify(['乙:bd', '甲:c', ':a'])
   )
   check(
-    'chip tint vars come from the palette and the stylesheet consumes them',
+    'chip tints come from the palette and the stylesheet consumes them',
     api.chipStyle('green')['--veneer-qc-bg'].includes('color-mix') &&
       api.chipStyle('green')['--veneer-qc-fg'].includes('var(--ui-text-primary)') &&
       api.chipStyle('nope')['--veneer-qc-bg'] === api.CHIP_COLORS.neutral.bg &&
       api.CSS.includes('[data-veneer-qc-chip] {') &&
-      api.CSS.includes('[data-veneer-qc-chip]:hover') &&
-      api.CSS.includes('var(--veneer-qc-bg)') &&
-      api.CSS.includes('var(--veneer-qc-hover)') &&
+      api.CSS.includes('background-color: var(--veneer-qc-bg);') &&
       !api.CSS.includes('!important')
   )
+  check(
+    'the panel sits outside the card: same-width row, one horizontal scrolling lane, hover tooltip, rise-in animation',
+    api.CSS.includes('[data-veneer-qc-panel] {') &&
+      api.CSS.includes('width: 100%;') &&
+      api.CSS.includes('animation: veneer-qc-in 140ms cubic-bezier(0.16, 1, 0.3, 1);') &&
+      api.CSS.includes('@keyframes veneer-qc-in {') &&
+      api.CSS.includes('transform: translateY(4px) scale(0.985);') &&
+      api.CSS.includes('@media (prefers-reduced-motion: reduce) {') &&
+      api.CSS.includes('[data-veneer-qc-lane] {') &&
+      api.CSS.includes('overflow-x: auto;') &&
+      api.CSS.includes('[data-veneer-qc-chip]::after {') &&
+      api.CSS.includes('content: attr(data-prompt);') &&
+      !api.CSS.includes('flex-wrap')
+  )
 
-  // Register contract: two contributions, storage namespaced, locale re-register, teardown.
+  // Register contract: style inject, button injection, observer, button/panel flow, teardown.
   const storageData = {}
   const pluginDisposers = []
-  let localeListener = null
-  let localeOff = false
   const ctx = {
     storage: {
       get: (key, fallback) => (key in storageData ? storageData[key] : fallback),
@@ -7440,128 +7554,74 @@ function quickCommandsChecks() {
         delete storageData[key]
       }
     },
-    i18n: {
-      t: key => `T(${key})`,
-      onLocaleChange: listener => {
-        localeListener = listener
-
-        return () => {
-          localeOff = true
-        }
-      }
-    },
-    register: contribution => {
-      calls.registered.push(contribution)
-
-      return () => calls.disposed.push(contribution.id)
-    },
+    i18n: { t: key => `T(${key})` },
     onDispose: fn => pluginDisposers.push(fn)
   }
 
   api.plugin.register(ctx)
 
   check(
-    'register injects the chip stylesheet into a stable <style id>',
-    styles.length === 1 && styles[0].id === api.STYLE_ID && styles[0].textContent === api.CSS
+    'register injects the stylesheet into a stable <style id>',
+    dom.styles.length === 1 && dom.styles[0].id === api.STYLE_ID && dom.styles[0].textContent === api.CSS
   )
 
-  const provider = calls.registered.find(contribution => contribution.area === 'composer.attachments')
-  const hostContribution = calls.registered.find(contribution => contribution.area === 'composer.top')
+  const injected = dom.nodes.find(node => 'data-veneer-qc-btn' in node.attrs)
   check(
-    'register adds the "+" menu row and the panel host',
-    Boolean(provider && hostContribution && calls.registered.length === 2),
-    JSON.stringify(calls.registered.map(contribution => contribution.area))
+    'register injects one bolt button right after the "+" attach trigger',
+    dom.inserts.length === 1 && dom.inserts[0][0] === 'afterend' && dom.inserts[0][1] === injected && Boolean(injected)
   )
-  if (!provider || !hostContribution) {
+  if (!injected) {
     return
   }
   check(
-    'the row carries the localized label, a codicon and a click handler',
-    provider.data.label === 'T(commands.menuLabel)' && provider.data.icon === 'zap' && typeof provider.data.run === 'function'
+    'the injected button carries the localized labels, the static icon and a click handler',
+    injected.attrs['data-veneer-qc-btn'] === '' &&
+      injected.attrs['aria-label'] === 'T(commands.menuLabel)' &&
+      injected.attrs.title === 'T(commands.menuLabel)' &&
+      injected.attrs['aria-expanded'] === 'false' &&
+      injected.innerHTML === api.ICON &&
+      (injected.listeners.click || []).length === 1
   )
-  check('the host renders a component from the composer.top seam', typeof hostContribution.render === 'function')
+  check(
+    'the observer watches document.body for newly mounted chats',
+    dom.observers.length === 1 &&
+      dom.observers[0].observed?.target === documentStub.body &&
+      dom.observers[0].observed?.options?.childList === true &&
+      dom.observers[0].observed?.options?.subtree === true
+  )
+  api.scanComposers()
+  check('a second scan does not insert a duplicate button', dom.inserts.length === 1)
 
-  // Panel flow: row click → panel opens as one hover-tipped chip per command →
-  // the chip shows only the label, the prompt is its Tip label → picking inserts.
-  const findAll = (node, test, out = []) => {
-    if (!node || typeof node !== 'object') {
+  // Panel flow: button click builds the panel in the dock's above-strip (outside
+  // the card) → chips carry name + hover prompt → picking inserts + closes.
+  injected.closest = selector => (selector === '[data-slot="composer-dock"]' ? dock : null)
+  const findNode = (root, test, out = []) => {
+    if (!root || typeof root !== 'object') {
       return out
     }
 
-    if (Array.isArray(node)) {
-      node.forEach(child => findAll(child, test, out))
+    if (Array.isArray(root)) {
+      root.forEach(child => findNode(child, test, out))
 
       return out
     }
 
-    if (test(node)) {
-      out.push(node)
+    if (test(root)) {
+      out.push(root)
     }
 
-    findAll(node.props?.children, test, out)
+    const kids = root.props && 'children' in root.props ? root.props.children : root.children
+    findNode(kids, test, out)
 
     return out
   }
-  const findChips = node => findAll(node, item => item.type === 'Button' && item.props?.variant === 'chip')
-  const findTips = node => findAll(node, item => item.type === 'Tip')
+  const findAll = (node, test) => findNode(node, test)
+  const panelNode = () => strip.children.find(child => api.PANEL_ATTR in child.attrs) || null
+  const chipsIn = panel => findNode(panel, node => api.CHIP_ATTR in node.attrs)
 
-  // Simulated composer hosts: each render reads its own session info and runs
-  // its effects on commit; unmount runs their cleanups.
-  const makeHost = info => ({ effects: [], info })
-  const renderHost = host => {
-    effectHost = host
-    effectCursor = 0
-
-    try {
-      return api.QuickCommandsPanel()
-    } finally {
-      effectHost = null
-    }
-  }
-  const flushHost = host => {
-    for (const slot of host.effects) {
-      if (!slot) {
-        continue
-      }
-
-      if (slot.pendingCleanup) {
-        slot.pendingCleanup = false
-
-        if (typeof slot.cleanup === 'function') {
-          slot.cleanup()
-        }
-
-        slot.cleanup = null
-      }
-
-      if (slot.pending) {
-        slot.pending = false
-        const result = slot.run()
-        slot.cleanup = typeof result === 'function' ? result : null
-      }
-    }
-  }
-  const unmountHost = host => {
-    for (const slot of host.effects) {
-      if (slot && typeof slot.cleanup === 'function') {
-        const cleanup = slot.cleanup
-        slot.cleanup = null
-        cleanup()
-      }
-    }
-  }
-  const openedFor = host => {
-    renderHost(host)
-    flushHost(host)
-
-    return renderHost(host)
-  }
-
-  const hostA = makeHost({ sessionId: 'rt-1', storedSessionId: 'st-1' })
   calls.focused = 'rt-1'
-  check('closed panel renders nothing', renderHost(hostA) === null)
+  check('closed panel renders nothing', panelNode() === null)
 
-  // Distinct label/prompt so the chip text and the tooltip text can be told apart.
   api.savePrefs({
     commands: [
       { label: '运行它', prompt: '请执行这个方案', category: '推进', color: 'green' },
@@ -7569,117 +7629,132 @@ function quickCommandsChecks() {
       { label: '随手', prompt: '随便说两句' }
     ]
   })
-  provider.data.run()
-  const opened = openedFor(hostA)
-  check('clicking the row opens the panel with one chip per command', Boolean(opened) && findChips(opened).length === 3)
+  injected.click()
 
-  const chips = findChips(opened)
-  const tips = findTips(opened)
+  const panel = panelNode()
   check(
-    'chips show only the label; each prompt is its hover tooltip (Tip label) instead of inline text',
+    'clicking the button opens the panel as the first child of the composer-above strip (outside the card)',
+    Boolean(panel) && panel === strip.children[0] && panel.parentNode === strip && panel.attrs.role === 'region' &&
+      panel.attrs['aria-label'] === 'T(commands.menuLabel)'
+  )
+  check(
+    'the button marks itself open while the panel is up',
+    'data-open' in injected.attrs && injected.attrs['aria-expanded'] === 'true'
+  )
+  const chips = panel ? chipsIn(panel) : []
+  const laneNode = panel ? findNode(panel, node => 'data-veneer-qc-lane' in node.attrs)[0] : null
+  const groups = panel ? findNode(panel, node => 'data-veneer-qc-group' in node.attrs) : []
+  const cats = panel ? findNode(panel, node => 'data-veneer-qc-cat' in node.attrs) : []
+  const closeNode = panel ? findNode(panel, node => 'data-veneer-qc-close' in node.attrs)[0] : null
+  check(
+    'the panel lays the chips out in one horizontal lane, grouped inline, with the close button on the right',
+    Boolean(laneNode) && groups.length === 3 &&
+      panel.children[0] === laneNode && panel.children[1] === closeNode &&
+      cats.map(node => node.textContent).join(',') === '推进,排查' &&
+      closeNode.textContent === 'T(commands.close)' &&
+      (closeNode.listeners.click || []).length === 1
+  )
+  check(
+    'chips show only the label; the prompt lives in data-prompt (the ::after hover tooltip)',
     chips.length === 3 &&
-      tips.length === 3 &&
-      chips.map(chip => chip.props.children).join(',') === '运行它,查一下,随手' &&
-      tips.every((tip, index) => tip.props.children === chips[index]) &&
-      tips.map(tip => tip.props.label?.props?.children).join(',') === '请执行这个方案,定位到出问题的位置,随便说两句' &&
-      tips.every(tip => tip.props.boundary === 'viewport') &&
-      !JSON.stringify(chips).includes('请执行这个方案')
+      chips.map(chip => chip.textContent).join(',') === '运行它,查一下,随手' &&
+      chips.map(chip => chip.attrs['data-prompt']).join(',') === '请执行这个方案,定位到出问题的位置,随便说两句'
   )
   check(
-    'chips are the larger sm size, tagged for the stylesheet and tinted from their palette colour',
-    chips.every(chip => chip.type === 'Button' && chip.props.size === 'sm' && chip.props.variant === 'chip') &&
-      chips.every(chip => chip.props['data-veneer-qc-chip'] === '') &&
-      chips[0].props.style['--veneer-qc-bg'] === api.CHIP_COLORS.green.bg &&
-      chips[1].props.style['--veneer-qc-bg'] === api.CHIP_COLORS.amber.bg &&
-      chips[2].props.style['--veneer-qc-bg'] === api.CHIP_COLORS.neutral.bg
-  )
-  const headings = findAll(
-    opened,
-    item => item.type === 'div' && (item.props?.children === '推进' || item.props?.children === '排查')
-  )
-  check(
-    'category headings group the chips; uncategorised commands render without a heading',
-    headings.map(heading => heading.props.children).join(',') === '推进,排查' &&
-      chips.map(chip => chip.props.children).join(',') === '运行它,查一下,随手'
+    'chips are tinted from their palette colour through the inline --veneer-qc-* vars',
+    chips[0].style.props['--veneer-qc-bg'] === api.CHIP_COLORS.green.bg &&
+      chips[1].style.props['--veneer-qc-bg'] === api.CHIP_COLORS.amber.bg &&
+      chips[2].style.props['--veneer-qc-bg'] === api.CHIP_COLORS.neutral.bg
   )
 
-  const buttons = chips
-  if (buttons.length > 0) {
-    buttons[0].props.onClick()
-  }
+  chips[0].click()
   check(
-    'picking a command appends its prompt to the composer that opened it (block mode)',
+    'picking a command appends its prompt to the focused composer (block mode) and closes the panel',
     calls.insert.length === 1 &&
       calls.insert[0][0] === 'rt-1' &&
       calls.insert[0][1] === '请执行这个方案' &&
       calls.insert[0][2]?.mode === 'block' &&
-      calls.notify.length === 0
-  )
-  check('the panel closes after a command is picked', renderHost(hostA) === null)
-
-  // Ownership: one matching host claims the panel; another composer (or even a
-  // second pane showing the same session) cannot also render the dialog.
-  provider.data.run()
-  check('the panel reopens in the composer whose session matches', Boolean(openedFor(hostA)))
-  const hostTile = makeHost({ sessionId: 'rt-1', storedSessionId: 'st-1' })
-  const tileView = renderHost(hostTile)
-  flushHost(hostTile)
-  check(
-    'two hosts showing the same session render one dialog, not two',
-    Boolean(renderHost(hostA)) && tileView === null && renderHost(hostTile) === null
-  )
-  unmountHost(hostTile)
-  check('unmounting a non-owning host leaves the dialog open', Boolean(renderHost(hostA)))
-
-  const hostOther = makeHost({ sessionId: 'rt-9', storedSessionId: 'st-9' })
-  renderHost(hostOther)
-  flushHost(hostOther)
-  unmountHost(hostOther)
-  check(
-    'an unrelated composer mounting and unmounting leaves the open dialog alone',
-    Boolean(renderHost(hostA))
+      calls.notify.length === 0 &&
+      panelNode() === null &&
+      !('data-open' in injected.attrs) &&
+      injected.attrs['aria-expanded'] === undefined
   )
 
-  // Switching the owning composer's target closes the panel it owned.
-  const oldOwnerInfo = hostA.info
-  hostA.info = { sessionId: 'rt-4', storedSessionId: 'st-4' }
-  renderHost(hostA)
-  flushHost(hostA)
-  const staleOwner = makeHost(oldOwnerInfo)
-  check(
-    'changing the owning composer target closes the panel',
-    renderHost(hostA) === null && renderHost(staleOwner) === null
-  )
-
-  // A fresh draft (no session id) is addressed as 'new', never the active
-  // composer, and draft hosts are elected the same way.
+  // Draft: a fresh composer has no runtime session id → targeted as 'new'.
   calls.focused = null
-  const draftA = makeHost({ sessionId: null, storedSessionId: null })
-  const draftB = makeHost({ sessionId: null, storedSessionId: null })
-  provider.data.run()
-  const draftOpened = openedFor(draftA)
-  check(
-    'a fresh draft opens its panel on the claiming host only',
-    Boolean(draftOpened) && renderHost(draftB) === null
-  )
-  const insertCount = calls.insert.length
-  const draftChips = findChips(draftOpened)
-  check('a fresh draft panel renders one chip per command', draftChips.length === 3)
+  injected.click()
+  const draftPanel = panelNode()
+  const draftChips = draftPanel ? chipsIn(draftPanel) : []
+  check('a fresh draft opens its own panel', Boolean(draftPanel) && draftChips.length === 3)
   if (draftChips.length > 0) {
-    draftChips[0].props.onClick()
+    draftChips[0].click()
   }
   check(
     'a fresh draft inserts through the "new" address in block mode',
-    calls.insert.length === insertCount + 1 &&
-      calls.insert[calls.insert.length - 1][0] === 'new' &&
-      calls.insert[calls.insert.length - 1][2]?.mode === 'block' &&
-      calls.notify.length === 0
+    calls.insert.length === 2 &&
+      calls.insert[1][0] === 'new' &&
+      calls.insert[1][1] === '请执行这个方案' &&
+      calls.insert[1][2]?.mode === 'block' &&
+      panelNode() === null
   )
 
-  provider.data.run()
-  check('a fresh draft reopens on its host', Boolean(openedFor(draftA)))
-  unmountHost(draftA)
-  check('unmounting the owning host closes its panel', renderHost(draftA) === null)
+  // Toggle: the same button opens and closes its panel.
+  calls.focused = 'rt-1'
+  injected.click()
+  check('clicking the button opens the panel again', panelNode() !== null)
+  injected.click()
+  check(
+    'clicking it again toggles the panel closed and clears the active mark',
+    panelNode() === null && !('data-open' in injected.attrs) && injected.attrs['aria-expanded'] === undefined
+  )
+
+  // Close button dismisses the panel without inserting.
+  injected.click()
+  const closeButton = panelNode() ? findNode(panelNode(), node => 'data-veneer-qc-close' in node.attrs)[0] : null
+  if (closeButton) {
+    closeButton.click()
+  }
+  check(
+    'the close button dismisses the panel without inserting',
+    Boolean(closeButton) && panelNode() === null && calls.insert.length === 2
+  )
+
+  // Another composer's button moves the panel there (one panel at a time).
+  const stripB = makeNode('div')
+  const dockB = makeNode('div')
+  dockB.querySelector = selector => (selector === '[data-slot="composer-above"]' ? stripB : null)
+  injected.click()
+  injected.closest = selector => (selector === '[data-slot="composer-dock"]' ? dockB : null)
+  injected.click()
+  check(
+    'one panel at a time: opening from another composer moves it into that dock above-strip',
+    panelNode() === null && stripB.children.length === 1 && api.PANEL_ATTR in stripB.children[0].attrs
+  )
+  injected.closest = selector => (selector === '[data-slot="composer-dock"]' ? dock : null)
+  injected.click()
+  check('switching back to the first composer moves the panel back', panelNode() !== null && stripB.children.length === 0)
+
+  // Saving a new list re-renders the open panel in place.
+  api.savePrefs({ commands: [{ label: '新指令', prompt: '新的提示词', category: '新类', color: 'blue' }] })
+  const rebuilt = panelNode()
+  check(
+    'saving prefs re-renders an open panel with the new commands',
+    Boolean(rebuilt) &&
+      rebuilt === strip.children[0] &&
+      chipsIn(rebuilt).length === 1 &&
+      chipsIn(rebuilt)[0].textContent === '新指令' &&
+      chipsIn(rebuilt)[0].attrs['data-prompt'] === '新的提示词'
+  )
+
+  // An empty command list renders the empty hint inside the same row.
+  api.savePrefs({ commands: [] })
+  const emptyPanel = panelNode()
+  check(
+    'an empty command list shows the empty hint inside the same lane',
+    Boolean(emptyPanel) &&
+      chipsIn(emptyPanel).length === 0 &&
+      findNode(emptyPanel, node => 'data-veneer-qc-empty' in node.attrs)[0]?.textContent === 'T(commands.empty)'
+  )
 
   // Save through the settings record path writes under the namespaced key.
   const saved = api.savePrefs({ commands: [{ label: ' 执行 ', prompt: ' 按方案执行 ' }] })
@@ -7691,34 +7766,18 @@ function quickCommandsChecks() {
   )
   check('savePrefs({}) keeps the stored commands instead of wiping them', api.savePrefs({}).commands.length === 1)
 
-  // Locale flip re-registers the row (its label is read at registration).
-  const before = calls.registered.length
-  if (typeof localeListener === 'function') {
-    localeListener()
-  }
-  check(
-    'a locale change re-registers the row through a fresh registration',
-    typeof localeListener === 'function' && calls.registered.length === before + 1
-  )
-  check(
-    'the row is a plugin contribution with a stable id',
-    provider.id === 'quick-commands' && hostContribution.id === 'quick-commands-panel'
-  )
-
-  provider.data.run()
-  check('the panel is open before disposal', Boolean(openedFor(draftA)))
+  check('the panel is open before disposal', panelNode() !== null)
 
   for (const dispose of pluginDisposers) {
     dispose()
   }
   check(
-    'dispose tears down both contributions, the locale listener, the stylesheet and the open panel',
-    calls.disposed.includes('quick-commands') &&
-      calls.disposed.includes('quick-commands-panel') &&
-      localeOff &&
-      styles[0].removed
+    'dispose disconnects the observer, removes the static button, closes the panel, drops the stylesheet and prefs listener',
+    dom.observers[0].disconnected === true &&
+      injected.removed === true &&
+      dom.styles[0].removed === true &&
+      panelNode() === null
   )
-  check('dispose closes an open panel', renderHost(draftA) === null)
 
   // Settings page: rows start collapsed, 编辑 expands that row, 完成 collapses it.
   let settingsCells = []

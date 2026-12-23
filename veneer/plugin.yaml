@@ -1,5 +1,5 @@
 name: veneer
-version: "0.2.12"
+version: "0.2.13"
 description: >-
   One appearance bundle for the Hermes desktop UI plus three tools, assembled
   from seven factory-scoped modules (bubble-layout, bubble-process,
@@ -40,18 +40,24 @@ description: >-
   tabs adds a close-other-chat-tabs button at the end of a chat tab strip
   that closes every inactive conversation tab, skipping tabs that are running
   or waiting for input (shown while the strip holds an inactive conversation
-  tab, greyed out while all of them are busy); commands adds a Quick commands
-  row to the composer + menu (default 执行, 修复, 增加需求, 定位到) that opens a
-  panel of the configured commands and appends the picked prompt to the end of
-  the composer that opened it (host.composer.insertText block mode; row =
-  composer.attachments provider, panel = composer.top render host, command list
-  edited under its switch, an empty list is kept as empty; the panel shows each
-  command as a tinted chip — label only, prompt on hover — grouped by the
-  command's optional category, colour picked from an 8-tone palette). The HUD band is left untouched
+  tab, greyed out while all of them are busy); commands injects a bolt button
+  right of the composer + (DOM seam: the SDK composer.leading render seam would
+  force the Portal two-row layout) that opens a same-width command panel above
+  the input — outside the composer card, as the composer-above strip's own row
+  (DOM seam; no render slot exists outside the card; one horizontal scrolling
+  row of chips with category labels inline and a close button at the right,
+  rising in over 140 ms and off under prefers-reduced-motion; default 执行,
+  修复, 增加需求, 定位到 plus 继续, 测试, 解释, 评审, 总结) and appends the picked
+  prompt to the end of the composer whose button opened it
+  (host.composer.insertText block mode: session id, or 'new' for a fresh
+  draft; the panel shows each command as a tinted chip — label only, prompt on
+  hover — grouped by its optional category, colour picked from an 8-tone
+  palette, command list edited under its switch, an empty list kept as empty).
+  The HUD band is left untouched
   and the four appearance modules stay portal-scoped; newchat is portal-only;
   tabs adds its button to the
   chat tab strip in both shells, styled from each shell's tokens; commands
-  renders its row and panel in both shells. No core
+  injects its button and renders its panel in both shells. No core
   edit; disable the plugin to restore stock behaviour.
 author: CY
 license: MIT

@@ -1,26 +1,30 @@
 /**
- * quick-commands — a 「快捷指令」 row in the composer's "+" menu that opens a
- * panel of user-configured prompts; clicking one appends its prompt to the
- * composer that opened the menu.
+ * quick-commands — a 「快捷指令」 button right of the composer's "+" that opens a
+ * same-width command panel OUTSIDE the composer card, directly above it;
+ * clicking a command appends its prompt to that composer's draft.
  *
- * Two plugin contributions, no core edit:
- *   composer.attachments (data) — the "+" menu row. Both shells render plugin
- *     attachment providers (classic app/chat/composer/context-menu.tsx, portal
- *     app/chat/composer/portal/portal-attach-menu.tsx); core's seam offers one
- *     row with label/icon/run, never a submenu, which is why the row opens a
- *     panel instead.
- *   composer.top (render) — the per-composer host: renders nothing until the
- *     row sets $panel, then opens the SDK Dialog. composer.top is mounted in
- *     both shells, adds no layout node while it returns null, and gives the
- *     host its own `useComposerSession()` (the session its composer speaks for).
+ * Everything lives on the DOM seam: the SDK has no render slot outside the
+ * composer card (composer.top is inside the card and clipped; composer.leading
+ * / actions force the Portal two-row layout), so the module injects
+ *   1. one button right after the "+" attach trigger inside each composer's
+ *      `composer-leading-actions` lane (`.codicon-add` identifies the trigger
+ *      in both shells), and
+ *   2. one panel element as the first child of that composer's
+ *      `composer-above` strip — the dock's own in-flow row above the card, so
+ *      it shares the card's width, grows the dock upward, and needs no
+ *      measuring or absolute positioning.
+ * A childList observer on document.body re-scans for newly mounted chats.
+ * DOM reach is deliberate: these are the only seams that keep the composer's
+ * geometry untouched.
  *
- * The panel lists the commands as tinted chips (label only; the prompt is the
- * hover tooltip) grouped by their optional category, and inserts through
+ * The panel lists commands as tinted chips (label only; the prompt is the
+ * `::after` hover tooltip), grouped inline in one horizontal scrolling row,
+ * with the close button at the right. Picking one inserts through
  * `host.composer.insertText(target, prompt, { mode: 'block' })` — a paragraph
- * appended at the end of that draft. The address is the session id, or `'new'`
- * for a fresh draft (`null` would resolve to whichever composer is active).
- * The row records `host.state.focusedSessionId`; matching hosts claim the
- * request once, so even two panes showing the same session render one dialog.
+ * appended at the end of that draft — addressing the focused runtime session
+ * recorded at button-click time, or `'new'` for a fresh draft (`null` would
+ * route to whichever composer is active). The panel plays a 140 ms rise-in
+ * animation (disabled under prefers-reduced-motion).
  *
  * Commands are edited on the Veneer settings page (Settings ▸ Plugins ▸
  * Veneer, under this module's switch) and stored in `commands.prefs`. The
@@ -31,16 +35,11 @@
  * Plain ESM; only react / react/jsx-runtime / @hermes/plugin-sdk resolve.
  */
 
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 import {
   atom,
   Button,
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
   host,
   Input,
   Select,
@@ -49,8 +48,6 @@ import {
   SelectTrigger,
   SelectValue,
   Textarea,
-  Tip,
-  useComposerSession,
   usePluginI18n,
   useValue
 } from '@hermes/plugin-sdk'
@@ -69,11 +66,121 @@ const CATEGORY_MAX = 20
 /** Stable element id: renaming it strands the old <style> in the document. */
 const STYLE_ID = 'veneer-commands-css'
 
-/** Chips read the inline --veneer-qc-* vars. An injected <style> is unlayered,
- *  so these rules beat the button variant's layered utility classes (tint and
- *  hover both hold, and the focus ring stays the variant's own). */
+/** Injected <style> (unlayered, so it outranks the app's layered utilities).
+ *  Everything reads the app's own tokens so both themes hold. */
 const CSS = [
+  '[data-veneer-qc-btn] {',
+  '  display: inline-flex;',
+  '  align-items: center;',
+  '  justify-content: center;',
+  '  width: 1.75rem;',
+  '  height: 1.75rem;',
+  '  flex: none;',
+  '  padding: 0;',
+  '  border: 0;',
+  '  border-radius: 4px;',
+  '  background: transparent;',
+  '  color: var(--ui-text-secondary);',
+  '  cursor: pointer;',
+  '}',
+  '[data-veneer-qc-btn]:hover,',
+  '[data-veneer-qc-btn][data-open],',
+  '[data-veneer-qc-btn]:focus-visible {',
+  '  background: var(--chrome-action-hover);',
+  '  color: var(--ui-text-primary);',
+  '}',
+  '[data-veneer-qc-btn] svg {',
+  '  display: block;',
+  '}',
+  '[data-veneer-qc-panel] {',
+  '  display: flex;',
+  '  align-items: center;',
+  '  gap: 8px;',
+  '  box-sizing: border-box;',
+  '  width: 100%;',
+  '  flex: none;',
+  '  padding: 6px 8px;',
+  '  border: 1px solid var(--ui-stroke-tertiary);',
+  '  border-radius: 10px;',
+  '  background: color-mix(in srgb, var(--dt-card) 78%, transparent);',
+  '  animation: veneer-qc-in 140ms cubic-bezier(0.16, 1, 0.3, 1);',
+  '  transform-origin: bottom center;',
+  '}',
+  '@keyframes veneer-qc-in {',
+  '  from {',
+  '    opacity: 0;',
+  '    transform: translateY(4px) scale(0.985);',
+  '  }',
+  '  to {',
+  '    opacity: 1;',
+  '    transform: translateY(0) scale(1);',
+  '  }',
+  '}',
+  '@media (prefers-reduced-motion: reduce) {',
+  '  [data-veneer-qc-panel] {',
+  '    animation: none;',
+  '  }',
+  '}',
+  '[data-veneer-qc-lane] {',
+  '  display: flex;',
+  '  align-items: center;',
+  '  gap: 8px;',
+  '  flex: 1;',
+  '  min-width: 0;',
+  '  overflow-x: auto;',
+  '  overflow-y: visible;',
+  '  scrollbar-width: none;',
+  '}',
+  '[data-veneer-qc-lane]::-webkit-scrollbar {',
+  '  display: none;',
+  '}',
+  '[data-veneer-qc-group] {',
+  '  display: inline-flex;',
+  '  align-items: center;',
+  '  gap: 6px;',
+  '  flex: none;',
+  '}',
+  '[data-veneer-qc-cat] {',
+  '  flex: none;',
+  '  font-size: 0.6875rem;',
+  '  font-weight: 500;',
+  '  color: var(--ui-text-tertiary);',
+  '}',
+  '[data-veneer-qc-empty] {',
+  '  font-size: 0.75rem;',
+  '  color: var(--ui-text-tertiary);',
+  '}',
+  '[data-veneer-qc-close] {',
+  '  flex: none;',
+  '  padding: 4px 6px;',
+  '  border: 0;',
+  '  border-radius: 4px;',
+  '  background: transparent;',
+  '  color: var(--ui-text-secondary);',
+  '  font-family: inherit;',
+  '  font-size: 0.75rem;',
+  '  line-height: 1rem;',
+  '  cursor: pointer;',
+  '}',
+  '[data-veneer-qc-close]:hover,',
+  '[data-veneer-qc-close]:focus-visible {',
+  '  background: var(--chrome-action-hover);',
+  '  color: var(--ui-text-primary);',
+  '}',
   '[data-veneer-qc-chip] {',
+  '  position: relative;',
+  '  display: inline-flex;',
+  '  align-items: center;',
+  '  flex: none;',
+  '  padding: 4px 10px;',
+  '  border: 0;',
+  '  border-radius: 5px;',
+  '  font-family: inherit;',
+  '  font-size: 0.75rem;',
+  '  font-weight: 500;',
+  '  line-height: 1rem;',
+  '  white-space: nowrap;',
+  '  cursor: pointer;',
   '  background-color: var(--veneer-qc-bg);',
   '  color: var(--veneer-qc-fg);',
   '}',
@@ -81,11 +188,37 @@ const CSS = [
   '[data-veneer-qc-chip]:focus-visible {',
   '  background-color: var(--veneer-qc-hover);',
   '  color: var(--veneer-qc-fg);',
+  '}',
+  '[data-veneer-qc-chip]::after {',
+  '  content: attr(data-prompt);',
+  '  position: absolute;',
+  '  left: 50%;',
+  '  bottom: calc(100% + 6px);',
+  '  transform: translateX(-50%);',
+  '  z-index: 50;',
+  '  display: none;',
+  '  width: max-content;',
+  '  max-width: 22rem;',
+  '  padding: 6px 8px;',
+  '  border: 1px solid var(--ui-stroke-tertiary);',
+  '  border-radius: 6px;',
+  '  background: var(--ui-bg-quaternary);',
+  '  color: var(--ui-text-primary);',
+  '  font-size: 0.75rem;',
+  '  font-weight: 400;',
+  '  line-height: 1.35;',
+  '  white-space: pre-wrap;',
+  '  word-break: break-word;',
+  '  pointer-events: none;',
+  '  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18);',
+  '}',
+  '[data-veneer-qc-chip]:hover::after,',
+  '[data-veneer-qc-chip]:focus-visible::after {',
+  '  display: block;',
   '}'
 ].join('\n')
 
-/** Chip tint: the stylesheet reads these vars, so hover can repaint without
- *  fighting the button variant's class-based background. */
+/** Chip tint: the stylesheet reads these vars, so hover can repaint. */
 const tone = hue => ({
   bg: `color-mix(in srgb, ${hue} 16%, transparent)`,
   fg: `color-mix(in srgb, ${hue} 62%, var(--ui-text-primary))`,
@@ -126,12 +259,11 @@ const PREF_DEFAULTS = { commands: DEFAULT_COMMANDS.map(command => ({ ...command 
 const MESSAGES = {
   zh: {
     menuLabel: '快捷指令',
-    dialogTitle: '快捷指令',
-    dialogDesc: '悬停标签看提示词，点一条追加到输入框末尾。',
+    close: '关闭',
     empty: '还没有快捷指令。到 Settings ▸ Plugins ▸ Veneer 里添加。',
     insertFailed: '没能插入输入框，请再试一次',
     settings: {
-      intro: '配置「+」菜单里「快捷指令」面板中的指令。名称为空或提示词为空的条目不会保存。',
+      intro: '配置输入框旁「快捷指令」按钮打开的面板中的指令。名称为空或提示词为空的条目不会保存。',
       labelPlaceholder: '名称，例如：执行',
       promptPlaceholder: '点击后追加到输入框的提示词',
       categoryPlaceholder: '分类（可选）',
@@ -158,13 +290,12 @@ const MESSAGES = {
   },
   en: {
     menuLabel: 'Quick commands',
-    dialogTitle: 'Quick commands',
-    dialogDesc: 'Hover a tag to see its prompt; click it to append to the end of the input.',
+    close: 'Close',
     empty: 'No quick commands yet. Add them in Settings ▸ Plugins ▸ Veneer.',
     insertFailed: 'Could not insert into the input — try again',
     settings: {
       intro:
-        'Configure the commands offered by the Quick commands panel in the + menu. A command needs both a name and a prompt to be saved.',
+        'Configure the commands offered by the Quick commands button beside the composer. A command needs both a name and a prompt to be saved.',
       labelPlaceholder: 'Name, e.g. Run',
       promptPlaceholder: 'Prompt appended to the input when clicked',
       categoryPlaceholder: 'Category (optional)',
@@ -191,12 +322,17 @@ const MESSAGES = {
   }
 }
 
-const FALLBACK_STRINGS = { menuLabel: '快捷指令' }
+const FALLBACK_STRINGS = {
+  menuLabel: '快捷指令',
+  close: '关闭',
+  empty: '还没有快捷指令。到 Settings ▸ Plugins ▸ Veneer 里添加。',
+  insertFailed: '没能插入输入框，请再试一次'
+}
 
 let i18nRef = null
 let i18nOwner = null
 
-/** Static DOM copy (the "+" menu row label) has no React hook: use the module translator. */
+/** Static DOM copy has no React hook: use the module translator. */
 function translate(key) {
   const runtime = i18nRef
   const fullKey = `${I18N_NS}.${key}`
@@ -301,7 +437,7 @@ function savePrefs(next) {
 const $prefs = atom(PREF_DEFAULTS)
 
 /** Group commands by their optional category: named categories in first-seen
- *  order, then the uncategorised ones (no heading) last. */
+ *  order, then the uncategorised ones (no label) last. */
 function groupCommands(commands) {
   const order = []
   const byCategory = new Map()
@@ -333,241 +469,398 @@ function chipStyle(color) {
   }
 }
 
-// ── panel state ───────────────────────────────────────────────────────────
+// ── DOM seam: injected "+" button + outside-above panel ──────────────────
 
-/** Open panel request: null while closed, else the focused session at click
- *  time (`null` = a fresh draft) and the host token that claimed it. */
-const $panel = atom(null)
+const BUTTON_ATTR = 'data-veneer-qc-btn'
+const PANEL_ATTR = 'data-veneer-qc-panel'
+const CHIP_ATTR = 'data-veneer-qc-chip'
+const LEADING_SLOT = '[data-slot="composer-leading-actions"]'
+const ABOVE_STRIP = '[data-slot="composer-above"]'
+const DOCK_SLOT = '[data-slot="composer-dock"]'
+const ICON =
+  '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" aria-hidden="true"><path d="M9.2 1.6 3.6 9h3.6l-.9 5.4L12 7H8.4l.8-5.4Z"/></svg>'
 
-/** Stable per-host token: `useComposerSession()` gives every mounted composer
- *  its own memoized info object, so identity tells duplicate-session panes apart. */
-const hostTokens = new WeakMap()
-let nextHostToken = 0
+let observer = null
+let scanQueued = false
+let moduleDisposed = false
+/** The one open panel: { panel, dock, button, target } or null. */
+let activePanel = null
 
-function hostToken(info) {
-  const key = info && typeof info === 'object' ? info : null
-
-  if (!key) {
-    return 0
-  }
-
-  let token = hostTokens.get(key)
-
-  if (!token) {
-    token = ++nextHostToken
-    hostTokens.set(key, token)
-  }
-
-  return token
-}
-
-function openPanel() {
-  let session = null
-
+function focusedSession() {
   try {
     const state = host && host.state
     const atomRef = state && state.focusedSessionId
 
     if (atomRef && typeof atomRef.get === 'function') {
-      session = atomRef.get() || null
+      return atomRef.get() || null
     }
   } catch {
-    session = null
+    // fall through
   }
 
-  $panel.set({ session, owner: null })
+  return null
 }
 
-/** Whether a host answers for the panel's request: session target by runtime or
- *  stored id, draft target only for a host with no session. */
-function matchesPanel(info, state) {
-  if (!state) {
-    return false
+function clearButtonActive() {
+  if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') {
+    return
   }
 
-  const target = state.session || null
-
-  if (!target) {
-    return !(info && info.sessionId)
-  }
-
-  return Boolean(info) && (info.sessionId === target || info.storedSessionId === target)
-}
-
-/** Only the one host that claimed the request renders the dialog. */
-function ownsPanel(info, state) {
-  if (!state || state.owner == null) {
-    return false
-  }
-
-  const token = hostToken(info)
-
-  return token !== 0 && state.owner === token && matchesPanel(info, state)
-}
-
-function insertTarget(info) {
-  // `null` would route to the active composer, which in a split can be another
-  // pane's input; `'new'` addresses the fresh draft itself.
-  return (info && (info.sessionId || info.storedSessionId)) || 'new'
-}
-
-const MUTED = { color: 'var(--ui-text-tertiary)' }
-
-/** One command chip: label only, tinted from its palette colour, prompt in the
- *  hover tooltip (the stylesheet reads the inline --veneer-qc-* vars). */
-function chipNode(command, onPick, key) {
-  return jsx(
-    Tip,
-    {
-      label: jsx('span', {
-        style: {
-          display: 'block',
-          maxWidth: '24rem',
-          whiteSpace: 'pre-wrap',
-          wordBreak: 'break-word'
-        },
-        children: command.prompt
-      }),
-      boundary: 'viewport',
-      children: jsx(Button, {
-        size: 'sm',
-        type: 'button',
-        variant: 'chip',
-        'data-veneer-qc-chip': '',
-        style: chipStyle(command.color),
-        onClick: () => onPick(command),
-        children: command.label
-      })
-    },
-    key
-  )
-}
-
-function QuickCommandsPanel() {
-  const rawT = usePluginI18n(VENEER_ID)
-  const t = (key, ...args) => rawT(`${I18N_NS}.${key}`, ...args)
-  const state = useValue($panel)
-  const current = useValue($prefs)
-  const info = useComposerSession()
-  const target = insertTarget(info)
-  const token = hostToken(info)
-  const open = ownsPanel(info, state)
-
-  // Claim an unowned request: the first matching host to commit takes it, so
-  // even two panes showing the same session or draft render one dialog.
-  useEffect(() => {
-    if (!state || state.owner != null) {
-      return
-    }
-
-    const current = $panel.get()
-
-    if (current && current.owner == null && matchesPanel(info, current)) {
-      $panel.set({ ...current, owner: token })
-    }
-  }, [info, state, token])
-
-  // Only the owning host closes the panel when it changes target or unmounts;
-  // an unrelated composer switching or leaving leaves the open panel alone.
-  useEffect(() => {
-    return () => {
-      const current = $panel.get()
-
-      if (current && current.owner != null && current.owner === token) {
-        $panel.set(null)
+  try {
+    for (const button of document.querySelectorAll(`[${BUTTON_ATTR}][data-open]`)) {
+      if (button && typeof button.removeAttribute === 'function') {
+        button.removeAttribute('data-open')
+        button.removeAttribute('aria-expanded')
       }
     }
-  }, [token, target])
+  } catch {
+    // best-effort
+  }
+}
 
-  if (!open) {
+function openButton(button) {
+  clearButtonActive()
+
+  if (button && typeof button.setAttribute === 'function') {
+    button.setAttribute('data-open', '')
+    button.setAttribute('aria-expanded', 'true')
+  }
+}
+
+function composerDockOf(node) {
+  if (!node || typeof node.closest !== 'function') {
     return null
   }
 
-  const commands = (current && current.commands) || []
+  try {
+    return node.closest(DOCK_SLOT)
+  } catch {
+    return null
+  }
+}
 
-  const close = () => $panel.set(null)
-
-  const apply = command => {
-    close()
-
-    const prompt = command && typeof command.prompt === 'string' ? command.prompt : ''
-    const composer = host && host.composer
-    const notifyError = () => host.notify({ kind: 'error', message: t('insertFailed') })
-
-    if (!composer || typeof composer.insertText !== 'function' || !prompt.trim()) {
-      notifyError()
-
-      return
-    }
-
-    let result = false
-
-    try {
-      result = composer.insertText(target, prompt, { mode: 'block' })
-    } catch {
-      notifyError()
-
-      return
-    }
-
-    Promise.resolve(result).then(
-      applied => {
-        if (!applied) {
-          notifyError()
-        }
-      },
-      notifyError
-    )
+function aboveStripOf(dock) {
+  if (!dock || typeof dock.querySelector !== 'function') {
+    return null
   }
 
-  return jsx(Dialog, {
-    open: true,
-    onOpenChange: next => {
-      if (!next) {
-        close()
+  try {
+    return dock.querySelector(ABOVE_STRIP)
+  } catch {
+    return null
+  }
+}
+
+function nodeElement(tag, attributes, text) {
+  const node = document.createElement(tag)
+
+  if (attributes) {
+    for (const name of Object.keys(attributes)) {
+      node.setAttribute(name, attributes[name])
+    }
+  }
+
+  if (text !== undefined) {
+    node.textContent = text
+  }
+
+  return node
+}
+
+function notifyInsertError() {
+  try {
+    host.notify({ kind: 'error', message: translate('insertFailed') })
+  } catch {
+    // notify is best-effort
+  }
+}
+
+function pickCommand(command, target) {
+  closePanel()
+
+  const prompt = command && typeof command.prompt === 'string' ? command.prompt : ''
+  const composer = host && host.composer
+
+  if (!composer || typeof composer.insertText !== 'function' || !prompt.trim()) {
+    notifyInsertError()
+
+    return
+  }
+
+  let result = false
+
+  try {
+    result = composer.insertText(target, prompt, { mode: 'block' })
+  } catch {
+    notifyInsertError()
+
+    return
+  }
+
+  Promise.resolve(result).then(
+    applied => {
+      if (!applied) {
+        notifyInsertError()
       }
     },
-    children: jsxs(DialogContent, {
-      className: 'max-w-md',
-      children: [
-        jsxs(DialogHeader, {
-          children: [
-            jsx(DialogTitle, { children: t('dialogTitle') }),
-            jsx(DialogDescription, { children: t('dialogDesc') })
-          ]
-        }),
-        commands.length
-          ? jsx('div', {
-              className: 'flex flex-col gap-3',
-              children: groupCommands(commands).map((group, groupIndex) =>
-                jsxs(
-                  'div',
-                  {
-                    className: 'flex flex-col gap-2',
-                    children: [
-                      group.category
-                        ? jsx('div', { className: 'text-xs font-medium', style: MUTED, children: group.category })
-                        : null,
-                      jsx('div', {
-                        className: 'flex flex-wrap gap-2',
-                        children: group.items.map((command, index) =>
-                          chipNode(command, apply, `${groupIndex}:${index}`)
-                        )
-                      })
-                    ]
-                  },
-                  `${groupIndex}:${group.category}`
-                )
-              )
-            })
-          : jsx('div', { className: 'px-1 py-2 text-xs', style: MUTED, children: t('empty') })
-      ]
-    })
+    notifyInsertError
+  )
+}
+
+/** Build one panel element from the current prefs (plain DOM; labels/prompts
+ *  go in as text/attributes, never as markup). */
+function buildPanel(target) {
+  const panel = nodeElement('div', { [PANEL_ATTR]: '', role: 'region', 'aria-label': translate('menuLabel') })
+  const lane = nodeElement('div', { 'data-veneer-qc-lane': '' })
+  const current = $prefs.get()
+  const commands = (current && current.commands) || []
+
+  if (!commands.length) {
+    lane.appendChild(nodeElement('span', { 'data-veneer-qc-empty': '' }, translate('empty')))
+  } else {
+    for (const group of groupCommands(commands)) {
+      const groupNode = nodeElement('div', { 'data-veneer-qc-group': '' })
+
+      if (group.category) {
+        groupNode.appendChild(nodeElement('span', { 'data-veneer-qc-cat': '' }, group.category))
+      }
+
+      for (const command of group.items) {
+        const chip = nodeElement(
+          'button',
+          { type: 'button', [CHIP_ATTR]: '', 'data-prompt': command.prompt },
+          command.label
+        )
+        const tint = chipStyle(command.color)
+
+        for (const key of Object.keys(tint)) {
+          if (chip.style && typeof chip.style.setProperty === 'function') {
+            chip.style.setProperty(key, tint[key])
+          }
+        }
+
+        chip.addEventListener('click', event => {
+          if (event && typeof event.preventDefault === 'function') {
+            event.preventDefault()
+          }
+
+          if (event && typeof event.stopPropagation === 'function') {
+            event.stopPropagation()
+          }
+
+          pickCommand(command, target)
+        })
+        groupNode.appendChild(chip)
+      }
+
+      lane.appendChild(groupNode)
+    }
+  }
+
+  panel.appendChild(lane)
+
+  const close = nodeElement('button', { type: 'button', 'data-veneer-qc-close': '' }, translate('close'))
+  close.addEventListener('click', closePanel)
+  panel.appendChild(close)
+
+  return panel
+}
+
+function closePanel() {
+  if (activePanel && activePanel.panel && typeof activePanel.panel.remove === 'function') {
+    activePanel.panel.remove()
+  }
+
+  activePanel = null
+  clearButtonActive()
+}
+
+/** Panel alive = still attached to its strip (its dock unmounting takes it out). */
+function livePanel() {
+  if (activePanel && activePanel.panel && activePanel.panel.parentNode) {
+    return activePanel
+  }
+
+  if (activePanel) {
+    activePanel = null
+    clearButtonActive()
+  }
+
+  return null
+}
+
+function openPanelFor(button, dock) {
+  const strip = aboveStripOf(dock)
+
+  if (!strip) {
+    return false
+  }
+
+  const target = focusedSession() || 'new'
+  const panel = buildPanel(target)
+
+  if (typeof strip.insertBefore === 'function') {
+    strip.insertBefore(panel, strip.firstChild || null)
+  } else {
+    strip.appendChild(panel)
+  }
+
+  activePanel = { panel, dock, button, target }
+  openButton(button)
+
+  return true
+}
+
+/** Button click: toggle for this composer (open outside-above, or close). */
+function togglePanel(button) {
+  const dock = composerDockOf(button)
+
+  if (!dock) {
+    return
+  }
+
+  const live = livePanel()
+
+  if (live && live.dock === dock) {
+    closePanel()
+
+    return
+  }
+
+  if (activePanel) {
+    closePanel()
+  }
+
+  openPanelFor(button, dock)
+}
+
+function createButton() {
+  const button = document.createElement('button')
+
+  button.type = 'button'
+  button.setAttribute(BUTTON_ATTR, '')
+  button.setAttribute('aria-expanded', 'false')
+  button.setAttribute('aria-label', translate('menuLabel'))
+  button.setAttribute('title', translate('menuLabel'))
+  // Static SVG literal only; no user data or prefs ever enters this string.
+  button.innerHTML = ICON
+  button.addEventListener('click', event => {
+    if (event && typeof event.preventDefault === 'function') {
+      event.preventDefault()
+    }
+
+    if (event && typeof event.stopPropagation === 'function') {
+      event.stopPropagation()
+    }
+
+    togglePanel(button)
   })
+
+  return button
+}
+
+/** Put one button right after the "+" attach trigger of every mounted composer. */
+function scanComposers() {
+  if (moduleDisposed || typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') {
+    return
+  }
+
+  let containers = []
+
+  try {
+    containers = document.querySelectorAll(LEADING_SLOT)
+  } catch {
+    containers = []
+  }
+
+  for (const container of containers) {
+    if (!container) {
+      continue
+    }
+
+    let existing = null
+
+    try {
+      existing = container.querySelector(`[${BUTTON_ATTR}]`)
+    } catch {
+      existing = null
+    }
+
+    if (existing) {
+      // The label is copied at creation; keep it following a locale switch.
+      if (typeof existing.setAttribute === 'function') {
+        existing.setAttribute('aria-label', translate('menuLabel'))
+        existing.setAttribute('title', translate('menuLabel'))
+      }
+
+      continue
+    }
+
+    let anchor = null
+
+    try {
+      const icon = container.querySelector('.codicon-add')
+      anchor =
+        (icon && typeof icon.closest === 'function' && icon.closest('button')) || container.querySelector('button')
+    } catch {
+      anchor = null
+    }
+
+    if (anchor && typeof anchor.insertAdjacentElement === 'function') {
+      anchor.insertAdjacentElement('afterend', createButton())
+    }
+  }
+
+  // A chat unmounting must not leave a stale open-panel record behind.
+  livePanel()
+}
+
+function queueScan() {
+  if (moduleDisposed || scanQueued) {
+    return
+  }
+
+  scanQueued = true
+
+  Promise.resolve().then(() => {
+    scanQueued = false
+    scanComposers()
+  })
+}
+
+function startObserver() {
+  if (typeof document === 'undefined' || !document.body || typeof MutationObserver !== 'function') {
+    return
+  }
+
+  try {
+    observer = new MutationObserver(queueScan)
+    observer.observe(document.body, { childList: true, subtree: true })
+  } catch {
+    observer = null
+  }
+}
+
+function removeButtons() {
+  if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') {
+    return
+  }
+
+  try {
+    for (const button of document.querySelectorAll(`[${BUTTON_ATTR}]`)) {
+      if (button && typeof button.remove === 'function') {
+        button.remove()
+      }
+    }
+  } catch {
+    // best-effort
+  }
 }
 
 // ── settings page ─────────────────────────────────────────────────────────
 // A local draft written on Save: a half-typed row must not land in the panel.
+
+const MUTED = { color: 'var(--ui-text-tertiary)' }
 
 function SettingsPage() {
   const rawT = usePluginI18n(VENEER_ID)
@@ -767,19 +1060,18 @@ function SettingsPage() {
 
 // ── registration ──────────────────────────────────────────────────────────
 
-let offProvider = null
-
 export default {
   id: ID,
   name: 'Quick commands',
   description:
-    'Adds a configurable Quick commands panel to the composer + menu — Settings ▸ Plugins ▸ Veneer.',
+    'Adds a Quick commands button beside the composer + that opens a same-width panel above the composer — Settings ▸ Plugins ▸ Veneer.',
   messages: MESSAGES,
   settings: SettingsPage,
   register(ctx) {
     store = ctx.storage
     $prefs.set(readPrefs())
-    $panel.set(null)
+    moduleDisposed = false
+    activePanel = null
 
     if (ctx.i18n) {
       i18nRef = ctx.i18n
@@ -804,62 +1096,50 @@ export default {
       }
     }
 
-    if (typeof ctx.register !== 'function') {
-      return
-    }
+    // An open panel re-renders in place when the command list is saved.
+    const offPrefs = $prefs.subscribe(() => {
+      const live = livePanel()
 
-    // Re-register the row when the locale flips: the contribution's label is a
-    // plain string read at registration, so it cannot follow a later switch.
-    const mountProvider = () => {
-      if (typeof offProvider === 'function') {
-        offProvider()
+      if (!live) {
+        return
       }
 
-      offProvider = ctx.register({
-        id: ID,
-        area: 'composer.attachments',
-        order: 100,
-        data: {
-          label: translate('menuLabel'),
-          icon: 'zap',
-          run: () => openPanel()
-        }
-      })
-    }
+      const { button, dock } = live
 
-    mountProvider()
-
-    const offHost = ctx.register({
-      id: `${ID}-panel`,
-      area: 'composer.top',
-      order: 900,
-      render: () => jsx(QuickCommandsPanel, {})
+      closePanel()
+      openPanelFor(button, dock)
     })
 
-    let offLocale = null
-
-    if (ctx.i18n && typeof ctx.i18n.onLocaleChange === 'function') {
-      offLocale = ctx.i18n.onLocaleChange(() => mountProvider())
-    }
+    // Cover every composer already on screen, then watch for new ones (a chat
+    // tile mounting) and for remounts that replace a whole pane.
+    scanComposers()
+    startObserver()
 
     if (typeof ctx.onDispose === 'function') {
       ctx.onDispose(() => {
+        moduleDisposed = true
+
         if (i18nOwner === ctx) {
           i18nOwner = null
           i18nRef = null
         }
 
-        if (typeof offLocale === 'function') {
-          offLocale()
+        if (observer) {
+          try {
+            observer.disconnect()
+          } catch {
+            // best-effort teardown
+          }
+
+          observer = null
         }
 
-        if (typeof offProvider === 'function') {
-          offProvider()
+        if (typeof offPrefs === 'function') {
+          offPrefs()
         }
 
-        offProvider = null
-        offHost()
-        $panel.set(null)
+        closePanel()
+        removeButtons()
 
         if (style && typeof style.remove === 'function') {
           style.remove()
