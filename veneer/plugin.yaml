@@ -1,19 +1,19 @@
 name: veneer
-version: "0.2.11"
+version: "0.2.12"
 description: >-
-  One appearance bundle for the Hermes desktop UI plus two tools, assembled
-  from six factory-scoped modules (bubble-layout, bubble-process,
-  sidebar-toolkit, chat-switch-fade, newchat, tabs). A single Veneer settings
+  One appearance bundle for the Hermes desktop UI plus three tools, assembled
+  from seven factory-scoped modules (bubble-layout, bubble-process,
+  sidebar-toolkit, chat-switch-fade, newchat, tabs, quick-commands). A single Veneer settings
   page
   (Settings ▸ Plugins ▸ Veneer) carries one switch per module with that
   module's knobs right under its switch where it has any (tabs and newchat
   have none):
   turning one off disposes only that module's own observers, timers, styles
   and registrations. The modules that store preferences (layout, process,
-  sidebar, fade) each keep their own prefs field set and defaults under the
+  sidebar, fade, commands) each keep their own prefs field set and defaults under the
   veneer plugin's storage, with a one-time fallback to the legacy standalone
   plugin's stored prefs; tabs and newchat are stateless and have no legacy
-  standalone plugin key. Defaults:
+  standalone plugin key, commands has no legacy key either. Defaults:
   bubble-layout tints the user bubble with 2% accent and adds a newest-turn
   entry animation (260 ms, 10 px rise, snap easing; 0 turns it off);
   bubble-process line height 16 px, gap 12 px, one neutral status line (no tool
@@ -40,10 +40,18 @@ description: >-
   tabs adds a close-other-chat-tabs button at the end of a chat tab strip
   that closes every inactive conversation tab, skipping tabs that are running
   or waiting for input (shown while the strip holds an inactive conversation
-  tab, greyed out while all of them are busy). The HUD band is left untouched
+  tab, greyed out while all of them are busy); commands adds a Quick commands
+  row to the composer + menu (default 执行, 修复, 增加需求, 定位到) that opens a
+  panel of the configured commands and appends the picked prompt to the end of
+  the composer that opened it (host.composer.insertText block mode; row =
+  composer.attachments provider, panel = composer.top render host, command list
+  edited under its switch, an empty list is kept as empty; the panel shows each
+  command as a tinted chip — label only, prompt on hover — grouped by the
+  command's optional category, colour picked from an 8-tone palette). The HUD band is left untouched
   and the four appearance modules stay portal-scoped; newchat is portal-only;
   tabs adds its button to the
-  chat tab strip in both shells, styled from each shell's tokens. No core
+  chat tab strip in both shells, styled from each shell's tokens; commands
+  renders its row and panel in both shells. No core
   edit; disable the plugin to restore stock behaviour.
 author: CY
 license: MIT

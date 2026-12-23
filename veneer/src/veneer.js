@@ -1,7 +1,7 @@
 /**
  * veneer — one appearance bundle for the Hermes desktop UI.
  *
- * Six independent modules live in sibling sources and are concatenated into
+ * Seven independent modules live in sibling sources and are concatenated into
  * one factory-scoped bundle by tools/build-veneer.mjs:
  *
  *   layout  — bubble spans the conversation column (bubble-layout)
@@ -10,19 +10,20 @@
  *   fade    — transcript fades in when switching chats (chat-switch-fade)
  *   newchat — instant feedback for the sidebar New chat click (newchat)
  *   tabs    — close-other-chat-tabs button at the end of the tab strip (tabs)
+ *   commands — configurable quick commands in the composer "+" menu (quick-commands)
  *
  * Each module keeps its own lexical scope (a factory function) and its own
- * teardown. One Settings page (Settings ▸ Plugins ▸ Veneer) carries the six
+ * teardown. One Settings page (Settings ▸ Plugins ▸ Veneer) carries the seven
  * switches, with each module's knobs (if it has any; tabs and newchat have
  * none) under its own switch: turning one off disposes only that module's
  * registrations, observers, timers and <style>.
  *
- * Preferences: the modules that store them (layout, process, sidebar, fade)
- * keep each record under `<ns>.prefs` in the veneer plugin's storage
+ * Preferences: the modules that store them (layout, process, sidebar, fade,
+ * commands) keep each record under `<ns>.prefs` in the veneer plugin's storage
  * (`hermes.plugin.veneer.<ns>.prefs`). On first read a missing record falls
  * back to the legacy standalone plugin's key
  * (`hermes.plugin.<legacy-id>.prefs`), so tuned values survive the merge.
- * tabs and newchat are stateless: no prefs and no legacy standalone plugin key.
+ * tabs, newchat and commands have no legacy standalone plugin key.
  *
  * No core edit. Disable the plugin to restore stock behaviour.
  *
@@ -40,7 +41,7 @@ const VENEER_ID = 'veneer'
 // Namespaces are the storage and i18n key prefixes; legacyId is the standalone
 // plugin whose stored prefs are read until a module saves its own record.
 
-const MODULE_NS = ['layout', 'process', 'sidebar', 'fade', 'tabs', 'newchat']
+const MODULE_NS = ['layout', 'process', 'sidebar', 'fade', 'tabs', 'newchat', 'commands']
 const LEGACY_PLUGIN = {
   layout: 'bubble-layout',
   process: 'bubble-process',
@@ -49,14 +50,24 @@ const LEGACY_PLUGIN = {
   // tabs never shipped as a standalone plugin: no legacy storage key to read.
   tabs: null,
   // newchat is new with the module: no legacy storage key to read.
-  newchat: null
+  newchat: null,
+  // commands is new with the module: no legacy storage key to read.
+  commands: null
 }
 const SWITCH_KEY = 'switches'
-const SWITCH_DEFAULTS = { layout: true, process: true, sidebar: true, fade: true, tabs: true, newchat: true }
+const SWITCH_DEFAULTS = {
+  layout: true,
+  process: true,
+  sidebar: true,
+  fade: true,
+  tabs: true,
+  newchat: true,
+  commands: true
+}
 
 const VENEER_MESSAGES = {
   zh: {
-    intro: '四个外观功能、一个标签条按钮和一个新对话即时反馈合在一个插件里。关闭某一个只会停用它自己的样式、监听和参数区块，其余保持运行；各功能的参数在对应开关下方。',
+    intro: '四个外观功能、一个标签条按钮、一个新对话即时反馈和一个快捷指令面板合在一个插件里。关闭某一个只会停用它自己的样式、监听和参数区块，其余保持运行；各功能的参数在对应开关下方。',
     switches: {
       layout: {
         label: '气泡布局（铺满对话列）',
@@ -81,6 +92,10 @@ const VENEER_MESSAGES = {
       newchat: {
         label: '新对话即时反馈（占位标签）',
         hint: '点侧栏「新建会话」、项目行「+」/项目空列表「新建对话」或标签条「+」按下即在按钮上显示加载圈；80ms 内新标签还没出现，就在对话标签条末尾放一个带加载圈的「无标题对话」占位标签、用不透明底色盖住当前对话（旧对话不显示、等待期间不可聚焦/输入）并在窗口顶部显示「正在打开新对话…」小胶囊，真标签到达、对话列活动面板切换或路由变化时同帧替换/撤掉；标签条「+」落在空白草稿标签（核心只前置草稿、不建新标签）时不出占位/盖层并在 80ms 收起；激活 Browser 标签时该「+」不介入；8 秒兜底清理；同一次创建返回前的同入口重复点击被吞掉，不会多开一个标签；创建失败弹错误 toast 时立即清掉，可立刻重试。'
+      },
+      commands: {
+        label: '快捷指令（输入框「+」菜单）',
+        hint: '在输入框「+」菜单加一行「快捷指令」，点击弹面板列出配置好的指令；点一条即把它的提示词追加到打开它的那个输入框末尾；指令在下方增删改。'
       }
     },
     enable: '启用此功能',
@@ -89,7 +104,7 @@ const VENEER_MESSAGES = {
   },
   en: {
     intro:
-      'Four appearance features, a tab-strip button and instant new-chat feedback in one plugin. Turning one off disposes only its own styles, listeners and knob block; the rest keep running. Per-feature knobs sit under each switch.',
+      'Four appearance features, a tab-strip button, instant new-chat feedback and a quick-commands panel in one plugin. Turning one off disposes only its own styles, listeners and knob block; the rest keep running. Per-feature knobs sit under each switch.',
     switches: {
       layout: {
         label: 'Bubble layout (full column)',
@@ -114,6 +129,10 @@ const VENEER_MESSAGES = {
       newchat: {
         label: 'New chat instant feedback (ghost tab)',
         hint: 'The sidebar New chat row, a project row\'s New chat + (or an empty project\'s row) or the tab-strip + shows a spinner from pointerdown; if no new tab appears within 80 ms a loading "Untitled chat" ghost tab is placed at the end of the chat tab strip, an opaque cover hides the current chat (inert while waiting) and an "Opening new chat…" pill appears at the top; all are swapped out on the frame the real tab lands, the active pane of the chat column switches or the route changes; a strip + on an untitled draft tab (core fronts that draft without creating one) paints no ghost or cover and drops at 80 ms, and a Browser tab plus is not a New chat entry; a repeat click on the same entry while its create is pending is swallowed so it cannot open a second tab; a failed create (core\'s error toast) clears the pending state at once so the next click retries; cleared after 8 s at the latest.'
+      },
+      commands: {
+        label: 'Quick commands (composer + menu)',
+        hint: 'Adds a Quick commands row to the composer + menu; clicking it opens a panel of the configured commands, and picking one appends its prompt to the end of the composer that opened it. Edit the commands below.'
       }
     },
     enable: 'Enable this feature',
@@ -202,20 +221,26 @@ function VeneerSettingsPage({ modules }) {
                 style: { ...TITLE_STYLE, color: 'var(--ui-text-primary)' },
                 children: t(`switches.${ns}.label`)
               }),
-              jsxs('label', {
-                className: 'flex items-center gap-2',
+              jsxs('div', {
+                className: 'flex flex-col gap-2',
+                style: { paddingLeft: 14 },
                 children: [
-                  jsx(Checkbox, {
-                    checked: Boolean(draft[ns]),
-                    onCheckedChange: value => setDraft(previous => ({ ...previous, [ns]: value === true }))
+                  jsxs('label', {
+                    className: 'flex items-center gap-2',
+                    children: [
+                      jsx(Checkbox, {
+                        checked: Boolean(draft[ns]),
+                        onCheckedChange: value => setDraft(previous => ({ ...previous, [ns]: value === true }))
+                      }),
+                      jsx('span', { className: 'text-xs font-medium', children: t('enable') })
+                    ]
                   }),
-                  jsx('span', { className: 'text-xs font-medium', children: t('enable') })
+                  jsx('span', { className: 'text-xs', style: MUTED, children: t(`switches.${ns}.hint`) }),
+                  // Knobs live with the module that owns them; a stopped module has
+                  // no bound store, so its block only shows while the switch is on.
+                  saved[ns] && modules[ns].settings ? jsx(modules[ns].settings, {}) : null
                 ]
-              }),
-              jsx('span', { className: 'text-xs', style: MUTED, children: t(`switches.${ns}.hint`) }),
-              // Knobs live with the module that owns them; a stopped module has
-              // no bound store, so its block only shows while the switch is on.
-              saved[ns] && modules[ns].settings ? jsx(modules[ns].settings, {}) : null
+              })
             ]
           },
           ns
@@ -388,7 +413,7 @@ function createModuleScope(ctx, ns, legacyId, offs) {
 export default {
   id: VENEER_ID,
   name: 'Veneer',
-  description: 'One desktop UI bundle — bubble layout, running-turn line, sidebar fixes, chat-switch fade, new-chat instant feedback and a close-other-chat-tabs button, each with its own switch on the Veneer page.',
+  description: 'One desktop UI bundle — bubble layout, running-turn line, sidebar fixes, chat fade, new-chat feedback, a close-other-tabs button and quick commands, each switchable on the Veneer page.',
   register(ctx) {
     veneerStore = ctx.storage
     $switches.set(readSwitches())
@@ -399,7 +424,8 @@ export default {
       sidebar: createSidebarToolkitModule(),
       fade: createChatSwitchFadeModule(),
       tabs: createTabsModule(),
-      newchat: createNewChatModule()
+      newchat: createNewChatModule(),
+      commands: createQuickCommandsModule()
     }
 
     if (ctx.i18n && typeof ctx.i18n.register === 'function') {

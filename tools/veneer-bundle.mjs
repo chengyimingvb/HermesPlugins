@@ -24,7 +24,8 @@ export const MODULES = [
   ['sidebar-toolkit.js', 'createSidebarToolkitModule'],
   ['chat-switch-fade.js', 'createChatSwitchFadeModule'],
   ['newchat.js', 'createNewChatModule'],
-  ['tabs.js', 'createTabsModule']
+  ['tabs.js', 'createTabsModule'],
+  ['quick-commands.js', 'createQuickCommandsModule']
 ]
 
 const IMPORT_RE = /^import\s+[\s\S]*?from\s+'[^']+'\r?\n/gm

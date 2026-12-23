@@ -6828,7 +6828,8 @@ function veneerChecks() {
     'createSidebarToolkitModule',
     'createChatSwitchFadeModule',
     'createNewChatModule',
-    'createTabsModule'
+    'createTabsModule',
+    'createQuickCommandsModule'
   ]) {
     check(`bundle wraps ${factory} in its own factory scope`, source.includes(`function ${factory}() {`))
   }
@@ -6870,7 +6871,7 @@ function veneerChecks() {
   }
   const run = new Function(
     'atom', 'useState', 'jsx', 'jsxs', 'Button', 'Checkbox', 'host', 'usePluginI18n', 'useValue',
-    'createBubbleLayoutModule', 'createBubbleProcessModule', 'createSidebarToolkitModule', 'createChatSwitchFadeModule', 'createNewChatModule', 'createTabsModule',
+    'createBubbleLayoutModule', 'createBubbleProcessModule', 'createSidebarToolkitModule', 'createChatSwitchFadeModule', 'createNewChatModule', 'createTabsModule', 'createQuickCommandsModule',
     `${shell}\nreturn { plugin, $switches, saveSwitches, readSwitches, VENEER_ID }`
   )
   const modState = {}
@@ -6925,7 +6926,7 @@ function veneerChecks() {
     { notify() {} },
     () => key => key,
     source => (source && typeof source.get === 'function' ? source.get() : source),
-    localeLayoutFactory, modFactory('process'), modFactory('sidebar'), modFactory('fade'), localeNewchatFactory, modFactory('tabs', false)
+    localeLayoutFactory, modFactory('process'), modFactory('sidebar'), modFactory('fade'), localeNewchatFactory, modFactory('tabs', false), modFactory('commands')
   )
   const storageData = {}
   const calls = { i18n: 0, pages: [], pluginDisposers: [] }
@@ -6945,7 +6946,7 @@ function veneerChecks() {
 
   check('veneer registers one i18n bundle with all module namespaces',
     calls.i18n === 1 &&
-      ['layout', 'process', 'sidebar', 'fade', 'tabs', 'newchat', 'veneer'].every(
+      ['layout', 'process', 'sidebar', 'fade', 'tabs', 'newchat', 'commands', 'veneer'].every(
         ns => Boolean(calls.bundles.zh[ns]) && Boolean(calls.bundles.en[ns])
       ))
 
@@ -6985,7 +6986,7 @@ function veneerChecks() {
     'button.save',
     'button.reset',
     'toast.saved',
-    ...['layout', 'process', 'sidebar', 'fade', 'tabs', 'newchat'].flatMap(ns => [`switches.${ns}.label`, `switches.${ns}.hint`])
+    ...['layout', 'process', 'sidebar', 'fade', 'tabs', 'newchat', 'commands'].flatMap(ns => [`switches.${ns}.label`, `switches.${ns}.hint`])
   ]
   const shellPage = (() => {
     const start = source.indexOf('// ── settings page')
@@ -7043,7 +7044,8 @@ function veneerChecks() {
       'bubble-process line height 16 px',
       'project expand-collapse tween 180 ms linear',
       'cubic-bezier(0.45, 0, 0.55, 1) and ease-in',
-      'chat-switch fade 220 ms, offset 0, ease-out'
+      'chat-switch fade 220 ms, offset 0, ease-out',
+      'commands adds a Quick commands row to the composer + menu (default 执行, 修复, 增加需求, 定位到)'
     ]
     const text = desc.join(' ').replace(/\s+/g, ' ')
     const missingDefaults = expectedPhrases.filter(phrase => !text.includes(phrase))
@@ -7066,6 +7068,7 @@ function veneerChecks() {
   check('all four modules start by default', ['layout', 'process', 'sidebar', 'fade'].every(ns => modState[ns].starts === 1 && modState[ns].stops === 0))
   check('the tabs module starts by default too and owns no knobs block', modState.tabs.starts === 1 && modState.tabs.stops === 0)
   check('the newchat module starts by default too and owns no knobs block', modState.newchat?.starts === 1 && modState.newchat?.stops === 0)
+  check('the commands module starts by default too', modState.commands?.starts === 1 && modState.commands?.stops === 0)
   api.saveSwitches({ newchat: false })
   check('disabling newchat stops only newchat', modState.newchat?.stops === 1 && modState.tabs.stops === 0 && modState.fade.stops === 0)
   api.saveSwitches({ newchat: true })
@@ -7105,7 +7108,7 @@ function veneerChecks() {
   const initialBlocks = renderedBlocks()
   check(
     'the Veneer page renders every enabled module knobs block',
-    ['layout', 'process', 'sidebar', 'fade'].every(ns => initialBlocks.includes(ns)) && initialBlocks.length === 4,
+    ['layout', 'process', 'sidebar', 'fade', 'commands'].every(ns => initialBlocks.includes(ns)) && initialBlocks.length === 5,
     JSON.stringify(initialBlocks)
   )
 
@@ -7116,8 +7119,8 @@ function veneerChecks() {
   check(
     'a switched-off module knobs block is hidden on the Veneer page',
     !blocksAfterLayoutOff.includes('layout') &&
-      ['process', 'sidebar', 'fade'].every(ns => blocksAfterLayoutOff.includes(ns)) &&
-      blocksAfterLayoutOff.length === 3,
+      ['process', 'sidebar', 'fade', 'commands'].every(ns => blocksAfterLayoutOff.includes(ns)) &&
+      blocksAfterLayoutOff.length === 4,
     JSON.stringify(blocksAfterLayoutOff)
   )
   api.saveSwitches({ layout: true })
@@ -7176,13 +7179,619 @@ function veneerChecks() {
   delete globalThis.window
 }
 
+// ── 2f-commands. veneer commands module: "+" menu row + quick commands panel ──
+function quickCommandsChecks() {
+  console.log('\n[logic] veneer · commands module (quick-commands "+" row + panel)')
+
+  const source = fs.readFileSync(path.join(REPO, 'veneer', 'desktop', 'plugin.js'), 'utf8')
+  const fnStart = source.indexOf('function createQuickCommandsModule() {')
+
+  check('commands module present in the generated bundle', fnStart !== -1)
+  if (fnStart === -1) {
+    return
+  }
+
+  const factoryText = source.slice(fnStart)
+  const openBrace = factoryText.indexOf('{')
+  const body = factoryText.slice(openBrace + 1, factoryText.trimEnd().lastIndexOf('}'))
+  const moduleReturn = body.lastIndexOf('return {')
+  check('commands factory holds one default export return', moduleReturn !== -1)
+  if (moduleReturn === -1) {
+    return
+  }
+
+  const wrapped =
+    `function build() {\n${body.slice(0, moduleReturn)}const plugin = {${body.slice(moduleReturn + 'return {'.length)}\n` +
+    'return { plugin, ID, PREF_KEY, PREF_DEFAULTS, DEFAULT_COMMANDS, MAX_COMMANDS, LABEL_MAX, PROMPT_MAX, CATEGORY_MAX, ' +
+    'STYLE_ID, CSS, CHIP_COLORS, CHIP_COLOR_KEYS, MESSAGES, FALLBACK_STRINGS, normalizeCommand, normalizeCommands, ' +
+    'readPrefsFrom, savePrefs, groupCommands, chipStyle, ownsPanel, insertTarget, QuickCommandsPanel, SettingsPage }\n}'
+
+  const atomStub = initial => {
+    let value = initial
+    const listeners = new Set()
+
+    return {
+      get: () => value,
+      set: next => {
+        value = next
+        listeners.forEach(fn => fn(value))
+      },
+      subscribe: fn => {
+        listeners.add(fn)
+        fn(value)
+
+        return () => listeners.delete(fn)
+      }
+    }
+  }
+  const calls = { insert: [], notify: [], registered: [], disposed: [], session: { sessionId: null, storedSessionId: null }, focused: 'rt-1' }
+  let useStateImpl = value => [typeof value === 'function' ? value() : value, () => {}]
+  const hostStub = {
+    state: { focusedSessionId: { get: () => calls.focused } },
+    composer: {
+      insertText: (...args) => {
+        calls.insert.push(args)
+
+        return Promise.resolve(true)
+      }
+    },
+    notify: payload => calls.notify.push(payload)
+  }
+  const tag = (type, props, key) => ({ type, props, key: key ?? null })
+  const ui = {
+    jsx: tag,
+    jsxs: tag,
+    Button: 'Button',
+    Dialog: 'Dialog',
+    DialogContent: 'DialogContent',
+    DialogDescription: 'DialogDescription',
+    DialogHeader: 'DialogHeader',
+    DialogTitle: 'DialogTitle',
+    Input: 'Input',
+    Select: 'Select',
+    SelectContent: 'SelectContent',
+    SelectItem: 'SelectItem',
+    SelectTrigger: 'SelectTrigger',
+    SelectValue: 'SelectValue',
+    Textarea: 'Textarea',
+    Tip: 'Tip'
+  }
+  const styles = []
+  let effectHost = null
+  let effectCursor = 0
+  const useEffectImpl = (fn, deps) => {
+    const host = effectHost
+    const index = effectCursor++
+    const previous = host.effects[index]
+    const changed =
+      !previous ||
+      !deps ||
+      !previous.deps ||
+      deps.length !== previous.deps.length ||
+      deps.some((dep, at) => !Object.is(dep, previous.deps[at]))
+
+    if (!changed) {
+      previous.run = fn
+      return
+    }
+
+    host.effects[index] = {
+      cleanup: previous ? previous.cleanup : null,
+      deps: deps ? [...deps] : null,
+      pending: true,
+      pendingCleanup: Boolean(previous),
+      run: fn
+    }
+  }
+  const documentStub = {
+    head: { appendChild: el => styles.push(el) },
+    getElementById: id => styles.find(el => el.id === id) || null,
+    createElement: () => ({
+      id: '',
+      textContent: '',
+      removed: false,
+      remove() {
+        this.removed = true
+      }
+    })
+  }
+  const api = new Function(
+    'atom', 'useEffect', 'useState', 'jsx', 'jsxs', 'Button', 'Dialog', 'DialogContent', 'DialogDescription',
+    'DialogHeader', 'DialogTitle', 'host', 'Input', 'Select', 'SelectContent', 'SelectItem', 'SelectTrigger',
+    'SelectValue', 'Textarea', 'Tip', 'useComposerSession', 'usePluginI18n', 'useValue', 'document',
+    `${wrapped}\nreturn build();`
+  )(
+    atomStub,
+    useEffectImpl,
+    (...args) => useStateImpl(...args),
+    ui.jsx, ui.jsxs, ui.Button, ui.Dialog, ui.DialogContent, ui.DialogDescription, ui.DialogHeader, ui.DialogTitle,
+    hostStub, ui.Input, ui.Select, ui.SelectContent, ui.SelectItem, ui.SelectTrigger, ui.SelectValue, ui.Textarea,
+    ui.Tip,
+    () => (effectHost ? effectHost.info : calls.session),
+    () => key => key,
+    value => (value && typeof value.get === 'function' ? value.get() : value),
+    documentStub
+  )
+
+  check('module id + pref key are the stable names', api.ID === 'quick-commands' && api.PREF_KEY === 'prefs')
+  check(
+    'default commands carry the four original labels plus more, each with a category and a palette colour',
+    api.PREF_DEFAULTS.commands.length >= 6 &&
+      ['执行', '修复', '增加需求', '定位到'].every(label =>
+        api.PREF_DEFAULTS.commands.some(command => command.label === label)
+      ) &&
+      api.PREF_DEFAULTS.commands.every(
+        command => typeof command.category === 'string' && command.category && api.CHIP_COLOR_KEYS.includes(command.color)
+      ) &&
+      new Set(api.PREF_DEFAULTS.commands.map(command => command.category)).size >= 2
+  )
+
+  // i18n parity: the settings page reads `settings.*`, the dialog reads the rest.
+  const zhPaths = leafPaths(api.MESSAGES.zh).sort()
+  const enPaths = leafPaths(api.MESSAGES.en).sort()
+  const requiredCopy = [
+    'menuLabel',
+    'dialogTitle',
+    'dialogDesc',
+    'empty',
+    'insertFailed',
+    'settings.intro',
+    'settings.labelPlaceholder',
+    'settings.promptPlaceholder',
+    'settings.categoryPlaceholder',
+    'settings.add',
+    'settings.edit',
+    'settings.done',
+    'settings.untitled',
+    'settings.remove',
+    'settings.limit',
+    'settings.droppedHint',
+    ...api.CHIP_COLOR_KEYS.map(key => `settings.colors.${key}`),
+    'button.save',
+    'button.reset',
+    'toast.saved'
+  ]
+  const missingCopy = requiredCopy.filter(key => !hasCopy(api.MESSAGES.zh, key) || !hasCopy(api.MESSAGES.en, key))
+  check(
+    'commands copy carries the same leaf keys in zh and en and every consumed key resolves',
+    JSON.stringify(zhPaths) === JSON.stringify(enPaths) && missingCopy.length === 0,
+    missingCopy.join(', ')
+  )
+  check('provider fallback label stays Chinese copy', api.FALLBACK_STRINGS.menuLabel === '快捷指令')
+
+  // Preference coercion: a hand-edited record must not poison the panel.
+  const defaults = api.PREF_DEFAULTS.commands.map(command => ({ ...command }))
+  check(
+    'a missing / garbage record yields the defaults',
+    JSON.stringify(api.readPrefsFrom(null).commands) === JSON.stringify(defaults) &&
+      JSON.stringify(api.readPrefsFrom({ commands: 'x' }).commands) === JSON.stringify(defaults) &&
+      JSON.stringify(api.readPrefsFrom({}).commands) === JSON.stringify(defaults)
+  )
+  check(
+    'an EMPTY command list is a real value, not a fallback to defaults',
+    Array.isArray(api.readPrefsFrom({ commands: [] }).commands) && api.readPrefsFrom({ commands: [] }).commands.length === 0
+  )
+  check(
+    'invalid rows are dropped, valid ones trimmed, unknown colours fall back to neutral',
+    JSON.stringify(
+      api.readPrefsFrom({
+        commands: [
+          { label: ' A ', prompt: ' P ', category: ' 分组 ', color: 'blue' },
+          { label: '', prompt: 'x' },
+          'junk',
+          { label: 'B', prompt: '' },
+          { label: 'C', prompt: 'Q', extra: 1, color: 'neon' }
+        ]
+      }).commands
+    ) ===
+      JSON.stringify([
+        { label: 'A', prompt: 'P', category: '分组', color: 'blue' },
+        { label: 'C', prompt: 'Q', category: '', color: 'neutral' }
+      ])
+  )
+  const many = Array.from({ length: api.MAX_COMMANDS + 15 }, (_, index) => ({ label: `L${index}`, prompt: 'P' }))
+  check('the list is capped at MAX_COMMANDS', api.readPrefsFrom({ commands: many }).commands.length === api.MAX_COMMANDS)
+  const longRow = api.normalizeCommand({ label: 'x'.repeat(api.LABEL_MAX + 10), prompt: 'y'.repeat(api.PROMPT_MAX + 10) })
+  check(
+    'label and prompt are clamped to their maximum length',
+    longRow.label.length === api.LABEL_MAX && longRow.prompt.length === api.PROMPT_MAX
+  )
+  const longCategory = api.normalizeCommand({ label: 'X', prompt: 'Y', category: 'c'.repeat(api.CATEGORY_MAX + 5) })
+  check('category is clamped to its maximum length', longCategory.category.length === api.CATEGORY_MAX)
+
+  // Grouping + tint contract.
+  check(
+    'groupCommands keeps first-seen category order and puts uncategorised commands last',
+    JSON.stringify(
+      api
+        .groupCommands([
+          { label: 'a', category: '' },
+          { label: 'b', category: '乙' },
+          { label: 'c', category: '甲' },
+          { label: 'd', category: '乙' }
+        ])
+        .map(group => `${group.category}:${group.items.map(item => item.label).join('')}`)
+    ) === JSON.stringify(['乙:bd', '甲:c', ':a'])
+  )
+  check(
+    'chip tint vars come from the palette and the stylesheet consumes them',
+    api.chipStyle('green')['--veneer-qc-bg'].includes('color-mix') &&
+      api.chipStyle('green')['--veneer-qc-fg'].includes('var(--ui-text-primary)') &&
+      api.chipStyle('nope')['--veneer-qc-bg'] === api.CHIP_COLORS.neutral.bg &&
+      api.CSS.includes('[data-veneer-qc-chip] {') &&
+      api.CSS.includes('[data-veneer-qc-chip]:hover') &&
+      api.CSS.includes('var(--veneer-qc-bg)') &&
+      api.CSS.includes('var(--veneer-qc-hover)') &&
+      !api.CSS.includes('!important')
+  )
+
+  // Register contract: two contributions, storage namespaced, locale re-register, teardown.
+  const storageData = {}
+  const pluginDisposers = []
+  let localeListener = null
+  let localeOff = false
+  const ctx = {
+    storage: {
+      get: (key, fallback) => (key in storageData ? storageData[key] : fallback),
+      set: (key, value) => {
+        storageData[key] = value
+      },
+      remove: key => {
+        delete storageData[key]
+      }
+    },
+    i18n: {
+      t: key => `T(${key})`,
+      onLocaleChange: listener => {
+        localeListener = listener
+
+        return () => {
+          localeOff = true
+        }
+      }
+    },
+    register: contribution => {
+      calls.registered.push(contribution)
+
+      return () => calls.disposed.push(contribution.id)
+    },
+    onDispose: fn => pluginDisposers.push(fn)
+  }
+
+  api.plugin.register(ctx)
+
+  check(
+    'register injects the chip stylesheet into a stable <style id>',
+    styles.length === 1 && styles[0].id === api.STYLE_ID && styles[0].textContent === api.CSS
+  )
+
+  const provider = calls.registered.find(contribution => contribution.area === 'composer.attachments')
+  const hostContribution = calls.registered.find(contribution => contribution.area === 'composer.top')
+  check(
+    'register adds the "+" menu row and the panel host',
+    Boolean(provider && hostContribution && calls.registered.length === 2),
+    JSON.stringify(calls.registered.map(contribution => contribution.area))
+  )
+  if (!provider || !hostContribution) {
+    return
+  }
+  check(
+    'the row carries the localized label, a codicon and a click handler',
+    provider.data.label === 'T(commands.menuLabel)' && provider.data.icon === 'zap' && typeof provider.data.run === 'function'
+  )
+  check('the host renders a component from the composer.top seam', typeof hostContribution.render === 'function')
+
+  // Panel flow: row click → panel opens as one hover-tipped chip per command →
+  // the chip shows only the label, the prompt is its Tip label → picking inserts.
+  const findAll = (node, test, out = []) => {
+    if (!node || typeof node !== 'object') {
+      return out
+    }
+
+    if (Array.isArray(node)) {
+      node.forEach(child => findAll(child, test, out))
+
+      return out
+    }
+
+    if (test(node)) {
+      out.push(node)
+    }
+
+    findAll(node.props?.children, test, out)
+
+    return out
+  }
+  const findChips = node => findAll(node, item => item.type === 'Button' && item.props?.variant === 'chip')
+  const findTips = node => findAll(node, item => item.type === 'Tip')
+
+  // Simulated composer hosts: each render reads its own session info and runs
+  // its effects on commit; unmount runs their cleanups.
+  const makeHost = info => ({ effects: [], info })
+  const renderHost = host => {
+    effectHost = host
+    effectCursor = 0
+
+    try {
+      return api.QuickCommandsPanel()
+    } finally {
+      effectHost = null
+    }
+  }
+  const flushHost = host => {
+    for (const slot of host.effects) {
+      if (!slot) {
+        continue
+      }
+
+      if (slot.pendingCleanup) {
+        slot.pendingCleanup = false
+
+        if (typeof slot.cleanup === 'function') {
+          slot.cleanup()
+        }
+
+        slot.cleanup = null
+      }
+
+      if (slot.pending) {
+        slot.pending = false
+        const result = slot.run()
+        slot.cleanup = typeof result === 'function' ? result : null
+      }
+    }
+  }
+  const unmountHost = host => {
+    for (const slot of host.effects) {
+      if (slot && typeof slot.cleanup === 'function') {
+        const cleanup = slot.cleanup
+        slot.cleanup = null
+        cleanup()
+      }
+    }
+  }
+  const openedFor = host => {
+    renderHost(host)
+    flushHost(host)
+
+    return renderHost(host)
+  }
+
+  const hostA = makeHost({ sessionId: 'rt-1', storedSessionId: 'st-1' })
+  calls.focused = 'rt-1'
+  check('closed panel renders nothing', renderHost(hostA) === null)
+
+  // Distinct label/prompt so the chip text and the tooltip text can be told apart.
+  api.savePrefs({
+    commands: [
+      { label: '运行它', prompt: '请执行这个方案', category: '推进', color: 'green' },
+      { label: '查一下', prompt: '定位到出问题的位置', category: '排查', color: 'amber' },
+      { label: '随手', prompt: '随便说两句' }
+    ]
+  })
+  provider.data.run()
+  const opened = openedFor(hostA)
+  check('clicking the row opens the panel with one chip per command', Boolean(opened) && findChips(opened).length === 3)
+
+  const chips = findChips(opened)
+  const tips = findTips(opened)
+  check(
+    'chips show only the label; each prompt is its hover tooltip (Tip label) instead of inline text',
+    chips.length === 3 &&
+      tips.length === 3 &&
+      chips.map(chip => chip.props.children).join(',') === '运行它,查一下,随手' &&
+      tips.every((tip, index) => tip.props.children === chips[index]) &&
+      tips.map(tip => tip.props.label?.props?.children).join(',') === '请执行这个方案,定位到出问题的位置,随便说两句' &&
+      tips.every(tip => tip.props.boundary === 'viewport') &&
+      !JSON.stringify(chips).includes('请执行这个方案')
+  )
+  check(
+    'chips are the larger sm size, tagged for the stylesheet and tinted from their palette colour',
+    chips.every(chip => chip.type === 'Button' && chip.props.size === 'sm' && chip.props.variant === 'chip') &&
+      chips.every(chip => chip.props['data-veneer-qc-chip'] === '') &&
+      chips[0].props.style['--veneer-qc-bg'] === api.CHIP_COLORS.green.bg &&
+      chips[1].props.style['--veneer-qc-bg'] === api.CHIP_COLORS.amber.bg &&
+      chips[2].props.style['--veneer-qc-bg'] === api.CHIP_COLORS.neutral.bg
+  )
+  const headings = findAll(
+    opened,
+    item => item.type === 'div' && (item.props?.children === '推进' || item.props?.children === '排查')
+  )
+  check(
+    'category headings group the chips; uncategorised commands render without a heading',
+    headings.map(heading => heading.props.children).join(',') === '推进,排查' &&
+      chips.map(chip => chip.props.children).join(',') === '运行它,查一下,随手'
+  )
+
+  const buttons = chips
+  if (buttons.length > 0) {
+    buttons[0].props.onClick()
+  }
+  check(
+    'picking a command appends its prompt to the composer that opened it (block mode)',
+    calls.insert.length === 1 &&
+      calls.insert[0][0] === 'rt-1' &&
+      calls.insert[0][1] === '请执行这个方案' &&
+      calls.insert[0][2]?.mode === 'block' &&
+      calls.notify.length === 0
+  )
+  check('the panel closes after a command is picked', renderHost(hostA) === null)
+
+  // Ownership: one matching host claims the panel; another composer (or even a
+  // second pane showing the same session) cannot also render the dialog.
+  provider.data.run()
+  check('the panel reopens in the composer whose session matches', Boolean(openedFor(hostA)))
+  const hostTile = makeHost({ sessionId: 'rt-1', storedSessionId: 'st-1' })
+  const tileView = renderHost(hostTile)
+  flushHost(hostTile)
+  check(
+    'two hosts showing the same session render one dialog, not two',
+    Boolean(renderHost(hostA)) && tileView === null && renderHost(hostTile) === null
+  )
+  unmountHost(hostTile)
+  check('unmounting a non-owning host leaves the dialog open', Boolean(renderHost(hostA)))
+
+  const hostOther = makeHost({ sessionId: 'rt-9', storedSessionId: 'st-9' })
+  renderHost(hostOther)
+  flushHost(hostOther)
+  unmountHost(hostOther)
+  check(
+    'an unrelated composer mounting and unmounting leaves the open dialog alone',
+    Boolean(renderHost(hostA))
+  )
+
+  // Switching the owning composer's target closes the panel it owned.
+  const oldOwnerInfo = hostA.info
+  hostA.info = { sessionId: 'rt-4', storedSessionId: 'st-4' }
+  renderHost(hostA)
+  flushHost(hostA)
+  const staleOwner = makeHost(oldOwnerInfo)
+  check(
+    'changing the owning composer target closes the panel',
+    renderHost(hostA) === null && renderHost(staleOwner) === null
+  )
+
+  // A fresh draft (no session id) is addressed as 'new', never the active
+  // composer, and draft hosts are elected the same way.
+  calls.focused = null
+  const draftA = makeHost({ sessionId: null, storedSessionId: null })
+  const draftB = makeHost({ sessionId: null, storedSessionId: null })
+  provider.data.run()
+  const draftOpened = openedFor(draftA)
+  check(
+    'a fresh draft opens its panel on the claiming host only',
+    Boolean(draftOpened) && renderHost(draftB) === null
+  )
+  const insertCount = calls.insert.length
+  const draftChips = findChips(draftOpened)
+  check('a fresh draft panel renders one chip per command', draftChips.length === 3)
+  if (draftChips.length > 0) {
+    draftChips[0].props.onClick()
+  }
+  check(
+    'a fresh draft inserts through the "new" address in block mode',
+    calls.insert.length === insertCount + 1 &&
+      calls.insert[calls.insert.length - 1][0] === 'new' &&
+      calls.insert[calls.insert.length - 1][2]?.mode === 'block' &&
+      calls.notify.length === 0
+  )
+
+  provider.data.run()
+  check('a fresh draft reopens on its host', Boolean(openedFor(draftA)))
+  unmountHost(draftA)
+  check('unmounting the owning host closes its panel', renderHost(draftA) === null)
+
+  // Save through the settings record path writes under the namespaced key.
+  const saved = api.savePrefs({ commands: [{ label: ' 执行 ', prompt: ' 按方案执行 ' }] })
+  check(
+    'savePrefs writes normalized commands into the namespaced prefs record',
+    JSON.stringify(storageData.prefs) ===
+      JSON.stringify({ commands: [{ label: '执行', prompt: '按方案执行', category: '', color: 'neutral' }] }) &&
+      JSON.stringify(saved) === JSON.stringify(storageData.prefs)
+  )
+  check('savePrefs({}) keeps the stored commands instead of wiping them', api.savePrefs({}).commands.length === 1)
+
+  // Locale flip re-registers the row (its label is read at registration).
+  const before = calls.registered.length
+  if (typeof localeListener === 'function') {
+    localeListener()
+  }
+  check(
+    'a locale change re-registers the row through a fresh registration',
+    typeof localeListener === 'function' && calls.registered.length === before + 1
+  )
+  check(
+    'the row is a plugin contribution with a stable id',
+    provider.id === 'quick-commands' && hostContribution.id === 'quick-commands-panel'
+  )
+
+  provider.data.run()
+  check('the panel is open before disposal', Boolean(openedFor(draftA)))
+
+  for (const dispose of pluginDisposers) {
+    dispose()
+  }
+  check(
+    'dispose tears down both contributions, the locale listener, the stylesheet and the open panel',
+    calls.disposed.includes('quick-commands') &&
+      calls.disposed.includes('quick-commands-panel') &&
+      localeOff &&
+      styles[0].removed
+  )
+  check('dispose closes an open panel', renderHost(draftA) === null)
+
+  // Settings page: rows start collapsed, 编辑 expands that row, 完成 collapses it.
+  let settingsCells = []
+  let settingsCursor = 0
+  useStateImpl = initial => {
+    const cell = settingsCursor++
+    if (!(cell in settingsCells)) {
+      settingsCells[cell] = typeof initial === 'function' ? initial() : initial
+    }
+
+    return [
+      settingsCells[cell],
+      next => {
+        settingsCells[cell] = typeof next === 'function' ? next(settingsCells[cell]) : next
+      }
+    ]
+  }
+  const renderSettings = () => {
+    settingsCursor = 0
+
+    return api.SettingsPage()
+  }
+  const settingsButton = (tree, text) => findAll(tree, item => item.type === 'Button' && item.props?.children === text)
+
+  api.savePrefs({
+    commands: [
+      { label: '甲', prompt: '提示 A', category: '推进', color: 'green' },
+      { label: '乙', prompt: '提示 B', category: '排查', color: 'red' }
+    ]
+  })
+  settingsCells = []
+  let settingsTree = renderSettings()
+  check(
+    'settings rows start collapsed to a single line with an edit button each',
+    settingsButton(settingsTree, 'commands.settings.edit').length === 2 &&
+      findAll(settingsTree, item => item.type === 'Textarea').length === 0 &&
+      findAll(settingsTree, item => item.type === 'Input').length === 0
+  )
+  settingsButton(settingsTree, 'commands.settings.edit')[0].props.onClick()
+  settingsTree = renderSettings()
+  check(
+    'clicking 编辑 expands only that row into the full editor',
+    findAll(settingsTree, item => item.type === 'Textarea').length === 1 &&
+      findAll(settingsTree, item => item.type === 'Input').length === 2 &&
+      findAll(settingsTree, item => item.type === 'Input')[0].props.value === '甲' &&
+      settingsButton(settingsTree, 'commands.settings.done').length === 1 &&
+      settingsButton(settingsTree, 'commands.settings.edit').length === 1
+  )
+  settingsButton(settingsTree, 'commands.settings.done')[0].props.onClick()
+  settingsTree = renderSettings()
+  check(
+    'clicking 完成 collapses that row again',
+    findAll(settingsTree, item => item.type === 'Textarea').length === 0 &&
+      settingsButton(settingsTree, 'commands.settings.edit').length === 2
+  )
+  settingsButton(settingsTree, 'commands.settings.add')[0].props.onClick()
+  settingsTree = renderSettings()
+  check(
+    'adding a command appends a blank row opened for editing',
+    findAll(settingsTree, item => item.type === 'Textarea').length === 1 &&
+      findAll(settingsTree, item => item.type === 'Input')[0].props.value === '' &&
+      settingsButton(settingsTree, 'commands.settings.edit').length === 2
+  )
+}
+
 // ── 2f-tabs. veneer tabs module: close-other-chat-tabs strip button ──────────
 function tabsChecks() {
   console.log('\n[logic] veneer · tabs module (close-other-chat-tabs strip button)')
 
   const source = fs.readFileSync(path.join(REPO, 'veneer', 'desktop', 'plugin.js'), 'utf8')
   const at = source.indexOf('// ── module: tabs')
-  const mod = at === -1 ? '' : source.slice(at)
+  const nextAt = source.indexOf('\n// ── module: ', at + 1)
+  const mod = at === -1 ? '' : source.slice(at, nextAt === -1 ? undefined : nextAt)
 
   check('tabs module present in the generated bundle', at !== -1 && mod.includes('function createTabsModule() {'))
   if (at === -1 || !mod.includes('function createTabsModule() {')) {
@@ -7820,8 +8429,8 @@ function newchatChecks() {
 
   const source = fs.readFileSync(path.join(REPO, 'veneer', 'desktop', 'plugin.js'), 'utf8')
   const at = source.indexOf('// ── module: newchat')
-  const end = source.indexOf('// ── module: tabs', at)
-  const mod = at === -1 || end === -1 ? '' : source.slice(at, end)
+  const end = source.indexOf('\n// ── module: ', at + 1)
+  const mod = at !== -1 && end !== -1 ? source.slice(at, end) : ''
 
   check('newchat module present in the generated bundle', at !== -1 && mod.includes('function createNewChatModule() {'))
   if (at === -1 || end === -1 || !mod.includes('function createNewChatModule() {')) {
@@ -10039,6 +10648,10 @@ if (targets.includes('veneer')) {
 
 if (targets.includes('veneer')) {
   veneerChecks()
+}
+
+if (targets.includes('veneer')) {
+  quickCommandsChecks()
 }
 
 if (targets.includes('veneer')) {
