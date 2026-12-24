@@ -354,6 +354,18 @@ const MESSAGES = {
       open: '打开 Git 面板',
       offscreen: '请更新桌面端后从状态栏打开面板'
     },
+    remote: {
+      menu: '切换本分支远端（推送与拉取都改）',
+      none: '无远端',
+      loading: '读取远端…',
+      empty: '未配置远端',
+      push: '推送',
+      pull: '拉取上游',
+      mismatch: '推送和拉取不是同一个远端',
+      switched: (name) => `本分支远端已切到 ${name}`,
+      switchFailed: (why) => `切远端失败：${why}`,
+      branchOnly: '切换远程分支（只切分支，不改远端）'
+    },
     branch: {
       menu: '切换分支',
       none: '未读取分支',
@@ -514,6 +526,18 @@ const MESSAGES = {
       label: 'Git',
       open: 'Open the Git pane',
       offscreen: 'Update the desktop app to open the pane from the status bar'
+    },
+    remote: {
+      menu: 'Switch the branch remote (push and pull together)',
+      none: 'No remote',
+      loading: 'Reading remotes…',
+      empty: 'No remote configured',
+      push: 'push',
+      pull: 'upstream',
+      mismatch: 'push and pull use different remotes',
+      switched: (name) => `Branch remote set to ${name}`,
+      switchFailed: (why) => `Remote switch failed: ${why}`,
+      branchOnly: 'Switch remote branch (branch only, remote unchanged)'
     },
     branch: {
       menu: 'Switch branch',
@@ -1739,7 +1763,7 @@ function RemoteBranchMenu({ repo, cwd, upstream, disabled, onSwitched }) {
         children: jsxs('button', {
           type: 'button',
           disabled: busy || !repo,
-          title: t('branch.remote.menu'),
+          title: t('remote.branchOnly'),
           'data-gitops': 'remote-branch-menu',
           className: 'flex w-full shrink-0 items-center gap-1 rounded border px-1.5 py-1 text-left text-xs'
             + ' hover:bg-(--ui-row-hover-background) disabled:opacity-40',
@@ -1798,6 +1822,156 @@ function RemoteBranchMenu({ repo, cwd, upstream, disabled, onSwitched }) {
                   className: 'px-2.5 pb-2 text-xs',
                   style: MUTED,
                   children: loading ? t('branch.remote.loading') : t('branch.remote.empty')
+                })
+        ]
+      })
+    ]
+  })
+}
+
+// The branch's remote — ONE choice, and it writes git's own config: branch.<name>.pushRemote
+// plus the upstream (<remote>/<branch>), so push and pull both go there and the pane, the CLI
+// and TortoiseGit agree. Quotes the remote a push resolves to (or 「无远端」); a row carries a
+// tag when push and pull disagree — the pushDefault-vs-upstream shape that made a push land
+// somewhere the pane never named. Read on repo change and again on open, never by a timer:
+// one switch in flight, newest load wins, a dead pane stays mute.
+function RemoteMenu({ repo, cwd, disabled, onChanged }) {
+  const t = usePluginI18n(ID)
+  const [open, setOpen] = useState(false)
+  const [listing, setListing] = useState(null)
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState('')
+  const [switching, setSwitching] = useState(false)
+  const seq = useRef(0)
+  const alive = useRef(true)
+  const busy = Boolean(disabled) || switching
+
+  const load = useCallback(async () => {
+    if (!repo) return
+    const mine = ++seq.current
+    setLoading(true)
+    setError('')
+    try {
+      const data = await api(`/remotes?repo=${enc(repo)}&cwd=${enc(cwd || repo)}`)
+      if (!alive.current || mine !== seq.current) return
+      setListing(data)
+    } catch (err) {
+      if (!alive.current || mine !== seq.current) return
+      setError(err.message)
+    } finally {
+      if (alive.current && mine === seq.current) setLoading(false)
+    }
+  }, [repo, cwd])
+
+  // The newest load: a pick's POST can resolve after the repo changed, and calling the
+  // closure that pick captured would fetch the OLD repo under a fresh seq token, letting
+  // its answer overwrite the new repo's listing.
+  const loadRef = useRef(load)
+  useEffect(() => { loadRef.current = load }, [load])
+
+  useEffect(() => {
+    alive.current = true
+    if (repo) {
+      setListing(null)
+      void load()
+    } else {
+      // Bump the token too: a response that belonged to the previous repo must not land here.
+      seq.current += 1
+      setListing(null)
+      setError('')
+      setLoading(false)
+    }
+    return () => { alive.current = false }
+  }, [repo, cwd, load])
+
+  const pick = useCallback(async (name) => {
+    if (!repo || !name || busy) return
+    setSwitching(true)
+    try {
+      const data = await api('/remote', { repo, remote: name, cwd: cwd || repo })
+      if (!alive.current) return
+      setOpen(false)
+      host.notify({ kind: 'success', message: t('remote.switched', data.remote) })
+      onChanged(data)
+      void loadRef.current()
+    } catch (err) {
+      if (!alive.current) return
+      host.notify({ kind: 'error', message: t('remote.switchFailed', err.message) })
+    } finally {
+      if (alive.current) setSwitching(false)
+    }
+  }, [repo, cwd, busy, t, onChanged])
+
+  const active = (listing && listing.active) || { push: '', pull: '' }
+  const rows = listing ? listing.remotes : []
+  const label = active.push || active.pull
+  const mismatch = Boolean(active.push && active.pull && active.push !== active.pull)
+  const isCurrent = (row) => active.push === row.name && active.pull === row.name
+
+  return jsxs(DropdownMenu, {
+    open,
+    onOpenChange: (next) => {
+      if (next && (busy || !repo)) return
+      setOpen(next)
+      if (next) void load()
+    },
+    children: [
+      jsx(DropdownMenuTrigger, {
+        asChild: true,
+        children: jsxs('button', {
+          type: 'button',
+          disabled: busy || !repo,
+          title: t('remote.menu'),
+          'data-gitops': 'remote-menu',
+          className: 'flex w-full shrink-0 items-center gap-1 rounded border px-1.5 py-1 text-left text-xs'
+            + ' hover:bg-(--ui-row-hover-background) disabled:opacity-40',
+          style: { ...STROKE, color: 'var(--ui-text-primary)' },
+          children: [
+            jsx(Codicon, { name: 'remote', size: '0.8rem' }),
+            jsx('span', { className: 'min-w-0 flex-1 truncate',
+              children: loading ? t('remote.loading') : (label || t('remote.none')) }),
+            jsx(Codicon, { name: 'chevron-down', size: '0.7rem' })
+          ]
+        })
+      }),
+      jsx(DropdownMenuContent, {
+        align: 'start',
+        className: 'w-64 p-0',
+        children: [
+          jsxs('div', {
+            className: 'flex items-center gap-2 px-2.5 py-1.5 text-[0.625rem] uppercase tracking-wide',
+            style: MUTED,
+            children: [
+              jsx('span', { className: 'flex-1 truncate',
+                children: repo ? repo.replace(/\\/g, '/').split('/').filter(Boolean).pop() : t('chip.label') }),
+              jsx('span', {
+                className: 'truncate normal-case tracking-normal',
+                children: loading ? t('remote.loading')
+                  : error ? t('branch.failed') : mismatch ? t('remote.mismatch') : ''
+              })
+            ]
+          }),
+          error
+            ? jsx('div', { className: 'px-2.5 pb-2 text-xs break-words', style: MUTED, children: error })
+            : rows.length
+              ? jsx('div', { className: 'max-h-72 overflow-auto pb-1', children: rows.map((row) => jsxs(DropdownMenuItem, {
+                  onSelect: () => { if (!isCurrent(row) && !busy) void pick(row.name) },
+                  disabled: busy || isCurrent(row),
+                  'data-gitops': 'remote-row',
+                  children: [
+                    jsx(Codicon, { name: active.push === row.name ? 'check' : 'cloud', size: '0.75rem' }),
+                    jsx('span', { className: 'flex-1 truncate', children: row.name }),
+                    mismatch && (row.push || row.pull)
+                      ? jsx('span', { className: 'shrink-0 text-[0.625rem]', style: MUTED,
+                          children: row.push ? t('remote.push') : t('remote.pull') })
+                      : null
+                  ]
+                }, row.name))
+              })
+              : jsx('div', {
+                  className: 'px-2.5 pb-2 text-xs',
+                  style: MUTED,
+                  children: loading ? t('remote.loading') : t('remote.empty')
                 })
         ]
       })
@@ -2759,6 +2933,21 @@ function GitPane() {
           void refresh(repo, base)
         }
       }, repo),
+      // The branch's remote, directly above the branch switchers: one pick writes git's own
+      // config (pushRemote + upstream), so push and pull can never target different remotes
+      // afterwards. Same refresh chain as a switch — the upstream itself moved.
+      jsx(RemoteMenu, {
+        repo: repoReady ? repo : '',
+        cwd: base,
+        disabled: Boolean(busy) || Boolean(pending),
+        onChanged: () => {
+          if (!repo) return
+          invalidateFiles(repo)
+          refreshedAt.current = Date.now()
+          pokeCodingBar()
+          void refresh(repo, base)
+        }
+      }, `${repo}:remote-pick`),
       // Remote-branch switcher, directly under the local one: quotes the current branch's
       // upstream (or 「无上游」) and opens the repo's remote-tracking branches. A switch may
       // create a local tracking branch, so the file index is dropped and the status re-read
@@ -3070,7 +3259,7 @@ function SettingsPage() {
 export default {
   id: ID,
   name: 'Git Ops',
-  description: 'Right-side Git pane with ten agent tools: status, diff, log, commit, push, pull, discard, conflicted-operation finish, branch switching and browser-open suffixes — Settings ▸ Plugins ▸ Git Ops.',
+  description: 'Right-side Git pane with ten agent tools: status, diff, log, commit, push, pull, discard, operation finish, branch switching, a remote picker and browser-open suffixes — Settings ▸ Plugins ▸ Git Ops.',
   register(ctx) {
 
     rest = ctx.rest

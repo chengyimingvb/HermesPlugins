@@ -1166,7 +1166,7 @@ class GitOpsTests(unittest.TestCase):
             pulled = gitops.pull(".", str(consumer))
         commands = [entry["cmd"] for entry in log]
         self.assertTrue(commands, "pull 必须留下调用记录")
-        self.assertIn("git fetch --prune --tags origin", commands)
+        self.assertIn("git fetch --prune --tags -- origin", commands)
         self.assertTrue(any(c.startswith("git submodule sync") for c in commands), commands)
         self.assertTrue(any(c.startswith("git submodule update --init") for c in commands),
                         commands)
@@ -1205,7 +1205,7 @@ class GitOpsTests(unittest.TestCase):
             with self.assertRaises(gitops.GitOpsError) as ctx:
                 gitops.pull(".", str(consumer))
         self.assertIn("diverged", str(ctx.exception))
-        self.assertTrue(any(entry.get("cmd") == "git fetch --prune --tags origin"
+        self.assertTrue(any(entry.get("cmd") == "git fetch --prune --tags -- origin"
                             for entry in log), log)
 
     def test_trace_ring_keeps_the_newest_calls_and_counts_the_dropped_ones(self):
@@ -1619,6 +1619,247 @@ class GitOpsTests(unittest.TestCase):
         run("config", "--unset", "remote.pushDefault", cwd=solo, env=self.fx.env)
         run("config", "branch.main.remote", "mirror", cwd=solo, env=self.fx.env)
         self.assertEqual(gitops._remote_for(str(solo), "main"), "mirror")
+
+    def _remote_fixture(self, name):
+        """Two remotes on one branch: github = upstream, origin = remote.pushDefault.
+
+        That is the shape that made a push land on one remote while the pane quoted the other.
+        """
+        repo = self.fx.root / name
+        repo.mkdir()
+        run("init", "-b", "main", str(repo), env=self.fx.env)
+        github = self.fx._bare(f"{name}-github.git")
+        origin = self.fx._bare(f"{name}-origin.git")
+        run("remote", "add", "github", str(github), cwd=repo, env=self.fx.env)
+        run("remote", "add", "origin", str(origin), cwd=repo, env=self.fx.env)
+        (repo / "a.txt").write_text("a\n", encoding="utf-8")
+        run("add", "a.txt", cwd=repo, env=self.fx.env)
+        run("commit", "-m", "feat: seed", cwd=repo, env=self.fx.env)
+        run("push", "-u", "github", "main", cwd=repo, env=self.fx.env)
+        run("push", "origin", "main", cwd=repo, env=self.fx.env)
+        run("config", "remote.pushDefault", "origin", cwd=repo, env=self.fx.env)
+        return repo
+
+    def test_remotes_names_the_push_and_pull_remotes_in_two_git_calls(self):
+        """远端下拉的数据：配置读一次 + git remote 一次；push 与 pull 各自解析到哪个远端。"""
+        repo = self._remote_fixture("remotes-probe")
+        calls = []
+        real = gitops._run
+
+        def spy(args, cwd=None, timeout=60):
+            calls.append(args[0])
+            return real(args, cwd, timeout)
+
+        gitops._run = spy
+        try:
+            listing = gitops.remotes(".", str(repo))
+        finally:
+            gitops._run = real
+        self.assertEqual(calls, ["config", "remote"], calls)
+        self.assertEqual(listing["branch"], "main")
+        self.assertEqual(sorted(r["name"] for r in listing["remotes"]), ["github", "origin"])
+        self.assertEqual(listing["active"], {"push": "origin", "pull": "github"})
+        rows = {r["name"]: r for r in listing["remotes"]}
+        self.assertTrue(rows["origin"]["push"])
+        self.assertFalse(rows["origin"]["pull"])
+        self.assertTrue(rows["github"]["pull"])
+        self.assertFalse(rows["github"]["push"])
+        self.assertTrue(rows["github"]["url"].endswith("remotes-probe-github.git"), rows["github"])
+
+    def test_set_remote_unifies_push_and_pull_then_push_verifies(self):
+        """选一次远端：pushRemote 与 upstream 同时改；之后推送就落在该远端且 verified 为真。"""
+        repo = self._remote_fixture("set-remote-probe")
+        out = gitops.set_remote(".", "origin", str(repo))
+        self.assertEqual(out["remote"], "origin")
+        self.assertEqual(out["upstream"], "origin/main")
+        self.assertEqual(out["push_remote"], "origin")
+        self.assertEqual(run("config", "branch.main.pushRemote", cwd=repo,
+                             env=self.fx.env).stdout.strip(), "origin")
+        self.assertEqual(run("rev-parse", "--abbrev-ref", "@{u}", cwd=repo,
+                             env=self.fx.env).stdout.strip(), "origin/main")
+        self.assertEqual(gitops.remotes(".", str(repo))["active"],
+                         {"push": "origin", "pull": "origin"})
+        self.fx.write(repo, "b.txt", "b\n")
+        gitops.commit(".", ["b.txt"], "feat: 增加 b 文件", str(repo))
+        pushed = gitops.push(".", str(repo))
+        self.assertEqual(pushed["remote"], "origin")
+        self.assertTrue(pushed["verified"], pushed)
+        self.assertEqual(pushed["ahead_after"], 0)
+
+    def test_push_explicit_remote_lands_there_and_verifies_against_that_remote(self):
+        """显式 remote：提交落在该远端并对着它校验；默认梯子选到 pushDefault 时同样如实校验。"""
+        repo = self._remote_fixture("push-explicit-probe")
+        self.fx.write(repo, "c.txt", "c\n")
+        gitops.commit(".", ["c.txt"], "feat: 增加 c 文件", str(repo))
+        head = run("rev-parse", "HEAD", cwd=repo, env=self.fx.env).stdout.strip()
+        pushed = gitops.push(".", str(repo), "github")
+        self.assertEqual(pushed["remote"], "github")
+        self.assertTrue(pushed["verified"], pushed)
+        self.assertEqual(pushed["ahead_after"], 0)
+        self.assertEqual(run("rev-parse", "refs/remotes/github/main", cwd=repo,
+                             env=self.fx.env).stdout.strip(), head)
+        # 不传 remote：梯子给出 pushDefault=origin，显式推它并按 origin/main 校验（upstream 仍是 github）
+        again = gitops.push(".", str(repo))
+        self.assertEqual(again["remote"], "origin")
+        self.assertTrue(again["verified"], again)
+        self.assertEqual(again["upstream"], "github/main")
+        self.assertEqual(run("rev-parse", "refs/remotes/origin/main", cwd=repo,
+                             env=self.fx.env).stdout.strip(), head)
+        with self.assertRaises(gitops.GitOpsError) as ctx:
+            gitops.push(".", str(repo), "nowhere")
+        self.assertIn("no remote named", str(ctx.exception))
+
+    def test_set_remote_refuses_before_writing_anything(self):
+        """未知远端 / 该远端还没有同名分支：都在第一次写之前拒绝，配置原样不动。"""
+        repo = self._remote_fixture("set-remote-refuse")
+        with self.assertRaises(gitops.GitOpsError) as ctx:
+            gitops.set_remote(".", "nowhere", str(repo))
+        self.assertIn("no remote named", str(ctx.exception))
+        empty = self.fx._bare("set-remote-empty.git")
+        run("remote", "add", "empty", str(empty), cwd=repo, env=self.fx.env)
+        with self.assertRaises(gitops.GitOpsError) as ctx2:
+            gitops.set_remote(".", "empty", str(repo))
+        self.assertIn("has no branch", str(ctx2.exception))
+        self.assertNotEqual(run("config", "--get", "branch.main.pushRemote", cwd=repo,
+                                env=self.fx.env, check=False).returncode, 0)
+        self.assertEqual(run("rev-parse", "--abbrev-ref", "@{u}", cwd=repo,
+                             env=self.fx.env).stdout.strip(), "github/main")
+        self.assertEqual(gitops.remotes(".", str(repo))["active"],
+                         {"push": "origin", "pull": "github"})
+
+    def test_pull_with_an_explicit_remote_ffs_that_remote_and_keeps_the_upstream(self):
+        """显式 remote 拉取：fetch 该远端并按 <remote>/<branch> 快进，upstream 配置不动。"""
+        repo = self._remote_fixture("pull-remote-probe")
+        other = self.fx.root / "pull-other-probe"
+        run("clone", str(self.fx.root / "pull-remote-probe-origin.git"), str(other), env=self.fx.env)
+        (other / "d.txt").write_text("d\n", encoding="utf-8")
+        run("add", "d.txt", cwd=other, env=self.fx.env)
+        run("commit", "-m", "feat: origin 上的新提交", cwd=other, env=self.fx.env)
+        run("push", "origin", "main", cwd=other, env=self.fx.env)
+        pulled = gitops.pull(".", str(repo), "ff", False, "origin")
+        self.assertEqual(pulled["pulled"], 1, pulled)
+        self.assertEqual(pulled["remote"], "origin")
+        self.assertEqual(run("rev-parse", "HEAD", cwd=repo, env=self.fx.env).stdout.strip(),
+                         run("rev-parse", "main", cwd=other, env=self.fx.env).stdout.strip())
+        self.assertEqual(run("rev-parse", "--abbrev-ref", "@{u}", cwd=repo,
+                             env=self.fx.env).stdout.strip(), "github/main")
+        with self.assertRaises(gitops.GitOpsError) as ctx:
+            gitops.pull(".", str(repo), "ff", False, "nowhere")
+        self.assertIn("no remote named", str(ctx.exception))
+
+    def test_a_remote_name_shaped_like_an_option_never_reaches_git(self):
+        """以 - 开头的远端名/显式 remote 必须被拒，fetch 的远端参数前有 --。"""
+        probe = self.fx.root / "dash-remote"
+        probe.mkdir()
+        run("init", "-b", "main", str(probe), env=self.fx.env)
+        with self.assertRaises(gitops.GitOpsError) as ctx:
+            gitops._check_remote(str(probe), "--upload-pack=evil")
+        self.assertIn("cannot start with '-'", str(ctx.exception))
+        with self.assertRaises(gitops.GitOpsError) as ctx2:
+            gitops.pull(".", str(probe), "ff", False, "--upload-pack=evil")
+        self.assertIn("cannot start with '-'", str(ctx2.exception))
+
+        calls = []
+        real = gitops._run
+
+        def spy(args, cwd=None, timeout=60):
+            calls.append(list(args))
+            return real(args, cwd, timeout)
+
+        gitops._run = spy
+        try:
+            gitops._fetch(str(probe), "--upload-pack=evil")
+        finally:
+            gitops._run = real
+        self.assertEqual(calls[0], ["fetch", "--prune", "--tags", "--", "--upload-pack=evil"], calls)
+
+    def test_push_updates_the_upstream_branch_when_the_local_name_differs(self):
+        """本地 master 跟踪 origin/main：推送要更新 origin/main，不能另建 origin/master。"""
+        bare = self.fx._bare("merge-name-origin.git")
+        seed = self.fx._clone(bare, "merge-name-seed")
+        self.fx.write(seed, "m.txt", "m\n")
+        run("add", "m.txt", cwd=seed, env=self.fx.env)
+        run("commit", "-m", "feat: seed", cwd=seed, env=self.fx.env)
+        run("push", "-u", "origin", "main", cwd=seed, env=self.fx.env)
+
+        local = self.fx._clone(bare, "merge-name-local")
+        run("branch", "-m", "master", cwd=local, env=self.fx.env)  # config follows: master -> origin/main
+        self.assertEqual(run("rev-parse", "--abbrev-ref", "@{u}", cwd=local,
+                             env=self.fx.env).stdout.strip(), "origin/main")
+        self.fx.write(local, "n.txt", "n\n")
+        gitops.commit(".", ["n.txt"], "feat: 本地提交", str(local))
+        head = run("rev-parse", "HEAD", cwd=local, env=self.fx.env).stdout.strip()
+
+        pushed = gitops.push(".", str(local))
+        self.assertTrue(pushed["verified"], pushed)
+        self.assertEqual(pushed["ahead_after"], 0, pushed)
+        self.assertEqual(run("rev-parse", "refs/heads/main", cwd=bare,
+                             env=self.fx.env).stdout.strip(), head)
+        missing = run("rev-parse", "--verify", "--quiet", "refs/heads/master", cwd=bare,
+                      env=self.fx.env, check=False)
+        self.assertNotEqual(missing.returncode, 0, "推送不能另建 origin/master")
+        self.assertEqual(run("rev-parse", "refs/remotes/origin/main", cwd=local,
+                             env=self.fx.env).stdout.strip(), head)
+
+    def test_push_submodules_use_an_explicit_remote_when_the_module_configures_it(self):
+        """父仓库显式推遥远端：子模块配了同名远端就推它，而不是只推自己的默认远端。"""
+        sub_default = self.fx._bare("sub-remote-default.git")
+        sub_named = self.fx._bare("sub-remote-named.git")
+        seed = self.fx._clone(sub_default, "sub-remote-seed")
+        self.fx.write(seed, "s.txt", "s\n")
+        run("add", "s.txt", cwd=seed, env=self.fx.env)
+        run("commit", "-m", "chore: seed", cwd=seed, env=self.fx.env)
+        run("push", "-u", "origin", "main", cwd=seed, env=self.fx.env)
+
+        parent = self.fx.root / "sub-remote-parent"
+        run("init", "-b", "main", str(parent), env=self.fx.env)
+        run("remote", "add", "origin", str(self.fx._bare("sub-parent-origin.git")),
+            cwd=parent, env=self.fx.env)
+        run("remote", "add", "github", str(self.fx._bare("sub-parent-github.git")),
+            cwd=parent, env=self.fx.env)
+        run("-c", "protocol.file.allow=always", "submodule", "add", str(sub_default), "lib",
+            cwd=parent, env=self.fx.env)
+        run("commit", "-m", "chore: add submodule", cwd=parent, env=self.fx.env)
+
+        sub = parent / "lib"
+        run("checkout", "-B", "main", cwd=sub, env=self.fx.env)
+        run("remote", "add", "github", str(sub_named), cwd=sub, env=self.fx.env)
+        self.fx.write(sub, "inner.txt", "i\n")
+        run("add", "inner.txt", cwd=sub, env=self.fx.env)
+        run("commit", "-m", "feat: 子模块改动", cwd=sub, env=self.fx.env)
+        run("add", "lib", cwd=parent, env=self.fx.env)
+        run("commit", "-m", "chore: 指针", cwd=parent, env=self.fx.env)
+        head = run("rev-parse", "HEAD", cwd=sub, env=self.fx.env).stdout.strip()
+
+        pushed = gitops.push(".", str(parent), "github")
+        self.assertEqual(pushed["remote"], "github", pushed)
+        entry = {e["path"]: e for e in pushed.get("submodules", [])}["lib"]
+        self.assertTrue(entry.get("verified"), pushed)
+        self.assertEqual(run("rev-parse", "refs/heads/main", cwd=sub_named,
+                             env=self.fx.env).stdout.strip(), head)
+        self.assertNotEqual(run("rev-parse", "refs/heads/main", cwd=sub_default,
+                                env=self.fx.env).stdout.strip(), head,
+                            "显式远端推送不该落到子模块的默认远端")
+
+    def test_remote_counts_blames_a_missing_ref_only_when_the_ref_is_missing(self):
+        """rev-list 失败不等于「远端无此分支」：ref 还在时报出真实失败。"""
+        bare = self.fx._bare("missing-ref.git")
+        seed = self.fx._clone(bare, "missing-ref-seed")
+        self.fx.write(seed, "a.txt", "a\n")
+        run("add", "a.txt", cwd=seed, env=self.fx.env)
+        run("commit", "-m", "feat: seed", cwd=seed, env=self.fx.env)
+        run("push", "-u", "origin", "main", cwd=seed, env=self.fx.env)
+
+        fresh = self.fx.root / "missing-ref-fresh"
+        run("init", "-b", "main", str(fresh), env=self.fx.env)
+        run("remote", "add", "origin", str(bare), cwd=fresh, env=self.fx.env)
+        run("fetch", "origin", cwd=fresh, env=self.fx.env)  # origin/main 在，HEAD 还是未出生
+        with self.assertRaises(gitops.GitOpsError) as ctx:
+            gitops._remote_counts(str(fresh), "origin", "main")
+        self.assertNotIn("does not exist", str(ctx.exception))
+        with self.assertRaises(gitops.GitOpsError) as ctx2:
+            gitops._remote_counts(str(fresh), "origin", "nowhere")
+        self.assertIn("does not exist", str(ctx2.exception))
 
     def test_dirty_rename_shape(self):
         self.fx.write(self.fx.work, "old.txt", "x\n")

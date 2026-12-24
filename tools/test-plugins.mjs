@@ -7182,8 +7182,9 @@ function veneerChecks() {
 }
 
 // ── 2f-commands. veneer commands module: "+" menu row + quick commands panel ──
-function quickCommandsChecks() {
+async function quickCommandsChecks() {
   console.log('\n[logic] veneer · commands module (injected button right of "+" + outside-above panel)')
+  const settle = () => new Promise(resolve => setTimeout(resolve, 0))
 
   const source = fs.readFileSync(path.join(REPO, 'veneer', 'desktop', 'plugin.js'), 'utf8')
   const fnStart = source.indexOf('function createQuickCommandsModule() {')
@@ -7204,7 +7205,8 @@ function quickCommandsChecks() {
 
   const wrapped =
     `function build() {\n${body.slice(0, moduleReturn)}const plugin = {${body.slice(moduleReturn + 'return {'.length)}\n` +
-    'return { plugin, ID, PREF_KEY, PREF_DEFAULTS, DEFAULT_COMMANDS, MAX_COMMANDS, LABEL_MAX, PROMPT_MAX, sentence, ' +
+    'return { plugin, ID, PREF_KEY, PREF_DEFAULTS, DEFAULT_COMMANDS, MAX_COMMANDS, LABEL_MAX, PROMPT_MAX, ' +
+    'sentence, chipToken, refLabel, expandTokens, TOOL_REF_RE, ' +
     'STYLE_ID, CSS, CHIP_COLORS, CHIP_COLOR_KEYS, MESSAGES, FALLBACK_STRINGS, normalizeCommand, normalizeCommands, ' +
     'readPrefsFrom, savePrefs, chipStyle, focusedSession, clearButtonActive, togglePanel, scanComposers, ' +
     'createButton, closePanel, buildPanel, BUTTON_ATTR, PANEL_ATTR, CHIP_ATTR, ICON, SettingsPage }\n}'
@@ -7227,15 +7229,20 @@ function quickCommandsChecks() {
       }
     }
   }
-  const calls = { insert: [], notify: [], focused: 'rt-1' }
+  const calls = { getDraft: [], setDraft: [], notify: [], focused: 'rt-1', draftText: null, setOk: true }
   let useStateImpl = value => [typeof value === 'function' ? value() : value, () => {}]
   const hostStub = {
     state: { focusedSessionId: { get: () => calls.focused } },
     composer: {
-      insertText: (...args) => {
-        calls.insert.push(args)
+      getDraft: target => {
+        calls.getDraft.push(target)
 
-        return Promise.resolve(true)
+        return Promise.resolve(calls.draftText)
+      },
+      setDraft: (target, text) => {
+        calls.setDraft.push([target, text])
+
+        return Promise.resolve(calls.setOk)
       }
     },
     notify: payload => calls.notify.push(payload)
@@ -7401,6 +7408,7 @@ function quickCommandsChecks() {
   const api = new Function(
     'atom', 'useState', 'jsx', 'jsxs', 'Button', 'host', 'Input', 'Select', 'SelectContent', 'SelectItem',
     'SelectTrigger', 'SelectValue', 'Textarea', 'usePluginI18n', 'useValue', 'document', 'MutationObserver',
+    'COMPOSER_AREAS',
     `${wrapped}\nreturn build();`
   )(
     atomStub,
@@ -7410,7 +7418,8 @@ function quickCommandsChecks() {
     () => key => key,
     value => (value && typeof value.get === 'function' ? value.get() : value),
     documentStub,
-    MutationObserverStub
+    MutationObserverStub,
+    { middleware: 'composer.middleware' }
   )
 
   check('module id + pref key are the stable names', api.ID === 'quick-commands' && api.PREF_KEY === 'prefs')
@@ -7423,17 +7432,23 @@ function quickCommandsChecks() {
       api.PREF_DEFAULTS.commands.every(
         command => api.CHIP_COLOR_KEYS.includes(command.color) && !('category' in command)
       ) &&
-      api.PREF_DEFAULTS.commands.some(
-        command => command.label === '问答' && command.prompt === '只读取，不做修改。' && command.color === 'pink'
-      ) &&
-      api.PREF_DEFAULTS.commands.some(
-        command => command.label === '查一下' && command.prompt === '查一下这个问题，先不做修改。'
-      ) &&
-      api.PREF_DEFAULTS.commands.some(command => command.label === '修改' && command.prompt === '修改一下。') &&
       api.PREF_DEFAULTS.commands.every(
-        command => (command.label === '执行' ? command.prompt === '执行' : command.prompt.endsWith('。'))
+        command => command.label && command.prompt && api.CHIP_COLOR_KEYS.includes(command.color)
+      ) &&
+      new Set(api.PREF_DEFAULTS.commands.map(command => command.label)).size ===
+        api.PREF_DEFAULTS.commands.length &&
+      api.PREF_DEFAULTS.commands.some(
+        command => command.label === '问答' && command.prompt === '只读回答，不做修改：' && command.color === 'ask'
+      ) &&
+      api.PREF_DEFAULTS.commands.some(
+        command => command.label === '查一下' && command.prompt === '只读排查，先不修改：'
+      ) &&
+      api.PREF_DEFAULTS.commands.some(command => command.label === '修改' && command.prompt === '按下面说的修改：') &&
+      api.PREF_DEFAULTS.commands.every(command =>
+        command.label === '执行' ? command.prompt === '执行' : /[。：]$/.test(command.prompt)
       ) &&
       api.sentence('已有。') === '已有。' &&
+      api.sentence('增加：') === '增加：' &&
       api.sentence('没有句号') === '没有句号。'
   )
 
@@ -7499,9 +7514,31 @@ function quickCommandsChecks() {
       }).commands
     ) ===
       JSON.stringify([
-        { label: 'A', prompt: 'P', color: 'blue' },
+        { label: 'A', prompt: 'P', color: 'ask' },
         { label: 'C', prompt: 'Q', color: 'neutral' }
       ])
+  )
+  check(
+    'duplicate labels drop the later row, stored name fields are ignored, chip tokens quote whitespace labels',
+    JSON.stringify(
+      api.readPrefsFrom({
+        commands: [
+          { label: '执行', name: 'exec', prompt: '执行' },
+          { label: '修复', prompt: '修复。' },
+          { label: '执行', prompt: '重复标签' }
+        ]
+      }).commands
+    ) ===
+      JSON.stringify([
+        { label: '执行', prompt: '执行', color: 'neutral' },
+        { label: '修复', prompt: '修复。', color: 'neutral' }
+      ]) &&
+      api.chipToken('执行') === '@tool:执行' &&
+      api.chipToken('查 一下') === '@tool:`查 一下`' &&
+      api.chipToken('a"b c') === "@tool:`a\"b c`" &&
+      api.chipToken('') === '' &&
+      api.refLabel('`查 一下`') === '查 一下' &&
+      api.refLabel('执行') === '执行'
   )
   const many = Array.from({ length: api.MAX_COMMANDS + 15 }, (_, index) => ({ label: `L${index}`, prompt: 'P' }))
   check('the list is capped at MAX_COMMANDS', api.readPrefsFrom({ commands: many }).commands.length === api.MAX_COMMANDS)
@@ -7518,8 +7555,17 @@ function quickCommandsChecks() {
 
   // Tint + stylesheet contract.
   check(
+    'the palette is the Cursor composer mode set and old hue names map onto it',
+    JSON.stringify(api.CHIP_COLOR_KEYS) ===
+      JSON.stringify(['neutral', 'ask', 'plan', 'debug', 'spec', 'multitask', 'background']) &&
+      api.normalizeCommand({ label: 'X', prompt: 'Y', color: 'amber' }).color === 'plan' &&
+      api.normalizeCommand({ label: 'X', prompt: 'Y', color: 'pink' }).color === 'background' &&
+      api.normalizeCommand({ label: 'X', prompt: 'Y', color: 'green' }).color === 'ask' &&
+      api.normalizeCommand({ label: 'X', prompt: 'Y', color: 'neon' }).color === 'neutral'
+  )
+  check(
     'chip tints come from the palette and the stylesheet consumes them',
-    api.chipStyle('green')['--veneer-qc-bg'].includes('color-mix') &&
+    api.chipStyle('ask')['--veneer-qc-bg'].includes('color-mix') &&
       api.chipStyle('green')['--veneer-qc-fg'].includes('var(--ui-text-primary)') &&
       api.chipStyle('nope')['--veneer-qc-bg'] === api.CHIP_COLORS.neutral.bg &&
       api.CSS.includes('[data-veneer-qc-chip] {') &&
@@ -7549,6 +7595,7 @@ function quickCommandsChecks() {
   // Register contract: style inject, button injection, observer, button/panel flow, teardown.
   const storageData = {}
   const pluginDisposers = []
+  const registrations = []
   const ctx = {
     storage: {
       get: (key, fallback) => (key in storageData ? storageData[key] : fallback),
@@ -7560,6 +7607,14 @@ function quickCommandsChecks() {
       }
     },
     i18n: { t: key => `T(${key})` },
+    register: contribution => {
+      const entry = { contribution, cancelled: false }
+      registrations.push(entry)
+
+      return () => {
+        entry.cancelled = true
+      }
+    },
     onDispose: fn => pluginDisposers.push(fn)
   }
 
@@ -7596,6 +7651,29 @@ function quickCommandsChecks() {
   )
   api.scanComposers()
   check('a second scan does not insert a duplicate button', dom.inserts.length === 1)
+  check(
+    'register contributes one composer.middleware that expands @tool label refs to prompts and passes other drafts through',
+    registrations.length === 1 &&
+      registrations[0].contribution.id === `${api.ID}.expand` &&
+      registrations[0].contribution.area === 'composer.middleware' &&
+      typeof registrations[0].contribution.data?.handler === 'function' &&
+      (() => {
+        const { handler } = registrations[0].contribution.data
+        const draft = { text: '先 @tool:执行 再 @tool:不存在' }
+        const rewritten = handler(draft)
+        const plain = { text: '普通消息' }
+        const passThrough = handler(plain)
+
+        return (
+          rewritten && rewritten !== draft && rewritten.text === '先 执行 再 @tool:不存在' &&
+          passThrough === plain &&
+          api.expandTokens('@tool:继续') === '继续。' &&
+          api.expandTokens('@tool:`继续`') === '继续。' &&
+          api.expandTokens('@file:a.ts @tool:继续') === '@file:a.ts 继续。' &&
+          api.expandTokens(null) === null
+        )
+      })()
+  )
 
   // Panel flow: button click builds the panel in the dock's above-strip (outside
   // the card) → chips carry name + hover prompt → picking inserts + closes.
@@ -7629,9 +7707,9 @@ function quickCommandsChecks() {
 
   api.savePrefs({
     commands: [
-      { label: '运行它', prompt: '请执行这个方案', color: 'green' },
-      { label: '查一下', prompt: '定位到出问题的位置', color: 'amber' },
-      { label: '随手', prompt: '随便说两句' }
+      { label: '运行它', prompt: '请执行这个方案', color: 'ask' },
+      { label: '查一下', prompt: '定位到出问题的位置', color: 'plan' },
+      { label: '随手', prompt: '随便说两句', color: 'neutral' }
     ]
   })
   injected.click()
@@ -7667,22 +7745,52 @@ function quickCommandsChecks() {
   )
   check(
     'chips are tinted from their palette colour through the inline --veneer-qc-* vars',
-    chips[0].style.props['--veneer-qc-bg'] === api.CHIP_COLORS.green.bg &&
-      chips[1].style.props['--veneer-qc-bg'] === api.CHIP_COLORS.amber.bg &&
+    chips[0].style.props['--veneer-qc-bg'] === api.CHIP_COLORS.ask.bg &&
+      chips[1].style.props['--veneer-qc-bg'] === api.CHIP_COLORS.plan.bg &&
       chips[2].style.props['--veneer-qc-bg'] === api.CHIP_COLORS.neutral.bg
   )
 
   chips[0].click()
+  await settle()
   check(
-    'picking a command appends its prompt to the focused composer (block mode) and closes the panel',
-    calls.insert.length === 1 &&
-      calls.insert[0][0] === 'rt-1' &&
-      calls.insert[0][1] === '请执行这个方案' &&
-      calls.insert[0][2]?.mode === 'block' &&
+    'picking a command appends its @tool label chip token to the focused composer draft and closes the panel',
+    calls.setDraft.length === 1 &&
+      calls.getDraft[0] === 'rt-1' &&
+      calls.setDraft[0][0] === 'rt-1' &&
+      calls.setDraft[0][1] === '@tool:运行它 ' &&
       calls.notify.length === 0 &&
       panelNode() === null &&
       !('data-open' in injected.attrs) &&
       injected.attrs['aria-expanded'] === undefined
+  )
+  api.savePrefs({ commands: [{ label: '查 一下', prompt: '定位到出问题的位置', color: 'plan' }] })
+  check(
+    'a whitespace label is backtick-quoted so the ref pattern keeps it whole',
+    api.chipToken('查 一下') === '@tool:`查 一下`' &&
+      api.expandTokens('@tool:`查 一下`') === '定位到出问题的位置' &&
+      api.expandTokens('@tool:查 一下') === '@tool:查 一下'
+  )
+  api.savePrefs({
+    commands: [
+      { label: '运行它', prompt: '请执行这个方案', color: 'ask' },
+      { label: '查一下', prompt: '定位到出问题的位置', color: 'plan' },
+      { label: '随手', prompt: '随便说两句', color: 'neutral' }
+    ]
+  })
+  check(
+    'the saved list expands its own @tool label ref to the prompt and leaves other refs and labels alone',
+    api.expandTokens('@tool:运行它') === '请执行这个方案' &&
+      api.expandTokens('@tool:`运行它`') === '请执行这个方案' &&
+      api.expandTokens('@file:a.ts') === '@file:a.ts' &&
+      api.expandTokens('@tool:不存在的指令') === '@tool:不存在的指令' &&
+      api.expandTokens('a @tool:运行它 b @tool:随手') === 'a 请执行这个方案 b 随便说两句'
+  )
+  check(
+    'an @tool ref written inside a fenced block or inline code stays literal',
+    api.expandTokens('```\n@tool:运行它\n```') === '```\n@tool:运行它\n```' &&
+      api.expandTokens('run `@tool:运行它` now') === 'run `@tool:运行它` now' &&
+      api.expandTokens('```md\n@tool:运行它\n```\n@tool:运行它') === '```md\n@tool:运行它\n```\n请执行这个方案' &&
+      api.expandTokens('前缀 @tool:运行它 与 `code` @tool:随手') === '前缀 请执行这个方案 与 `code` 随便说两句'
   )
 
   // Draft: a fresh composer has no runtime session id → targeted as 'new'.
@@ -7694,14 +7802,53 @@ function quickCommandsChecks() {
   if (draftChips.length > 0) {
     draftChips[0].click()
   }
+  await settle()
   check(
-    'a fresh draft inserts through the "new" address in block mode',
-    calls.insert.length === 2 &&
-      calls.insert[1][0] === 'new' &&
-      calls.insert[1][1] === '请执行这个方案' &&
-      calls.insert[1][2]?.mode === 'block' &&
+    'a fresh draft writes through the "new" address, keeping the trailing space after the token',
+    calls.setDraft.length === 2 &&
+      calls.getDraft[1] === 'new' &&
+      calls.setDraft[1][0] === 'new' &&
+      calls.setDraft[1][1] === '@tool:运行它 ' &&
       panelNode() === null
   )
+
+  // An existing draft keeps its words: the token lands as its own last paragraph,
+  // with a space after it so typing on cannot fuse into an unknown `/runfoo`.
+  calls.draftText = '已有文本'
+  injected.click()
+  const appendChars = panelNode() ? chipsIn(panelNode()) : []
+  appendChars[0].click()
+  await settle()
+  check(
+    'a non-empty draft is preserved: the token is appended as a new paragraph with a trailing space',
+    calls.setDraft.length === 3 && calls.setDraft[2][1] === '已有文本\n\n@tool:运行它 ',
+    JSON.stringify(calls.setDraft[2])
+  )
+  calls.draftText = '结尾换行\n'
+  injected.click()
+  const newlineChars = panelNode() ? chipsIn(panelNode()) : []
+  newlineChars[0].click()
+  await settle()
+  check(
+    'a draft already ending in a newline gets no extra blank line',
+    calls.setDraft.length === 4 && calls.setDraft[3][1] === '结尾换行\n@tool:运行它 ',
+    JSON.stringify(calls.setDraft[3])
+  )
+  calls.draftText = null
+
+  // A refused write reports the insert failure instead of pretending success.
+  calls.setOk = false
+  injected.click()
+  const failingChars = panelNode() ? chipsIn(panelNode()) : []
+  failingChars[0].click()
+  await settle()
+  check(
+    'a refused setDraft surfaces the insert-failed notice',
+    calls.notify.length === 1 && calls.notify[0].kind === 'error',
+    JSON.stringify(calls.notify)
+  )
+  calls.notify.length = 0
+  calls.setOk = true
 
   // Toggle: the same button opens and closes its panel.
   calls.focused = 'rt-1'
@@ -7721,7 +7868,7 @@ function quickCommandsChecks() {
   }
   check(
     'the close button dismisses the panel without inserting',
-    Boolean(closeButton) && panelNode() === null && calls.insert.length === 2
+    Boolean(closeButton) && panelNode() === null && calls.setDraft.length === 5
   )
 
   // Another composer's button moves the panel there (one panel at a time).
@@ -7740,7 +7887,7 @@ function quickCommandsChecks() {
   check('switching back to the first composer moves the panel back', panelNode() !== null && stripB.children.length === 0)
 
   // Saving a new list re-renders the open panel in place.
-  api.savePrefs({ commands: [{ label: '新指令', prompt: '新的提示词', color: 'blue' }] })
+  api.savePrefs({ commands: [{ label: '新指令', prompt: '新的提示词', color: 'spec' }] })
   const rebuilt = panelNode()
   check(
     'saving prefs re-renders an open panel with the new commands',
@@ -7777,10 +7924,11 @@ function quickCommandsChecks() {
     dispose()
   }
   check(
-    'dispose disconnects the observer, removes the static button, closes the panel, drops the stylesheet and prefs listener',
+    'dispose disconnects the observer, removes the static button, closes the panel, drops the stylesheet and cancels the middleware',
     dom.observers[0].disconnected === true &&
       injected.removed === true &&
       dom.styles[0].removed === true &&
+      registrations[0]?.cancelled === true &&
       panelNode() === null
   )
 
@@ -7809,8 +7957,8 @@ function quickCommandsChecks() {
 
   api.savePrefs({
     commands: [
-      { label: '甲', prompt: '提示 A', color: 'green' },
-      { label: '乙', prompt: '提示 B', color: 'red' }
+      { label: '甲', prompt: '提示 A', color: 'ask' },
+      { label: '乙', prompt: '提示 B', color: 'debug' }
     ]
   })
   settingsCells = []
@@ -7824,7 +7972,7 @@ function quickCommandsChecks() {
   settingsButton(settingsTree, 'commands.settings.edit')[0].props.onClick()
   settingsTree = renderSettings()
   check(
-    'clicking 编辑 expands only that row into the full editor',
+    'clicking 编辑 expands only that row into the full editor (label, colour, prompt)',
     findAll(settingsTree, item => item.type === 'Textarea').length === 1 &&
       findAll(settingsTree, item => item.type === 'Input').length === 1 &&
       findAll(settingsTree, item => item.type === 'Input')[0].props.value === '甲' &&
@@ -7844,6 +7992,7 @@ function quickCommandsChecks() {
   check(
     'adding a command appends a blank row opened for editing',
     findAll(settingsTree, item => item.type === 'Textarea').length === 1 &&
+      findAll(settingsTree, item => item.type === 'Input').length === 1 &&
       findAll(settingsTree, item => item.type === 'Input')[0].props.value === '' &&
       settingsButton(settingsTree, 'commands.settings.edit').length === 2
   )
@@ -10716,7 +10865,7 @@ if (targets.includes('veneer')) {
 }
 
 if (targets.includes('veneer')) {
-  quickCommandsChecks()
+  await quickCommandsChecks()
 }
 
 if (targets.includes('veneer')) {

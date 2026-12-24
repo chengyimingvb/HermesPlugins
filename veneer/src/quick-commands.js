@@ -1,7 +1,10 @@
 /**
  * quick-commands — a 「快捷指令」 button right of the composer's "+" that opens a
  * same-width command panel OUTSIDE the composer card, directly above it;
- * clicking a command appends its prompt to that composer's draft.
+ * clicking a command drops its `@tool:<label>` ref token into that composer's
+ * draft, which the app hydrates into a native ref chip showing the command's
+ * label, and a composer.middleware contribution expands every configured
+ * `@tool:<label>` ref back into its prompt right before the message is sent.
  *
  * Everything lives on the DOM seam: the SDK has no render slot outside the
  * composer card (composer.top is inside the card and clipped; composer.leading
@@ -20,11 +23,21 @@
  * The panel lists commands as tinted chips (label only; the prompt is the
  * `::after` hover tooltip) in settings order, wrapping into 2, 3… rows when a
  * row fills up (the dock's in-flow row grows upward; no fixed height, no
- * scrolling), with the close button at the right. Picking one inserts through
- * `host.composer.insertText(target, prompt, { mode: 'block' })` — a paragraph
- * appended at the end of that draft — addressing the focused runtime session
+ * scrolling), with the close button at the right. Picking one reads that
+ * composer's live draft (`host.composer.getDraft`), then writes it back with
+ * the chip token as its last paragraph (`host.composer.setDraft`; block mode
+ * appends after a blank line) — addressing the focused runtime session
  * recorded at button-click time, or `'new'` for a fresh draft (`null` would
- * route to whichever composer is active). The panel plays a 140 ms rise-in
+ * route to whichever composer is active). The token is a `@tool:` reference
+ * carrying the command's label (`@tool:执行`, quoted when the label holds
+ * whitespace), which the core composer hydrates into a native ref chip whose
+ * text is that label — no backend command is registered and the chip shows
+ * the command's own (Chinese) label. The trailing space matters: a ref value
+ * is `\S+`, so typing straight after the chip without a separator would fuse
+ * into another value and send the raw ref. A `composer.middleware`
+ * contribution then rewrites every `@tool:` ref whose value matches a
+ * configured label to that command's prompt. Labels are the chip identity, so
+ * a duplicate label row is dropped on save. The panel plays a 140 ms rise-in
  * animation (disabled under prefers-reduced-motion).
  *
  * Commands are edited on the Veneer settings page (Settings ▸ Plugins ▸
@@ -41,6 +54,7 @@ import { jsx, jsxs } from 'react/jsx-runtime'
 import {
   atom,
   Button,
+  COMPOSER_AREAS,
   host,
   Input,
   Select,
@@ -62,6 +76,17 @@ const PREF_KEY = 'prefs'
 const MAX_COMMANDS = 30
 const LABEL_MAX = 40
 const PROMPT_MAX = 4000
+
+/** One `@tool:` ref token as the composer's own ref pattern writes it. */
+const TOOL_REF_RE = /@tool:(`[^`\n]+`|"[^"\n]+"|'[^'\n]+'|\S+)/g
+
+/** Literal code regions: fenced blocks (``` / ~~~, 3+ chars) and `inline code` spans.
+ *  A ref written inside one of these is example text, not a command. */
+const CODE_REGION_RE = new RegExp(
+  '^[ \\t]{0,3}(`{3,}|~{3,})[^\\n]*(?:\\n[\\s\\S]*?(?:^[ \\t]{0,3}\\1[ \\t]*(?=\\n|$)|(?![\\s\\S])))?' +
+  '|(`+)[\\s\\S]*?\\2',
+  'gm'
+)
 
 /** Stable element id: renaming it strands the old <style> in the document. */
 const STYLE_ID = 'veneer-commands-css'
@@ -209,39 +234,54 @@ const tone = hue => ({
   hover: `color-mix(in srgb, ${hue} 28%, transparent)`
 })
 
+/** Cursor composer mode palette: each tint is named after the mode whose
+ *  semantic colour it borrows — Ask = green, Plan = yellow, Debug = red,
+ *  Spec = cyan, Multitask = purple, Background = magenta, Agent = neutral. */
 const CHIP_COLORS = {
   neutral: {
     bg: 'var(--ui-bg-quaternary)',
     fg: 'var(--ui-text-primary)',
     hover: 'var(--chrome-action-hover)'
   },
-  blue: tone('#3b82f6'),
-  green: tone('#22c55e'),
-  amber: tone('#f59e0b'),
-  purple: tone('#a855f7'),
-  red: tone('#ef4444'),
-  cyan: tone('#06b6d4'),
-  pink: tone('#ec4899')
+  ask: tone('#22c55e'),
+  plan: tone('#eab308'),
+  debug: tone('#ef4444'),
+  spec: tone('#06b6d4'),
+  multitask: tone('#a855f7'),
+  background: tone('#ec4899')
+}
+
+/** The old hue-name palette, mapped onto the nearest mode tint so saved
+ *  commands keep a colour after the switch. */
+const LEGACY_COLORS = {
+  blue: 'ask',
+  green: 'ask',
+  amber: 'plan',
+  purple: 'multitask',
+  red: 'debug',
+  cyan: 'spec',
+  pink: 'background'
 }
 
 const CHIP_COLOR_KEYS = Object.keys(CHIP_COLORS)
 
-/** Default prompts end in a full stop (except 执行); an existing one stays put. */
-const sentence = text => (text.endsWith('。') ? text : `${text}。`)
+/** Default prompts end in a full stop — unless written as a lead-in (`：`) to
+ *  the words the user adds after the chip; an existing terminator stays put. */
+const sentence = text => (/[。：:]$/.test(text) ? text : `${text}。`)
 
 const DEFAULT_COMMANDS = [
-  { label: '执行', prompt: '执行', color: 'green' },
-  { label: '继续', prompt: sentence('继续'), color: 'green' },
-  { label: '测试', prompt: sentence('跑一下测试'), color: 'cyan' },
-  { label: '修复', prompt: sentence('修复'), color: 'red' },
-  { label: '定位到', prompt: sentence('定位到'), color: 'amber' },
-  { label: '解释', prompt: sentence('解释一下'), color: 'purple' },
-  { label: '增加需求', prompt: sentence('增加需求'), color: 'blue' },
-  { label: '评审', prompt: sentence('评审一下刚才的改动'), color: 'purple' },
-  { label: '总结', prompt: sentence('总结一下上面的内容'), color: 'neutral' },
-  { label: '问答', prompt: sentence('只读取，不做修改'), color: 'pink' },
-  { label: '查一下', prompt: sentence('查一下这个问题，先不做修改'), color: 'blue' },
-  { label: '修改', prompt: sentence('修改一下'), color: 'cyan' }
+  { label: '执行', prompt: '执行', color: 'neutral' },
+  { label: '继续', prompt: '继续。', color: 'neutral' },
+  { label: '测试', prompt: '跑一下相关测试，报告结果。', color: 'spec' },
+  { label: '修复', prompt: '修复这个问题。', color: 'debug' },
+  { label: '定位到', prompt: '定位到相关代码位置。', color: 'debug' },
+  { label: '解释', prompt: '解释一下这段代码。', color: 'ask' },
+  { label: '增加需求', prompt: '增加这个需求：', color: 'plan' },
+  { label: '评审', prompt: '评审一下当前改动。', color: 'plan' },
+  { label: '总结', prompt: '总结一下上面内容。', color: 'spec' },
+  { label: '问答', prompt: '只读回答，不做修改：', color: 'ask' },
+  { label: '查一下', prompt: '只读排查，先不修改：', color: 'ask' },
+  { label: '修改', prompt: '按下面说的修改：', color: 'neutral' }
 ]
 
 const PREF_DEFAULTS = { commands: DEFAULT_COMMANDS.map(command => ({ ...command })) }
@@ -253,7 +293,8 @@ const MESSAGES = {
     empty: '还没有快捷指令。到 Settings ▸ Plugins ▸ Veneer 里添加。',
     insertFailed: '没能插入输入框，请再试一次',
     settings: {
-      intro: '配置输入框旁「快捷指令」按钮打开的面板中的指令。名称为空或提示词为空的条目不会保存。',
+      intro:
+        '配置输入框旁「快捷指令」按钮打开的面板中的指令。名称为空或提示词为空的条目不会保存。点一条指令把同名标签（如 执行）插进输入框，发送时展开成提示词。',
       labelPlaceholder: '名称，例如：执行',
       promptPlaceholder: '点击后追加到输入框的提示词',
       add: '添加指令',
@@ -262,16 +303,15 @@ const MESSAGES = {
       untitled: '未命名',
       remove: '删除',
       limit: n => `最多 ${n} 条`,
-      droppedHint: '保存时，名称或提示词为空的行会被丢弃；面板按下方顺序横排显示。',
+      droppedHint: '标签显示的就是这里填的名称，名称须唯一；点击后输入框里出现同名标签，发送时标签替换为该条提示词。保存时名称或提示词为空、名称重复的行会被丢弃；面板按下方顺序横排显示。',
       colors: {
-        neutral: '默认（无色）',
-        blue: '蓝',
-        green: '绿',
-        amber: '黄',
-        purple: '紫',
-        red: '红',
-        cyan: '青',
-        pink: '粉'
+        neutral: '默认（Agent，无色）',
+        ask: 'Ask（绿）',
+        plan: 'Plan（黄）',
+        debug: 'Debug（红）',
+        spec: 'Spec（青）',
+        multitask: 'Multitask（紫）',
+        background: 'Background（品红）'
       }
     },
     button: { save: '保存', reset: '恢复默认' },
@@ -284,25 +324,24 @@ const MESSAGES = {
     insertFailed: 'Could not insert into the input — try again',
     settings: {
       intro:
-        'Configure the commands offered by the Quick commands button beside the composer. A command needs both a name and a prompt to be saved.',
+        'Configure the commands offered by the Quick commands button beside the composer. A command needs a name and a prompt to be saved. Picking one drops a chip showing its own name into the input; the prompt replaces it on send.',
       labelPlaceholder: 'Name, e.g. Run',
-      promptPlaceholder: 'Prompt appended to the input when clicked',
+      promptPlaceholder: 'Prompt the chip expands to on send',
       add: 'Add command',
       edit: 'Edit',
       done: 'Done',
       untitled: 'Untitled',
       remove: 'Remove',
       limit: n => `Up to ${n}`,
-      droppedHint: 'Rows with an empty name or prompt are dropped when saving; the panel lays the list below out in one row in this order.',
+      droppedHint: 'The chip shows this name, so names must be unique; picking one drops a chip by that name into the input and the prompt replaces it on send. Rows with an empty name or prompt, or a duplicate name, are dropped when saving; the panel lays the list below out in one row in this order.',
       colors: {
-        neutral: 'Default (no tint)',
-        blue: 'Blue',
-        green: 'Green',
-        amber: 'Amber',
-        purple: 'Purple',
-        red: 'Red',
-        cyan: 'Cyan',
-        pink: 'Pink'
+        neutral: 'Default (Agent, no tint)',
+        ask: 'Ask (green)',
+        plan: 'Plan (yellow)',
+        debug: 'Debug (red)',
+        spec: 'Spec (cyan)',
+        multitask: 'Multitask (purple)',
+        background: 'Background (magenta)'
       }
     },
     button: { save: 'Save', reset: 'Reset' },
@@ -355,7 +394,12 @@ function normalizeCommand(raw) {
 
   const label = typeof raw.label === 'string' ? raw.label.trim().slice(0, LABEL_MAX) : ''
   const prompt = typeof raw.prompt === 'string' ? raw.prompt.trim().slice(0, PROMPT_MAX) : ''
-  const color = typeof raw.color === 'string' && hasOwn(CHIP_COLORS, raw.color) ? raw.color : 'neutral'
+  const rawColor = typeof raw.color === 'string' ? raw.color : ''
+  const color = hasOwn(CHIP_COLORS, rawColor)
+    ? rawColor
+    : hasOwn(LEGACY_COLORS, rawColor)
+      ? LEGACY_COLORS[rawColor]
+      : 'neutral'
 
   return label && prompt ? { label, prompt, color } : null
 }
@@ -368,13 +412,22 @@ function normalizeCommands(value) {
   }
 
   const out = []
+  const taken = new Set()
 
   for (const raw of value) {
     const command = normalizeCommand(raw)
 
-    if (command) {
-      out.push(command)
+    if (!command) {
+      continue
     }
+
+    // The chip carries the label, so a duplicate label is a broken row.
+    if (taken.has(command.label)) {
+      continue
+    }
+
+    taken.add(command.label)
+    out.push(command)
 
     if (out.length >= MAX_COMMANDS) {
       break
@@ -422,6 +475,75 @@ function savePrefs(next) {
 }
 
 const $prefs = atom(PREF_DEFAULTS)
+
+/** The `@tool:` ref a picked command drops into the draft: its label, quoted
+ *  the way the composer's ref pattern reads a value that holds whitespace. */
+function chipToken(label) {
+  const value = String(label || '')
+    .replace(/\s+/g, ' ')
+    .trim()
+
+  if (!value) {
+    return ''
+  }
+
+  if (!/\s/.test(value)) {
+    return `@tool:${value}`
+  }
+
+  for (const quote of ['`', '"', "'"]) {
+    if (!value.includes(quote)) {
+      return `@tool:${quote}${value}${quote}`
+    }
+  }
+
+  // Every quote style is taken: drop them; the value still matches the label
+  // after the same squeeze.
+  return `@tool:${value.replace(/[`"']/g, '')}`
+}
+
+/** The label an `@tool:` ref value carries (unquoted, whitespace squeezed). */
+function refLabel(raw) {
+  let value = String(raw || '').trim()
+
+  const first = value[0]
+
+  if ((first === '`' || first === '"' || first === "'") && value.length > 1 && value.endsWith(first)) {
+    value = value.slice(1, -1)
+  }
+
+  return value.replace(/\s+/g, ' ').trim()
+}
+
+/** Rewrite every `@tool:` ref whose value is a configured label to that
+ *  command's prompt. Runs on the composer's own middleware seam, before slash
+ *  routing; refs of any other kind pass through untouched. Fenced blocks and
+ *  inline code spans stay literal. */
+function expandTokens(text) {
+  if (typeof text !== 'string' || !text.includes('@tool:')) {
+    return text
+  }
+
+  const current = $prefs.get()
+  const commands = (current && current.commands) || []
+
+  if (!commands.length) {
+    return text
+  }
+
+  const byLabel = new Map(commands.map(command => [command.label, command.prompt]))
+  const code = [...text.matchAll(CODE_REGION_RE)].map(match => [match.index, match.index + match[0].length])
+
+  return text.replace(TOOL_REF_RE, (token, raw, offset) => {
+    if (code.some(([start, end]) => offset >= start && offset < end)) {
+      return token
+    }
+
+    const prompt = byLabel.get(refLabel(raw))
+
+    return prompt === undefined ? token : prompt
+  })
+}
 
 /** Inline custom properties the module stylesheet consumes for the chip tint. */
 function chipStyle(color) {
@@ -543,28 +665,43 @@ function notifyInsertError() {
 function pickCommand(command, target) {
   closePanel()
 
-  const prompt = command && typeof command.prompt === 'string' ? command.prompt : ''
+  const token = chipToken(command && command.label)
   const composer = host && host.composer
 
-  if (!composer || typeof composer.insertText !== 'function' || !prompt.trim()) {
+  if (
+    !composer ||
+    typeof composer.getDraft !== 'function' ||
+    typeof composer.setDraft !== 'function' ||
+    !token
+  ) {
     notifyInsertError()
 
     return
   }
 
-  let result = false
+  let applied = false
 
   try {
-    result = composer.insertText(target, prompt, { mode: 'block' })
+    // Read the live draft, then write it back with the chip token as its last
+    // paragraph (block mode appends after a blank line, like the SDK's own
+    // insertText). `insertText` trims its input, so it cannot carry the
+    // trailing space we need: the ref value is `\S+`, and typing right after
+    // the chip without a separator would fuse into another label.
+    applied = Promise.resolve(composer.getDraft(target)).then(current => {
+      const base = typeof current === 'string' ? current : ''
+      const sep = base && !base.endsWith('\n') ? '\n\n' : ''
+
+      return composer.setDraft(target, `${base}${sep}${token} `)
+    })
   } catch {
     notifyInsertError()
 
     return
   }
 
-  Promise.resolve(result).then(
-    applied => {
-      if (!applied) {
+  Promise.resolve(applied).then(
+    ok => {
+      if (!ok) {
         notifyInsertError()
       }
     },
@@ -1058,6 +1195,36 @@ export default {
     scanComposers()
     startObserver()
 
+    // `@tool:<label>` refs become prompts right before the message is sent. The
+    // middleware chain runs ahead of slash routing and before the send, so a
+    // chip ref never reaches the transcript as a literal ref.
+    let offMiddleware = null
+
+    if (ctx && typeof ctx.register === 'function') {
+      try {
+        const cancel = ctx.register({
+          id: `${ID}.expand`,
+          area: COMPOSER_AREAS.middleware,
+          data: {
+            handler: draft => {
+              if (!draft || typeof draft !== 'object') {
+                return draft
+              }
+
+              const text = draft.text || ''
+              const next = expandTokens(text)
+
+              return next === text ? draft : { ...draft, text: next }
+            }
+          }
+        })
+
+        offMiddleware = typeof cancel === 'function' ? cancel : null
+      } catch (error) {
+        console.warn('[veneer] commands middleware', error instanceof Error ? error.message : error)
+      }
+    }
+
     if (typeof ctx.onDispose === 'function') {
       ctx.onDispose(() => {
         moduleDisposed = true
@@ -1079,6 +1246,16 @@ export default {
 
         if (typeof offPrefs === 'function') {
           offPrefs()
+        }
+
+        if (typeof offMiddleware === 'function') {
+          try {
+            offMiddleware()
+          } catch {
+            // best-effort teardown
+          }
+
+          offMiddleware = null
         }
 
         closePanel()

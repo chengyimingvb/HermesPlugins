@@ -1194,6 +1194,67 @@ def remote_branches(repo: str, cwd: str) -> dict:
     return _remote_branch_list(resolve_repo(repo, cwd))
 
 
+# ── remotes ──────────────────────────────────────────────────────────────────────
+
+def remotes(repo: str, cwd: str) -> dict:
+    """The repo's configured remotes, and which one this branch uses to push and to pull.
+
+    One config read + ``git remote`` + HEAD straight off disk: no status spawn, no network.
+    ``active.push`` is what a push resolves to (pushRemote, pushDefault, branch.remote,
+    origin, the only remote); ``active.pull`` is the upstream's remote. They differ exactly
+    on the repo whose pushDefault contradicts its upstream — the case that made a push land
+    on one remote while the pane quoted the other.
+    """
+    top = resolve_repo(repo, cwd)
+    seen = _config_entries(top)
+    names = _remote_names(top)
+    branch = _head_branch(top)
+    active_push = (_pick_remote(seen, branch, lambda: names, strict=False) or "") if branch else ""
+    active_pull = seen.get(f"branch.{branch}.remote", "") if branch else ""
+    rows = [{"name": name,
+             "url": _redact(seen.get(f"remote.{name}.url", ""))[0],
+             "push": name == active_push, "pull": name == active_pull} for name in names]
+    return {"path": top, "branch": branch, "remotes": rows,
+            "active": {"push": active_push, "pull": active_pull}}
+
+
+def set_remote(repo: str, remote: str, cwd: str) -> dict:
+    """Make one remote the branch's remote for BOTH push and pull — git's own config only.
+
+    No plugin-private state: ``branch.<name>.pushRemote`` (which outranks ``remote.pushDefault``,
+    the key that made a push land elsewhere while the pane quoted the upstream) plus the
+    upstream itself through ``git branch --set-upstream-to=<remote>/<branch>``. The CLI and
+    TortoiseGit therefore see the same answer. Every refusal that can be read up front fires
+    before the first write: unknown remote, detached HEAD, an unfinished operation, or no
+    ``<remote>/<branch>`` on that remote to track yet.
+    """
+    top = resolve_repo(repo, cwd)
+    name = remote.strip() if isinstance(remote, str) else ""
+    if not name:
+        raise GitOpsError("a remote name is required")
+    with _repo_lock(top):
+        _refuse_in_flight(top, "set_remote")
+        _check_remote(top, name)
+        state = _light_state(top)
+        branch = state["branch"]
+        if branch == "DETACHED":
+            raise GitOpsError("detached HEAD: check out a branch before picking its remote")
+        target = f"{name}/{branch}"
+        found = _run(["rev-parse", "--verify", "--quiet", f"refs/remotes/{target}"],
+                     cwd=top, timeout=GIT_TIMEOUT["status"])
+        if found.returncode != 0:
+            raise GitOpsError(f"remote {name!r} has no branch {branch!r} to track ({target}); "
+                              f"push it there first: git push -u {name} {branch}")
+        proc = _run(["branch", f"--set-upstream-to={target}", branch], cwd=top,
+                    timeout=GIT_TIMEOUT["status"])
+        if proc.returncode != 0:
+            raise GitOpsError(_failure(proc, f"git branch --set-upstream-to {target} failed"))
+        _ok(top, "config", f"branch.{branch}.pushRemote", name)
+        after = _light_state(top)
+        return {"path": top, "branch": branch, "remote": name,
+                "upstream": after["upstream"], "push_remote": name}
+
+
 def switch_remote_branch(repo: str, remote_branch: str, cwd: str) -> dict:
     """Check out one remote-tracking branch.
 
@@ -2087,48 +2148,98 @@ def _discard(top: str, paths: list[str]) -> dict:
 
 # ── push ─────────────────────────────────────────────────────────────────
 
-def _remote_for(top: str, branch: str) -> str:
-    """branch.<name>.pushRemote, then remote.pushDefault, then branch.<name>.remote, then a guess.
+def _config_entries(top: str) -> dict[str, str]:
+    """Every config key of one work tree, last occurrence winning, variable name lowercased.
 
-    ONE ``config --list -z`` answers all three keys, precedence applied in Python: the old
-    ladder spent up to three processes (one key at a time) before ``git remote`` even ran —
-    ~100ms on Windows for an answer that is static configuration. One anchored
-    ``--get-regexp`` cannot express the three keys (git drops the branch alternative — a
-    test pins the precedence), and ``--list`` reads every scope in exactly the order git
-    itself resolves them, last occurrence winning.
+    ONE ``config --list -z`` reads every scope in exactly the order git itself resolves them.
+    Only the VARIABLE name is case-insensitive; a subsection (``branch.<name>``) is not, so
+    folding the whole key would merge ``branch.Main.remote`` into ``branch.main.remote``.
     """
     proc = _run(["config", "--list", "-z"], cwd=top, timeout=20)
-    # Only the VARIABLE name is case-insensitive; a subsection (``branch.<name>``) is not,
-    # so folding the whole key would merge ``branch.Main.remote`` into ``branch.main.remote``.
     seen: dict[str, str] = {}
     for entry in proc.stdout.split("\0"):
         key, _, value = entry.partition("\n")
         if key and value.strip():
             head, _, var = key.rpartition(".")
             seen[f"{head}.{var.lower()}"] = value.strip()
+    return seen
+
+
+def _remote_names(top: str) -> list[str]:
+    """The configured remote names (git's own list, one call)."""
+    return [r for r in _run(["remote"], cwd=top, timeout=20).stdout.split() if r]
+
+
+def _head_branch(top: str) -> str:
+    """The checked-out branch, read off the git dir's HEAD file — no subprocess ('' detached)."""
+    gitdir = _git_dir(top)
+    if gitdir is None:
+        return ""
+    try:
+        text = (gitdir / "HEAD").read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+    prefix = "ref: refs/heads/"
+    return text[len(prefix):] if text.startswith(prefix) else ""
+
+
+def _pick_remote(seen: dict[str, str], branch: str, names, strict: bool = True) -> Optional[str]:
+    """branch.<name>.pushRemote, then remote.pushDefault, then branch.<name>.remote, then a guess.
+
+    ``names`` is called only when no configured key answered: the old ladder spent up to three
+    processes (one key at a time) before ``git remote`` even ran, and a caller that already
+    holds the remote list passes it instead of spawning again. One anchored ``--get-regexp``
+    cannot express the three keys (git drops the branch alternative — a test pins the
+    precedence). ``strict`` raises where a push must name its destination; ``remotes()`` reads
+    the same ladder to show what it resolves to.
+    """
     for key in (f"branch.{branch}.pushRemote", "remote.pushDefault", f"branch.{branch}.remote"):
         head, _, var = key.rpartition(".")
         found = seen.get(f"{head}.{var.lower()}")
         if found:
             return found
-    remotes = [r for r in _run(["remote"], cwd=top, timeout=20).stdout.split() if r]
+    remotes = names()
     if "origin" in remotes:
         return "origin"
     if len(remotes) == 1:
         return remotes[0]
+    if not strict:
+        return None
     if not remotes:
         raise GitOpsError("no remote configured; add one with 'git remote add origin <url>'")
     raise GitOpsError(f"cannot pick a remote among {', '.join(remotes)}; "
                       "set branch.<name>.remote or an upstream first")
 
 
-def push(repo: str, cwd: str) -> dict:
+def _remote_for(top: str, branch: str) -> str:
+    """The remote a push to ``branch`` targets (the ladder git itself resolves)."""
+    picked = _pick_remote(_config_entries(top), branch, lambda: _remote_names(top))
+    if not picked:
+        raise GitOpsError("no remote configured; add one with 'git remote add origin <url>'")
+    return picked
+
+
+def _check_remote(top: str, name: str) -> None:
+    """Refuse a remote the repo does not configure, before it can reach git's argv."""
+    if not name or name.startswith("-"):
+        # A remote may be configured with a name shaped like an option; git refuses such
+        # names itself, but a hand-edited config could still hold one, so every caller
+        # refuses it here (and every argv site also closes options with `--`).
+        raise GitOpsError(f"invalid remote name {name!r}: a remote name cannot start with '-'")
+    names = _remote_names(top)
+    if name not in names:
+        configured = f"; configured: {', '.join(names)}" if names else ""
+        raise GitOpsError(f"no remote named {name!r}{configured}")
+
+
+def push(repo: str, cwd: str, remote: str = "") -> dict:
+    """Push the current branch to ``remote`` (default: the configured push remote)."""
     top = resolve_repo(repo, cwd)
     with _repo_lock(top):
-        return _push(top)
+        return _push(top, remote)
 
 
-def _push_submodules(top: str) -> list[dict]:
+def _push_submodules(top: str, remote: str = "") -> list[dict]:
     """Push every submodule whose commit the parent's gitlink names.
 
     A parent push alone leaves a gitlink pointing at a commit no remote has: whoever clones
@@ -2139,6 +2250,9 @@ def _push_submodules(top: str) -> list[dict]:
     module with nothing to send answers from the status read alone: its ``git remote`` probe
     used to run first, so a tree of forty published submodules paid forty process launches
     on every push for an answer nobody needs.
+    An explicit ``remote`` is honoured only in a module that configures that same name; a
+    module with its own remote names keeps its own default (the parent's name means nothing
+    to it, and the gitlink commit must land where the module's clones fetch from).
     Runs under the parent's lock: nesting a per-submodule lock would let two pushes take a
     parent/child pair in opposite orders.
     """
@@ -2166,7 +2280,8 @@ def _push_submodules(top: str) -> list[dict]:
             out.append({**entry, "skipped": "no remote"})
             continue
         try:
-            pushed = _push(sub)
+            use = remote if (remote and remote in _remote_names(sub)) else ""
+            pushed = _push(sub, use)
         except GitOpsError as err:
             out.append({**entry, "error": str(err)})
             continue
@@ -2175,35 +2290,80 @@ def _push_submodules(top: str) -> list[dict]:
     return out
 
 
-def _push(top: str) -> dict:
+def _upstream_target(top: str, branch: str, upstream: str) -> tuple[str, str]:
+    """(remote, destination branch) the branch's upstream config names.
+
+    ``branch.<name>.merge`` is the ref an upstream push must update: a local branch whose
+    name differs from its upstream (local ``master`` tracking ``origin/main``) pushed to
+    ``<remote> <branch>`` would CREATE ``origin/master`` and leave the upstream behind.
+    Falls back to the local name for a config git itself would refuse.
+    """
+    if not upstream:
+        return "", branch
+    seen = _config_entries(top)
+    remote = seen.get(f"branch.{branch}.remote", "") or upstream.split("/", 1)[0]
+    merge = seen.get(f"branch.{branch}.merge", "")
+    if merge.startswith("refs/heads/"):
+        merge = merge[len("refs/heads/"):]
+    return remote, merge or branch
+
+
+def _push(top: str, remote: str = "") -> dict:
     _refuse_in_flight(top, "push")
+    explicit = remote.strip() if isinstance(remote, str) else ""
+    if explicit:
+        # A name the caller typed is validated BEFORE any submodule push: a typo must refuse
+        # with nothing written, and an unchecked string must never reach git's argv.
+        _check_remote(top, explicit)
     state = _light_state(top)
     if state["branch"] == "DETACHED":
         raise GitOpsError("detached HEAD: check out a branch before pushing")
+    branch = state["branch"]
+    remote = explicit or _remote_for(top, branch)
+    upstream_remote, upstream_branch = _upstream_target(top, branch, state["upstream"])
+    # Pushing to the upstream's remote updates the upstream's own branch; any OTHER remote
+    # (pushDefault, or an explicit one) gets a same-named branch and leaves upstream alone.
+    dest = upstream_branch if upstream_remote == remote else branch
     # The submodules go first: a gitlink may only be published once its commit exists on the
     # submodule's own remote. A module that failed stops the parent push — the pointer would
     # be fetchable by nobody — and its error rides in the refusal.
-    submodules = _push_submodules(top)
+    submodules = _push_submodules(top, explicit)
     broken = [s for s in submodules if s.get("error")]
     if broken:
         raise GitOpsError("submodule push failed, parent not pushed: " + "; ".join(
             f"{s['path']}: {s['error']}" for s in broken))
     if not state["upstream"]:
-        remote = _remote_for(top, state["branch"])
         # `--` ends option parsing: a branch named `-f` is a refspec here, never --force.
-        _ok(top, "push", "-u", "--", remote, state["branch"], timeout=GIT_TIMEOUT["push"])
+        _ok(top, "push", "-u", "--", remote, branch, timeout=GIT_TIMEOUT["push"])
     else:
-        proc = _run(["push"], cwd=top, timeout=GIT_TIMEOUT["push"])
+        # The destination is named explicitly, so git's own implicit default (pushRemote /
+        # pushDefault) can never send the commit where the caller did not ask for. When the
+        # destination differs from the local name it goes as `local:remote`.
+        refspec = branch if dest == branch else f"{branch}:{dest}"
+        proc = _run(["push", "--", remote, refspec], cwd=top, timeout=GIT_TIMEOUT["push"])
         if proc.returncode != 0:
             raise GitOpsError(_failure(proc, "git push failed"))
     after = _porcelain(top, untracked=False)  # only oid/branch/upstream/ahead are read here
     head = after["oid"] or _ok(top, "rev-parse", "HEAD").strip()
-    upstream_sha = _run(["rev-parse", "@{u}"], cwd=top).stdout.strip()
-    verified = head == upstream_sha and after["ahead"] == 0
-    result = {"path": top, "branch": after["branch"] or state["branch"],
-              "upstream": after["upstream"] or state["upstream"],
+    # Prove the commit on the ref that was ACTUALLY pushed (the destination branch, which may
+    # differ from the local name). An URL-shaped remote has no refs/remotes entry; @{u} is a
+    # fallback only when that destination IS the upstream — with pushRemote/pushDefault
+    # contradicting the upstream it points at another remote and proved nothing.
+    pushed = _run(["rev-parse", "--verify", "--quiet", f"refs/remotes/{remote}/{dest}"],
+                  cwd=top).stdout.strip()
+    if not pushed and state["upstream"] and upstream_remote == remote and dest == upstream_branch:
+        pushed = _run(["rev-parse", "@{u}"], cwd=top).stdout.strip()
+    verified = bool(head) and head == pushed
+    # How many local commits are NOT on the pushed destination: measured against that ref,
+    # not against @{u}, which is another branch when the destination is not the upstream.
+    ahead_after = after["ahead"]
+    if pushed:
+        ahead_after = 0 if pushed == head else int(_run(
+            ["rev-list", "--count", f"{pushed}..HEAD"], cwd=top).stdout.strip() or 0)
+    result = {"path": top, "branch": after["branch"] or branch,
+              "upstream": after["upstream"] or state["upstream"], "remote": remote,
               "sha": head, "short": head[:8], "verified": verified,
-              "ahead_after": after["ahead"]}
+              "ahead_after": ahead_after}
     if submodules:  # pushed before this branch; reported so a caller sees what shipped
         result["submodules"] = submodules
     return result
@@ -2288,7 +2448,8 @@ def _fetch(top: str, remote: Optional[str]) -> str:
     a dead network must not cost two timeouts. A remote name containing a slash defeats the
     first-segment guess, so any remaining failure still falls back to ``--all``.
     """
-    scope = [remote] if remote else ["--all"]
+    # `--` ends option parsing: a remote name is a repository argument, never an option.
+    scope = ["--", remote] if remote else ["--all"]
     proc = _run(["fetch", "--prune", "--tags", *scope], cwd=top, timeout=GIT_TIMEOUT["pull"])
     if proc.returncode == 0:
         return ""
@@ -2311,37 +2472,68 @@ def _fetch(top: str, remote: Optional[str]) -> str:
     raise GitOpsError(_failure(failure, "git fetch failed"))
 
 
-def pull(repo: str, cwd: str, mode: str = "ff", submodules: bool = True) -> dict:
+def pull(repo: str, cwd: str, mode: str = "ff", submodules: bool = True,
+         remote: str = "") -> dict:
+    """Fetch a remote (default: the upstream's) and fast-forward or rebase onto it."""
     top = resolve_repo(repo, cwd)
     if mode not in ("ff", "rebase"):
         raise GitOpsError("mode must be 'ff' or 'rebase'")
     with _repo_lock(top):
-        return _pull(top, mode, submodules)
+        return _pull(top, mode, submodules, remote)
 
 
-def _pull(top: str, mode: str, submodules: bool) -> dict:
+def _remote_counts(top: str, remote: str, branch: str) -> tuple[int, int]:
+    """Ahead/behind of HEAD against ``<remote>/<branch>`` when that is not the upstream."""
+    base = f"{remote}/{branch}"
+    ref = f"refs/remotes/{base}"
+    proc = _run(["rev-list", "--left-right", "--count", f"HEAD...{ref}"],
+                cwd=top, timeout=GIT_TIMEOUT["status"])
+    parts = proc.stdout.split()
+    if proc.returncode != 0 or len(parts) != 2:
+        # Only a missing ref means "no such branch on the remote"; another rev-list failure
+        # (corrupt object, unborn HEAD) is reported as itself instead of as a bad guess.
+        exists = _run(["rev-parse", "--verify", "--quiet", ref], cwd=top,
+                      timeout=GIT_TIMEOUT["status"]).returncode == 0
+        if not exists:
+            raise GitOpsError(f"remote branch {base} does not exist on the remote; "
+                              f"push it first: git push -u {remote} {branch}")
+        raise GitOpsError(_failure(proc, f"git rev-list failed against {base}"))
+    return int(parts[0]), int(parts[1])
+
+
+def _pull(top: str, mode: str, submodules: bool, remote: str = "") -> dict:
     # Checked before the detached test: a rebase leaves HEAD detached, and "detached HEAD"
     # is the wrong reason to give for a repo whose real problem is the rebase.
     _refuse_in_flight(top, "pull")
+    remote = remote.strip() if isinstance(remote, str) else ""
+    if remote:
+        _check_remote(top, remote)
     state = _light_state(top)
     if state["branch"] == "DETACHED":
         raise GitOpsError("detached HEAD: refuse to pull")
-    if not state["upstream"]:
+    if not remote and not state["upstream"]:
         raise GitOpsError("no upstream for this branch; set one with 'git branch -u <remote>/<branch>'")
-    remote = state["upstream"].split("/", 1)[0] if state["upstream"] else None
-    warning = _fetch(top, remote)
+    branch = state["branch"]
+    base = f"{remote}/{branch}" if remote else "@{u}"
+    fetch_remote = remote or state["upstream"].split("/", 1)[0]
+    warning = _fetch(top, fetch_remote)
     counts = _porcelain(top, untracked=False)  # ahead/behind/oid only: skip the untracked walk
-    if counts["behind"] is None:
-        # A fresh fetch left no branch.ab: @{u} is gone, i.e. the remote branch was deleted.
-        # Reporting "already up to date" here hid a broken upstream.
-        raise GitOpsError(
-            f"upstream {state['upstream']} no longer exists on the remote; "
-            f"set a new one with 'git branch -u <remote>/<branch>'")
-    ahead, behind = counts["ahead"] or 0, counts["behind"]
+    if remote and counts["upstream"] != base:
+        # An explicit remote that is not this branch's upstream: count against the ref the
+        # fetch just moved, and leave the upstream config untouched.
+        ahead, behind = _remote_counts(top, remote, branch)
+    else:
+        if counts["behind"] is None:
+            # A fresh fetch left no branch.ab: @{u} is gone, i.e. the remote branch was deleted.
+            # Reporting "already up to date" here hid a broken upstream.
+            raise GitOpsError(
+                f"upstream {state['upstream']} no longer exists on the remote; "
+                f"set a new one with 'git branch -u <remote>/<branch>'")
+        ahead, behind = counts["ahead"] or 0, counts["behind"]
     old = (counts["oid"] or _ok(top, "rev-parse", "HEAD").strip())[:7]
     if behind == 0:
-        result = {"path": top, "branch": state["branch"], "pulled": 0, "old": old, "new": old,
-                  "ahead": ahead, "behind": 0,
+        result = {"path": top, "branch": branch, "pulled": 0, "old": old, "new": old,
+                  "ahead": ahead, "behind": 0, "remote": fetch_remote,
                   "submodules": _sync_submodules(top) if submodules else None,
                   "note": "already up to date"}
         if warning:
@@ -2351,10 +2543,10 @@ def _pull(top: str, mode: str, submodules: bool) -> dict:
         # Only an explicit rebase replays local commits; the default never rewrites history.
         raise GitOpsError(f"diverged: ahead {ahead}, behind {behind} — pass mode='rebase' to "
                           "replay the local commits, or resolve by hand")
-    # The fetch above already moved @{u}, so merge/rebase it directly: a second `git pull`
+    # The fetch above already moved the ref, so merge/rebase it directly: a second `git pull`
     # would repeat the network round trip and widen the race window for nothing.
     # No local commits: a plain fast-forward, even when the caller asked for rebase.
-    command = ["rebase", "@{u}"] if mode == "rebase" and ahead else ["merge", "--ff-only", "@{u}"]
+    command = ["rebase", base] if mode == "rebase" and ahead else ["merge", "--ff-only", base]
     proc = _run(command, cwd=top, timeout=GIT_TIMEOUT["pull"])
     if proc.returncode != 0:
         advice = (" — resolve by hand (git rebase --continue / --abort)"
@@ -2362,8 +2554,9 @@ def _pull(top: str, mode: str, submodules: bool) -> dict:
         raise GitOpsError(_failure(proc, f"git {command[0]} failed after fetch") + advice)
     final = _porcelain(top, untracked=False)
     new = (final["oid"] or _ok(top, "rev-parse", "HEAD").strip())[:7]
-    result = {"path": top, "branch": state["branch"], "pulled": behind, "old": old, "new": new,
+    result = {"path": top, "branch": branch, "pulled": behind, "old": old, "new": new,
               "ahead": final["ahead"] or 0, "behind": final["behind"] or 0,
+              "remote": fetch_remote,
               "submodules": _sync_submodules(top) if submodules else None}
     if warning:
         result["warning"] = warning

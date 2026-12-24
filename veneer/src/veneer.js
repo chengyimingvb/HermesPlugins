@@ -94,8 +94,8 @@ const VENEER_MESSAGES = {
         hint: '点侧栏「新建会话」、项目行「+」/项目空列表「新建对话」或标签条「+」按下即在按钮上显示加载圈；80ms 内新标签还没出现，就在对话标签条末尾放一个带加载圈的「无标题对话」占位标签、用不透明底色盖住当前对话（旧对话不显示、等待期间不可聚焦/输入）并在窗口顶部显示「正在打开新对话…」小胶囊，真标签到达、对话列活动面板切换或路由变化时同帧替换/撤掉；标签条「+」落在空白草稿标签（核心只前置草稿、不建新标签）时不出占位/盖层并在 80ms 收起；激活 Browser 标签时该「+」不介入；8 秒兜底清理；同一次创建返回前的同入口重复点击被吞掉，不会多开一个标签；创建失败弹错误 toast 时立即清掉，可立刻重试。'
       },
       commands: {
-        label: '快捷指令（输入框「+」菜单）',
-        hint: '在输入框「+」菜单加一行「快捷指令」，点击弹面板列出配置好的指令；点一条即把它的提示词追加到打开它的那个输入框末尾；指令在下方增删改。'
+        label: '快捷指令（输入框「+」旁闪电按钮）',
+        hint: '在输入框「+」右边注入一个闪电按钮，点开面板列出配置好的指令；点一条把同名标签（如 执行）插进输入框，发送时标签展开成提示词；指令（名称 / 色 / 提示词）在下方增删改。'
       }
     },
     enable: '启用此功能',
@@ -131,8 +131,8 @@ const VENEER_MESSAGES = {
         hint: 'The sidebar New chat row, a project row\'s New chat + (or an empty project\'s row) or the tab-strip + shows a spinner from pointerdown; if no new tab appears within 80 ms a loading "Untitled chat" ghost tab is placed at the end of the chat tab strip, an opaque cover hides the current chat (inert while waiting) and an "Opening new chat…" pill appears at the top; all are swapped out on the frame the real tab lands, the active pane of the chat column switches or the route changes; a strip + on an untitled draft tab (core fronts that draft without creating one) paints no ghost or cover and drops at 80 ms, and a Browser tab plus is not a New chat entry; a repeat click on the same entry while its create is pending is swallowed so it cannot open a second tab; a failed create (core\'s error toast) clears the pending state at once so the next click retries; cleared after 8 s at the latest.'
       },
       commands: {
-        label: 'Quick commands (composer + menu)',
-        hint: 'Adds a Quick commands row to the composer + menu; clicking it opens a panel of the configured commands, and picking one appends its prompt to the end of the composer that opened it. Edit the commands below.'
+        label: 'Quick commands (bolt button beside composer +)',
+        hint: 'Adds a bolt button right of the composer + that opens a panel of the configured commands; picking one drops its /name chip into the input, and the prompt replaces it on send. Edit label / command name / colour / prompt below.'
       }
     },
     enable: 'Enable this feature',

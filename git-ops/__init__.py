@@ -201,9 +201,15 @@ _TOOLS = [
     }, "✅"),
     ("git_push", {
         "name": "git_push",
-        "description": "Push the current branch and prove it landed (HEAD == @{u}, ahead == 0). "
-                       "Picks the configured pushRemote on first push. Never forces.",
-        "parameters": {"type": "object", "properties": {"repo": _REPO}},
+        "description": "Push the current branch and prove it landed (HEAD == the pushed "
+                       "remote branch). Picks the configured pushRemote on first push; "
+                       "pass 'remote' to push there instead (validated against the repo's "
+                       "remotes). Never forces.",
+        "parameters": {"type": "object", "properties": {
+            "repo": _REPO,
+            "remote": {"type": "string",
+                       "description": "Remote name to push to (default: the branch's push remote)."},
+        }},
     }, "⬆️"),
     ("git_pull", {
         "name": "git_pull",
@@ -211,9 +217,13 @@ _TOOLS = [
                        "submodule URLs and initialise missing/detached submodules. A submodule "
                        "checked out on a branch stays on it. A diverged branch is refused unless "
                        "mode='rebase', which replays the local commits onto the upstream. A tag "
-                       "force-moved on the remote is reported in 'warning' and never fails the pull.",
+                       "force-moved on the remote is reported in 'warning' and never fails the pull. "
+                       "Pass 'remote' to fetch and fast-forward onto <remote>/<branch> instead "
+                       "of the branch's upstream (the upstream config is left untouched).",
         "parameters": {"type": "object", "properties": {
             "repo": _REPO,
+            "remote": {"type": "string",
+                       "description": "Remote name to pull from (default: the branch's upstream)."},
             "roots": {"type": "array", "items": {"type": "string"},
                       "description": "Batch mode: pull every repo found under these roots, "
                                      "one at a time, parents before their submodules."},
@@ -297,7 +307,8 @@ def register(ctx) -> None:
 
     def h_push(args, **_kw):
         core = _gitops_hot()
-        return _notifying(ctx, "push", core.push, args.get("repo") or ".", cwd())
+        return _notifying(ctx, "push", core.push, args.get("repo") or ".", cwd(),
+                          args.get("remote") or "")
 
     def h_pull(args, **_kw):
         core = _gitops_hot()
@@ -306,7 +317,8 @@ def register(ctx) -> None:
         if args.get("roots"):
             return _notifying(ctx, "pull", core.pull_many, args["roots"], cwd(), mode,
                               submodules, int(args.get("depth") or 6))
-        return _notifying(ctx, "pull", core.pull, args.get("repo") or ".", cwd(), mode, submodules)
+        return _notifying(ctx, "pull", core.pull, args.get("repo") or ".", cwd(), mode, submodules,
+                          args.get("remote") or "")
 
     def h_discard(args, **_kw):
         core = _gitops_hot()

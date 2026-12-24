@@ -121,6 +121,45 @@ def main() -> int:
         run("push", "origin", "--delete", "api-remote", cwd=fx.work, env=fx.env)
         run("fetch", "--prune", "origin", cwd=fx.work, env=fx.env)
 
+        # 远端下拉：/remotes 报出活跃的推送 / 拉取远端；/remote 一次写 pushRemote 与 upstream。
+        mirror = fx._bare("api-mirror.git")
+        run("remote", "add", "mirror", str(mirror), cwd=fx.work, env=fx.env)
+        r = client.get(f"{BASE}/remotes", params={"repo": ".", "cwd": work}).json()
+        rnames = [x["name"] for x in r["data"]["remotes"]] if r.get("ok") else []
+        check("GET /remotes lists the configured remotes",
+              r.get("ok") and "origin" in rnames and "mirror" in rnames, r)
+        check("GET /remotes names the active push/pull remotes",
+              bool(r.get("ok")) and r["data"]["active"] == {"push": "origin", "pull": "origin"}, r)
+        r = client.post(f"{BASE}/remote",
+                        json={"repo": ".", "remote": "mirror", "cwd": work}).json()
+        check("POST /remote refuses a remote with no branch to track yet",
+              not r.get("ok") and "has no branch" in r.get("error", ""), r)
+        run("push", "mirror", "main", cwd=fx.work, env=fx.env)
+        announced = []
+        real_announce = api._announce
+        api._announce = lambda kind, data: announced.append((kind, (data or {}).get("path")))
+        try:
+            r = client.post(f"{BASE}/remote",
+                            json={"repo": ".", "remote": "mirror", "cwd": work}).json()
+        finally:
+            api._announce = real_announce
+        check("POST /remote unifies push and pull on one remote",
+              r.get("ok") and r["data"]["remote"] == "mirror"
+              and r["data"]["upstream"] == "mirror/main", r)
+        check("POST /remote announces a branch change",
+              [k for k, _ in announced] == ["branch"], announced)
+        r = client.get(f"{BASE}/remotes", params={"repo": ".", "cwd": work}).json()
+        check("GET /remotes reports the unified active remote",
+              bool(r.get("ok")) and r["data"]["active"] == {"push": "mirror", "pull": "mirror"}, r)
+        r = client.post(f"{BASE}/remote",
+                        json={"repo": ".", "remote": "nowhere", "cwd": work}).json()
+        check("POST /remote refuses an unknown remote",
+              not r.get("ok") and "no remote named" in r.get("error", ""), r)
+        r = client.post(f"{BASE}/remote",
+                        json={"repo": ".", "remote": "origin", "cwd": work}).json()
+        check("POST /remote switches the unified remote back to origin",
+              r.get("ok") and r["data"]["upstream"] == "origin/main", r)
+
         # 刷新按钮走 fresh=1：walk memo 还在有效期内也要重新走盘，否则新建的仓库看不见。
         r = client.get(f"{BASE}/repos", params={"roots": str(fx.root), "cwd": work,
                                                 "fresh": "true"}).json()
@@ -238,6 +277,16 @@ def main() -> int:
         r = client.post(f"{BASE}/push", json={"repo": ".", "cwd": work}).json()
         check("POST /push verified", r.get("ok") and r["data"]["verified"], r)
 
+        r = client.post(f"{BASE}/push",
+                        json={"repo": ".", "cwd": work, "remote": "mirror"}).json()
+        check("POST /push with an explicit remote pushes there and verifies",
+              r.get("ok") and r["data"]["remote"] == "mirror" and r["data"]["verified"], r)
+        r = client.post(f"{BASE}/push",
+                        json={"repo": ".", "cwd": work, "remote": "nowhere"}).json()
+        check("POST /push refuses an unknown remote",
+              not r.get("ok") and "no remote named" in r.get("error", ""), r)
+        run("remote", "remove", "mirror", cwd=fx.work, env=fx.env)
+
         r = client.post(f"{BASE}/pull",
                         json={"repo": ".", "cwd": work, "submodules": False}).json()
         check("POST /pull no-op", r.get("ok") and r["data"]["behind"] == 0, r)
@@ -302,7 +351,7 @@ def main() -> int:
                         json={"repo": ".", "cwd": work, "submodules": True}).json()
         commands = [entry.get("cmd") for entry in (r.get("log") or [])]
         check("POST /pull carries the git trace for the log drawer",
-              r.get("ok") and "git fetch --prune --tags origin" in commands, commands)
+              r.get("ok") and "git fetch --prune --tags -- origin" in commands, commands)
         check("the trace keeps the submodule sync a pull really ran",
               any(c.startswith("git submodule sync") for c in commands), commands)
         r = client.get(f"{BASE}/status", params={"repo": ".", "cwd": work}).json()

@@ -373,7 +373,9 @@ def commit(payload: dict = Body(...)) -> dict[str, Any]:
 
 @router.post("/push")
 def push(payload: dict = Body(...)) -> dict[str, Any]:
-    return _mutating("push", "push", payload.get("repo") or ".", _base(payload.get("cwd")))
+    """Push to the named remote, or the branch's configured push remote when omitted."""
+    return _mutating("push", "push", payload.get("repo") or ".", _base(payload.get("cwd")),
+                     payload.get("remote") or "")
 
 
 @router.post("/pull")
@@ -391,7 +393,8 @@ def pull(payload: dict = Body(...)) -> dict[str, Any]:
             return gitops.pull_many(payload["roots"], cwd, mode, submodules, depth)
         # scan() owns the clamp (MAX_SCAN_DEPTH); a second one here only drifted from it.
         return _mutating("pull", _pull_many)
-    return _mutating("pull", "pull", payload.get("repo") or ".", cwd, mode, submodules)
+    return _mutating("pull", "pull", payload.get("repo") or ".", cwd, mode, submodules,
+                     payload.get("remote") or "")
 
 
 @router.get("/branches")
@@ -418,6 +421,19 @@ def switch_remote_branch(payload: dict = Body(...)) -> dict[str, Any]:
     """Check out a remote-tracking branch: a local twin if it exists, else a new tracking branch."""
     return _mutating("branch", "switch_remote_branch", payload.get("repo") or ".",
                      payload.get("remote_branch") or "", _base(payload.get("cwd")))
+
+
+@router.get("/remotes")
+def remotes(repo: str = Query("."), cwd: str = Query("")) -> dict[str, Any]:
+    """Configured remotes, and which one this branch pushes to and pulls from."""
+    return _envelope(gitops.remotes, repo, _base(cwd))
+
+
+@router.post("/remote")
+def set_remote(payload: dict = Body(...)) -> dict[str, Any]:
+    """Make one remote the branch's remote for both push and pull (writes git's own config)."""
+    return _mutating("branch", "set_remote", payload.get("repo") or ".",
+                     payload.get("remote") or "", _base(payload.get("cwd")))
 
 
 @router.post("/operation")
