@@ -7764,8 +7764,10 @@ const TOOL_REF_RE = /@tool:(`[^`\n]+`|"[^"\n]+"|'[^'\n]+'|\S+)/g
 /** Literal code regions: fenced blocks (``` / ~~~, 3+ chars) and `inline code` spans.
  *  A ref written inside one of these is example text, not a command. */
 const CODE_REGION_RE = new RegExp(
-  '^[ \\t]{0,3}(`{3,}|~{3,})[^\\n]*(?:\\n[\\s\\S]*?(?:^[ \\t]{0,3}\\1[ \\t]*(?=\\n|$)|(?![\\s\\S])))?' +
-  '|(`+)[\\s\\S]*?\\2',
+  // A closing fence is the same char as the opening one and AT LEAST as long
+  // (\1 is the opening run, \2 its char): a longer ````` closes a ```` block.
+  '^[ \\t]{0,3}(([`~])\\2{2,})[^\\n]*(?:\\n[\\s\\S]*?(?:^[ \\t]{0,3}\\1\\2*[ \\t]*(?=\\n|$)|(?![\\s\\S])))?' +
+  '|(`+)[\\s\\S]*?\\3',
   'gm'
 )
 
@@ -7962,7 +7964,8 @@ const DEFAULT_COMMANDS = [
   { label: '总结', prompt: '总结一下上面内容。', color: 'spec' },
   { label: '问答', prompt: '只读回答，不做修改：', color: 'ask' },
   { label: '查一下', prompt: '只读排查，先不修改：', color: 'ask' },
-  { label: '修改', prompt: '按下面说的修改：', color: 'neutral' }
+  { label: '修改', prompt: '按下面说的修改：', color: 'neutral' },
+  { label: '提交并推送', prompt: '提交并推送当前对话修改/增加/删除的文件。', color: 'neutral' }
 ]
 
 const PREF_DEFAULTS = { commands: DEFAULT_COMMANDS.map(command => ({ ...command })) }
@@ -7984,7 +7987,7 @@ const MESSAGES = {
       untitled: '未命名',
       remove: '删除',
       limit: n => `最多 ${n} 条`,
-      droppedHint: '标签显示的就是这里填的名称，名称须唯一；点击后输入框里出现同名标签，发送时标签替换为该条提示词。保存时名称或提示词为空、名称重复的行会被丢弃；面板按下方顺序横排显示。',
+      droppedHint: '标签显示的就是这里填的名称，名称须唯一；点击后输入框里出现同名标签，发送时标签替换为该条提示词。保存时名称或提示词为空、名称重复的行会被丢弃；面板按颜色分组横排（色板顺序），同色内按下方顺序。',
       colors: {
         neutral: '默认（Agent，无色）',
         ask: 'Ask（绿）',
@@ -8014,7 +8017,7 @@ const MESSAGES = {
       untitled: 'Untitled',
       remove: 'Remove',
       limit: n => `Up to ${n}`,
-      droppedHint: 'The chip shows this name, so names must be unique; picking one drops a chip by that name into the input and the prompt replaces it on send. Rows with an empty name or prompt, or a duplicate name, are dropped when saving; the panel lays the list below out in one row in this order.',
+      droppedHint: 'The chip shows this name, so names must be unique; picking one drops a chip by that name into the input and the prompt replaces it on send. Rows with an empty name or prompt, or a duplicate name, are dropped when saving; the panel groups the list below by colour (palette order), keeping this order inside one colour.',
       colors: {
         neutral: 'Default (Agent, no tint)',
         ask: 'Ask (green)',
@@ -8068,12 +8071,27 @@ function hasOwn(object, key) {
   return Object.prototype.hasOwnProperty.call(object, key)
 }
 
+/** The one canonical form of a command label: whitespace squeezed to single
+ *  spaces (the composer's ref value and the chip token are compared in this
+ *  form), and a label that holds whitespace AND every quote style the `@tool:`
+ *  ref grammar can quote with cannot be written as a ref at all, so its quotes
+ *  and spaces are dropped instead of minting a token no `\S+` value can carry. */
+function labelText(raw) {
+  const value = String(raw == null ? '' : raw)
+    .replace(/\s+/g, ' ')
+    .trim()
+
+  return /\s/.test(value) && ['`', '"', "'"].every(quote => value.includes(quote))
+    ? value.replace(/[`"']/g, '').replace(/\s+/g, '')
+    : value
+}
+
 function normalizeCommand(raw) {
   if (!raw || typeof raw !== 'object') {
     return null
   }
 
-  const label = typeof raw.label === 'string' ? raw.label.trim().slice(0, LABEL_MAX) : ''
+  const label = typeof raw.label === 'string' ? labelText(raw.label).slice(0, LABEL_MAX) : ''
   const prompt = typeof raw.prompt === 'string' ? raw.prompt.trim().slice(0, PROMPT_MAX) : ''
   const rawColor = typeof raw.color === 'string' ? raw.color : ''
   const color = hasOwn(CHIP_COLORS, rawColor)
@@ -8160,27 +8178,17 @@ const $prefs = atom(PREF_DEFAULTS)
 /** The `@tool:` ref a picked command drops into the draft: its label, quoted
  *  the way the composer's ref pattern reads a value that holds whitespace. */
 function chipToken(label) {
-  const value = String(label || '')
-    .replace(/\s+/g, ' ')
-    .trim()
+  const value = labelText(label)
 
   if (!value) {
     return ''
   }
 
-  if (!/\s/.test(value)) {
-    return `@tool:${value}`
-  }
+  // labelText leaves a whitespace label without at least one quote style, so
+  // the quoted value never contains a separator the `\S+` reader would cut at.
+  const quote = /\s/.test(value) ? ['`', '"', "'"].find(mark => !value.includes(mark)) || '' : ''
 
-  for (const quote of ['`', '"', "'"]) {
-    if (!value.includes(quote)) {
-      return `@tool:${quote}${value}${quote}`
-    }
-  }
-
-  // Every quote style is taken: drop them; the value still matches the label
-  // after the same squeeze.
-  return `@tool:${value.replace(/[`"']/g, '')}`
+  return `@tool:${quote}${value}${quote}`
 }
 
 /** The label an `@tool:` ref value carries (unquoted, whitespace squeezed). */
@@ -8390,13 +8398,27 @@ function pickCommand(command, target) {
   )
 }
 
+/** Panel order: grouped by palette colour (the mode order of CHIP_COLOR_KEYS,
+ *  unknown tints as neutral), settings order kept inside one colour. */
+function sortByColor(commands) {
+  return commands
+    .map((command, index) => ({ command, index }))
+    .sort((a, b) => {
+      const rankA = Math.max(0, CHIP_COLOR_KEYS.indexOf(a.command.color))
+      const rankB = Math.max(0, CHIP_COLOR_KEYS.indexOf(b.command.color))
+
+      return rankA - rankB || a.index - b.index
+    })
+    .map(entry => entry.command)
+}
+
 /** Build one panel element from the current prefs (plain DOM; labels/prompts
  *  go in as text/attributes, never as markup). */
 function buildPanel(target) {
   const panel = nodeElement('div', { [PANEL_ATTR]: '', role: 'region', 'aria-label': translate('menuLabel') })
   const lane = nodeElement('div', { 'data-veneer-qc-lane': '' })
   const current = $prefs.get()
-  const commands = (current && current.commands) || []
+  const commands = sortByColor((current && current.commands) || [])
 
   if (!commands.length) {
     lane.appendChild(nodeElement('span', { 'data-veneer-qc-empty': '' }, translate('empty')))

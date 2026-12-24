@@ -1747,6 +1747,30 @@ class GitOpsTests(unittest.TestCase):
             gitops.pull(".", str(repo), "ff", False, "nowhere")
         self.assertIn("no remote named", str(ctx.exception))
 
+    def test_pull_reports_ahead_behind_against_the_explicit_remote_it_pulled(self):
+        """显式 remote 拉取：快进后的 ahead/behind 仍按该 remote 计，而不是未改动的 upstream。"""
+        repo = self._remote_fixture("pull-explicit-base")
+        other = self.fx.root / "pull-explicit-base-other"
+        run("clone", str(self.fx.root / "pull-explicit-base-origin.git"), str(other),
+            env=self.fx.env)
+        (other / "o.txt").write_text("o\n", encoding="utf-8")
+        run("add", "o.txt", cwd=other, env=self.fx.env)
+        run("commit", "-m", "feat: origin 上的新提交", cwd=other, env=self.fx.env)
+        run("push", "origin", "main", cwd=other, env=self.fx.env)
+        self.fx.write(repo, "l.txt", "l\n")
+        run("add", "l.txt", cwd=repo, env=self.fx.env)
+        run("commit", "-m", "feat: 本地提交", cwd=repo, env=self.fx.env)
+
+        pulled = gitops.pull(".", str(repo), "rebase", False, "origin")
+        self.assertEqual(pulled["pulled"], 1, pulled)
+        # 相对 origin/main：本地重放 1 个提交（相对未改动的 upstream github 是 2 个）。
+        self.assertEqual((pulled["ahead"], pulled["behind"]), (1, 0), pulled)
+        self.assertEqual(run("rev-parse", "--abbrev-ref", "@{u}", cwd=repo,
+                             env=self.fx.env).stdout.strip(), "github/main")
+        again = gitops.pull(".", str(repo), "ff", False, "origin")
+        self.assertEqual((again["ahead"], again["behind"]), (1, 0), again)
+        self.assertEqual(again["note"], "already up to date")
+
     def test_a_remote_name_shaped_like_an_option_never_reaches_git(self):
         """以 - 开头的远端名/显式 remote 必须被拒，fetch 的远端参数前有 --。"""
         probe = self.fx.root / "dash-remote"
@@ -1840,6 +1864,55 @@ class GitOpsTests(unittest.TestCase):
         self.assertNotEqual(run("rev-parse", "refs/heads/main", cwd=sub_default,
                                 env=self.fx.env).stdout.strip(), head,
                             "显式远端推送不该落到子模块的默认远端")
+
+    def test_an_unpublished_submodule_probes_its_remotes_once(self):
+        """子模块推送：「有没有远端」和「父仓库显式远端是否匹配」共用一次 git remote。"""
+        sub_bare = self.fx._bare("sub-remote-once.git")
+        seed = self.fx._clone(sub_bare, "sub-remote-once-seed")
+        self.fx.write(seed, "s.txt", "s\n")
+        run("add", "s.txt", cwd=seed, env=self.fx.env)
+        run("commit", "-m", "chore: seed", cwd=seed, env=self.fx.env)
+        run("push", "-u", "origin", "main", cwd=seed, env=self.fx.env)
+        sub_named = self.fx._bare("sub-remote-once-named.git")
+
+        parent = self.fx.root / "sub-remote-once-parent"
+        run("init", "-b", "main", str(parent), env=self.fx.env)
+        run("remote", "add", "origin", str(self.fx._bare("sub-remote-once-parent-origin.git")),
+            cwd=parent, env=self.fx.env)
+        run("remote", "add", "github", str(self.fx._bare("sub-remote-once-parent-github.git")),
+            cwd=parent, env=self.fx.env)
+        run("-c", "protocol.file.allow=always", "submodule", "add", str(sub_bare), "lib",
+            cwd=parent, env=self.fx.env)
+        run("commit", "-m", "chore: add submodule", cwd=parent, env=self.fx.env)
+        sub = parent / "lib"
+        run("checkout", "main", cwd=sub, env=self.fx.env)
+        run("branch", "--set-upstream-to=origin/main", "main", cwd=sub, env=self.fx.env)
+        run("remote", "add", "github", str(sub_named), cwd=sub, env=self.fx.env)
+        self.fx.write(sub, "inner.txt", "i\n")
+        run("add", "inner.txt", cwd=sub, env=self.fx.env)
+        run("commit", "-m", "feat: 子模块改动", cwd=sub, env=self.fx.env)
+        head = run("rev-parse", "HEAD", cwd=sub, env=self.fx.env).stdout.strip()
+
+        calls = []
+        real = gitops._run
+
+        def spy(args, cwd=None, timeout=60):
+            if args and args[0] == "remote":
+                calls.append((os.path.normcase(str(cwd or "")), list(args)))
+            return real(args, cwd, timeout)
+
+        gitops._run = spy
+        try:
+            out = gitops._push_submodules(str(parent), "github")
+        finally:
+            gitops._run = real
+        mine = [c for c in calls if c[0] == os.path.normcase(str(sub))]
+        # 一次决定「有没有远端 / 显式远端是否匹配」，余下一次是 _push 自己的远端校验。
+        self.assertEqual(len(mine), 2, calls)
+        entry = {e["path"]: e for e in out}["lib"]
+        self.assertTrue(entry.get("verified"), out)
+        self.assertEqual(run("rev-parse", "refs/heads/main", cwd=sub_named,
+                             env=self.fx.env).stdout.strip(), head)
 
     def test_remote_counts_blames_a_missing_ref_only_when_the_ref_is_missing(self):
         """rev-list 失败不等于「远端无此分支」：ref 还在时报出真实失败。"""

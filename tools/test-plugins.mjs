@@ -956,6 +956,305 @@ async function gitopsRemoteBranchMenuChecks() {
     source.includes("upstream: status ? status.upstream : ''"))
 }
 
+// ── 2e-4. git-ops · the branch-remote menu inside the pane (shipped source) ──
+/**
+ * The row above the branch switchers: it quotes the remote a push resolves to (or 「无远端」),
+ * reads /remotes on mount and again when the menu opens — never by a timer — names a push/pull
+ * split in the header and on the row that answers it, posts exactly one /remote for a pick
+ * (then re-reads the list), and toasts the switch or the refusal's message.
+ */
+async function gitopsRemoteMenuChecks() {
+  console.log('\n[logic] git-ops · branch-remote menu in the pane (shipped source)')
+
+  const source = fs.readFileSync(path.join(REPO, 'git-ops', 'desktop', 'plugin.js'), 'utf8')
+  const line = name => {
+    const at = source.indexOf(`\nconst ${name} = `)
+
+    return at < 0 ? null : source.slice(at + 1, source.indexOf('\n', at + 1))
+  }
+  const menu = extract(source, ['function RemoteMenu(', '\nfunction GitPane() {'])
+  const stroke = line('STROKE')
+  const muted = line('MUTED')
+  const encLine = line('enc')
+
+  if (!menu || !stroke || !muted || !encLine) {
+    fail('could not extract RemoteMenu / STROKE / MUTED / enc')
+
+    return
+  }
+
+  const listing = {
+    path: '/w/repo', branch: 'main',
+    active: { push: 'origin', pull: 'origin' },
+    remotes: [
+      { name: 'origin', url: 'https://example.com/repo.git', push: true, pull: true },
+      { name: 'github', url: 'https://example.com/other.git', push: false, pull: false }
+    ]
+  }
+  const splitListing = {
+    path: '/w/repo', branch: 'main',
+    active: { push: 'origin', pull: 'github' },
+    remotes: [
+      { name: 'origin', url: 'https://example.com/repo.git', push: true, pull: false },
+      { name: 'github', url: 'https://example.com/other.git', push: false, pull: true }
+    ]
+  }
+
+  const build = ({ repo = '/w/repo', disabled = false, onFetch = null } = {}) => {
+    const state = { notified: [], calls: [], changed: [] }
+    const host = { notify: message => state.notified.push(message) }
+    const hooks = []
+    let at = 0
+
+    const api = async (route, body) => {
+      state.calls.push({ route, body })
+      if (onFetch) return onFetch(route, body)
+
+      return route.startsWith('/remotes')
+        ? listing
+        : { path: repo, branch: 'main', remote: 'github', upstream: 'github/main', push_remote: 'github' }
+    }
+    const sameDeps = (a, b) => Array.isArray(a) && Array.isArray(b) && a.length === b.length
+      && a.every((value, index) => Object.is(value, b[index]))
+    const slot = init => {
+      const index = at++
+      if (!(index in hooks)) hooks[index] = init()
+
+      return hooks[index]
+    }
+    const useState = initial => {
+      const box = slot(() => ({ value: typeof initial === 'function' ? initial() : initial }))
+
+      return [box.value, next => { box.value = typeof next === 'function' ? next(box.value) : next }]
+    }
+    const useRef = initial => slot(() => ({ current: initial }))
+    const useCallback = (fn, deps) => {
+      const box = slot(() => ({ fn, deps, ready: true }))
+
+      if (box.deps === undefined || !sameDeps(deps, box.deps)) {
+        box.fn = fn
+        box.deps = deps
+      }
+
+      return box.fn
+    }
+    const useEffect = (fn, deps) => {
+      const box = slot(() => ({ deps: undefined, cleanup: null }))
+
+      if (box.deps === undefined || !sameDeps(deps, box.deps)) {
+        box.deps = deps
+        if (typeof box.cleanup === 'function') box.cleanup()
+        box.cleanup = fn()
+      }
+    }
+    const part = name => (props, key) => ({ type: name, props, key })
+    const MenuItem = part('DropdownMenuItem')
+    const t = (key, ...args) => {
+      const value = ({
+        'remote.menu': 'switch-remote', 'remote.none': 'no-remote', 'remote.loading': 'remote-loading',
+        'remote.empty': 'no-remotes', 'remote.mismatch': 'push-pull-split',
+        'remote.push': 'push-side', 'remote.pull': 'pull-side',
+        'remote.switched': name => `switched:${name}`,
+        'remote.switchFailed': why => `failed:${why}`,
+        'branch.failed': 'failed', 'chip.label': 'Git'
+      })[key] ?? key
+
+      return typeof value === 'function' ? value(...args) : value
+    }
+
+    const rendered = new Function(
+      'ID', 'host', 'usePluginI18n', 'jsx', 'jsxs', 'Codicon', 'console', 'api',
+      'useState', 'useRef', 'useCallback', 'useEffect',
+      'DropdownMenu', 'DropdownMenuTrigger', 'DropdownMenuContent', 'DropdownMenuItem',
+      `${[stroke, muted, encLine, menu].join('\n')}\nreturn { RemoteMenu }`
+    )(
+      'git-ops', host, () => t,
+      (type, props, key) => ({ type, props, key }),
+      (type, props, key) => ({ type, props, key }),
+      'Codicon', { warn() {} }, api,
+      useState, useRef, useCallback, useEffect,
+      part('DropdownMenu'), part('DropdownMenuTrigger'), part('DropdownMenuContent'),
+      MenuItem
+    )
+
+    let tree = null
+    const props = { repo, cwd: repo, disabled, onChanged: data => state.changed.push(data) }
+    const render = () => {
+      at = 0
+
+      return (tree = rendered.RemoteMenu({ ...props }))
+    }
+    const trigger = () => tree.props.children[0].props.children
+    const content = () => tree.props.children[1]
+    const flatten = node => !node || typeof node !== 'object'
+      ? []
+      : [node, ...(Array.isArray(node.props?.children)
+        ? node.props.children.flatMap(flatten)
+        : node.props?.children ? flatten(node.props.children) : [])]
+    const rows = () => flatten(content()).filter(child => child.type === MenuItem)
+    const body = () => content().props.children[1]
+    const labelOf = () => trigger().props.children[1].props.children
+    const headerStatus = () => content().props.children[0].props.children[1].props.children
+
+    return { state, props, render, trigger, content, rows, body, labelOf, headerStatus }
+  }
+  const tick = () => new Promise(done => setTimeout(done, 0))
+  const settle = async () => { for (let i = 0; i < 4; i += 1) await tick() }
+
+  {
+    const ctx = build()
+    ctx.render()
+    check('the remote row reads /remotes on mount, before any click',
+      ctx.state.calls.length === 1
+        && ctx.state.calls[0].route === '/remotes?repo=%2Fw%2Frepo&cwd=%2Fw%2Frepo',
+      JSON.stringify(ctx.state.calls))
+    ctx.render()
+    check('the row says it is reading while the list is in flight', ctx.labelOf() === 'remote-loading',
+      ctx.labelOf())
+    await settle()
+    ctx.render()
+    check('the row quotes the remote a push resolves to', ctx.labelOf() === 'origin', ctx.labelOf())
+    check('no split tag when push and pull agree', ctx.headerStatus() === '', ctx.headerStatus())
+    ctx.render().props.onOpenChange(true)
+    await settle()
+    ctx.render()
+    check('opening the menu re-reads the remote list', ctx.state.calls.length === 2,
+      JSON.stringify(ctx.state.calls))
+  }
+
+  {
+    const ctx = build()
+    ctx.render()
+    await settle()
+    ctx.render().props.onOpenChange(true)
+    await settle()
+    ctx.render()
+    check('every configured remote is a row', ctx.rows().length === 2, `${ctx.rows().length} rows`)
+    const rows = ctx.rows()
+    check('the current remote is checked and not clickable, the other is clickable',
+      rows[0].props.disabled === true && rows[0].props.children[0].props.name === 'check'
+        && rows[1].props.disabled === false && rows[1].props.children[0].props.name === 'cloud')
+    check('rows with agreeing push and pull carry no side tag',
+      rows[0].props.children[2] === null && rows[1].props.children[2] === null)
+
+    rows[1].props.onSelect()
+    await settle()
+    const posts = ctx.state.calls.filter(call => call.route === '/remote')
+    check('a pick posts exactly one /remote for that remote',
+      posts.length === 1 && posts[0].body.repo === '/w/repo'
+        && posts[0].body.remote === 'github' && posts[0].body.cwd === '/w/repo',
+      JSON.stringify(ctx.state.calls))
+    check('a pick toasts the switch and reports it through onChanged',
+      ctx.state.notified.length === 1 && ctx.state.notified[0].message === 'switched:github'
+        && ctx.state.notified[0].kind === 'success'
+        && ctx.state.changed.length === 1 && ctx.state.changed[0].remote === 'github',
+      JSON.stringify([ctx.state.notified, ctx.state.changed]))
+    check('a pick closes the menu and re-reads the list',
+      ctx.render().props.open === false
+        && ctx.state.calls.filter(call => call.route.startsWith('/remotes')).length === 3,
+      JSON.stringify(ctx.state.calls.map(call => call.route)))
+  }
+
+  {
+    const ctx = build({
+      onFetch: route => (route.startsWith('/remotes') ? splitListing : { remote: 'github' })
+    })
+    ctx.render()
+    await settle()
+    ctx.render()
+    check('a push/pull split is named in the header and on the row that answers it',
+      ctx.labelOf() === 'origin' && ctx.headerStatus() === 'push-pull-split'
+        && ctx.rows()[0].props.children[2].props.children === 'push-side'
+        && ctx.rows()[1].props.children[2].props.children === 'pull-side',
+      `${ctx.labelOf()} ${ctx.headerStatus()}`)
+    check('neither side of a split row is the current remote while the two disagree',
+      ctx.rows().every(row => row.props.disabled === false))
+  }
+
+  {
+    const ctx = build({ disabled: true })
+    ctx.render()
+    await settle()
+    ctx.render().props.onOpenChange(true)
+    await settle()
+    check('a busy pane opens no remote menu',
+      ctx.state.calls.length === 1 && ctx.render().props.open === false,
+      JSON.stringify(ctx.state.calls))
+  }
+
+  {
+    const ctx = build({
+      onFetch: route => {
+        if (route.startsWith('/remotes')) return listing
+
+        throw new Error('boom')
+      }
+    })
+    ctx.render()
+    await settle()
+    ctx.render().props.onOpenChange(true)
+    await settle()
+    ctx.render()
+    ctx.rows()[1].props.onSelect()
+    await settle()
+    check('a refused pick toasts the reason, keeps the menu open and reports no change',
+      ctx.state.notified[0]?.kind === 'error'
+        && ctx.state.notified[0]?.message === 'failed:boom'
+        && ctx.state.changed.length === 0
+        && ctx.render().props.open === true,
+      JSON.stringify([ctx.state.notified, ctx.state.changed]))
+  }
+
+  {
+    const ctx = build({
+      onFetch: () => {
+        throw new Error('nope')
+      }
+    })
+    ctx.render()
+    await settle()
+    ctx.render()
+    check('a failed read is shown instead of an empty list',
+      ctx.headerStatus() === 'failed' && ctx.body().props.children === 'nope',
+      `${ctx.headerStatus()} ${JSON.stringify(ctx.body().props.children)}`)
+  }
+
+  {
+    const ctx = build({
+      onFetch: route => (route.startsWith('/remotes')
+        ? { path: '/w/repo', branch: 'main', active: { push: '', pull: '' }, remotes: [] }
+        : null)
+    })
+    ctx.render()
+    await settle()
+    ctx.render().props.onOpenChange(true)
+    await settle()
+    ctx.render()
+    check('a repo with no remote configured says so',
+      ctx.labelOf() === 'no-remote' && ctx.rows().length === 0
+        && ctx.body().props.children === 'no-remotes',
+      `${ctx.labelOf()} ${JSON.stringify(ctx.body().props.children)}`)
+  }
+
+  {
+    const ctx = build({ repo: '' })
+    ctx.render()
+    await settle()
+    ctx.render()
+    check('without a repo the row says no remote and reads nothing',
+      ctx.state.calls.length === 0 && ctx.labelOf() === 'no-remote', ctx.labelOf())
+  }
+
+  // Wiring on the comment-stripped source: the row sits in the pane above the branch switchers,
+  // gated by the same busy/pending latch as every other mutation entry point.
+  {
+    const live = source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')
+    check('the pane mounts RemoteMenu with the repo, cwd, busy gate and refresh hook',
+      /jsx\(RemoteMenu, \{[\s\S]{0,160}repo: repoReady \? repo : '',[\s\S]{0,80}cwd: base,[\s\S]{0,120}disabled: Boolean\(busy\) \|\| Boolean\(pending\),[\s\S]{0,420}onChanged: \(\) => \{/
+        .test(live) && live.includes('}, `${repo}:remote-pick`)'))
+  }
+}
+
 // ── 2f. git-ops · the browser door for page files (shipped source) ───────────
 /**
  * Four rules decide whether a click lands in the browser or the editor, and each fails SILENTLY:
@@ -7206,7 +7505,7 @@ async function quickCommandsChecks() {
   const wrapped =
     `function build() {\n${body.slice(0, moduleReturn)}const plugin = {${body.slice(moduleReturn + 'return {'.length)}\n` +
     'return { plugin, ID, PREF_KEY, PREF_DEFAULTS, DEFAULT_COMMANDS, MAX_COMMANDS, LABEL_MAX, PROMPT_MAX, ' +
-    'sentence, chipToken, refLabel, expandTokens, TOOL_REF_RE, ' +
+    'sentence, chipToken, refLabel, expandTokens, TOOL_REF_RE, sortByColor, ' +
     'STYLE_ID, CSS, CHIP_COLORS, CHIP_COLOR_KEYS, MESSAGES, FALLBACK_STRINGS, normalizeCommand, normalizeCommands, ' +
     'readPrefsFrom, savePrefs, chipStyle, focusedSession, clearButtonActive, togglePanel, scanComposers, ' +
     'createButton, closePanel, buildPanel, BUTTON_ATTR, PANEL_ATTR, CHIP_ATTR, ICON, SettingsPage }\n}'
@@ -7537,9 +7836,36 @@ async function quickCommandsChecks() {
       api.chipToken('查 一下') === '@tool:`查 一下`' &&
       api.chipToken('a"b c') === "@tool:`a\"b c`" &&
       api.chipToken('') === '' &&
+      api.chipToken('a`b c') === '@tool:"a`b c"' &&
       api.refLabel('`查 一下`') === '查 一下' &&
       api.refLabel('执行') === '执行'
   )
+  // A label's internal runs of whitespace are squeezed on save, so the stored
+  // label, the token written into the draft and the value read back all agree.
+  {
+    const spaced = api.normalizeCommand({ label: '  查   一下\t指令 ', prompt: 'P' })
+    const token = api.chipToken(spaced.label)
+    const raw = [...token.matchAll(new RegExp(api.TOOL_REF_RE.source, 'g'))][0]
+    check(
+      'internal whitespace is squeezed on save so a label round-trips through its own chip token',
+      spaced.label === '查 一下 指令' &&
+        token === '@tool:`查 一下 指令`' &&
+        Boolean(raw) && raw[0] === token && api.refLabel(raw[1]) === spaced.label,
+      `${JSON.stringify(spaced.label)} ${token} ${raw && raw[1]}`
+    )
+    // Whitespace + every quote style: no quote style is free, so the label is
+    // canonicalised to a form a `\S+` ref value can carry and still expand.
+    const allQuotes = api.normalizeCommand({ label: `a\`b"c'd e`, prompt: 'P' })
+    const allQuotesToken = api.chipToken(allQuotes.label)
+    check(
+      'a label with whitespace and all three quote styles still yields one \\S+ ref value',
+      allQuotes.label === 'abcde' &&
+        allQuotesToken === '@tool:abcde' &&
+        !/\s/.test(allQuotesToken.slice('@tool:'.length)) &&
+        api.refLabel(allQuotesToken.slice('@tool:'.length)) === allQuotes.label,
+      `${JSON.stringify(allQuotes.label)} ${allQuotesToken}`
+    )
+  }
   const many = Array.from({ length: api.MAX_COMMANDS + 15 }, (_, index) => ({ label: `L${index}`, prompt: 'P' }))
   check('the list is capped at MAX_COMMANDS', api.readPrefsFrom({ commands: many }).commands.length === api.MAX_COMMANDS)
   const longRow = api.normalizeCommand({ label: 'x'.repeat(api.LABEL_MAX + 10), prompt: 'y'.repeat(api.PROMPT_MAX + 10) })
@@ -7707,9 +8033,9 @@ async function quickCommandsChecks() {
 
   api.savePrefs({
     commands: [
-      { label: '运行它', prompt: '请执行这个方案', color: 'ask' },
-      { label: '查一下', prompt: '定位到出问题的位置', color: 'plan' },
-      { label: '随手', prompt: '随便说两句', color: 'neutral' }
+      { label: '运行它', prompt: '请执行这个方案', color: 'neutral' },
+      { label: '查一下', prompt: '定位到出问题的位置', color: 'ask' },
+      { label: '随手', prompt: '随便说两句', color: 'plan' }
     ]
   })
   injected.click()
@@ -7745,9 +8071,9 @@ async function quickCommandsChecks() {
   )
   check(
     'chips are tinted from their palette colour through the inline --veneer-qc-* vars',
-    chips[0].style.props['--veneer-qc-bg'] === api.CHIP_COLORS.ask.bg &&
-      chips[1].style.props['--veneer-qc-bg'] === api.CHIP_COLORS.plan.bg &&
-      chips[2].style.props['--veneer-qc-bg'] === api.CHIP_COLORS.neutral.bg
+    chips[0].style.props['--veneer-qc-bg'] === api.CHIP_COLORS.neutral.bg &&
+      chips[1].style.props['--veneer-qc-bg'] === api.CHIP_COLORS.ask.bg &&
+      chips[2].style.props['--veneer-qc-bg'] === api.CHIP_COLORS.plan.bg
   )
 
   chips[0].click()
@@ -7772,9 +8098,32 @@ async function quickCommandsChecks() {
   )
   api.savePrefs({
     commands: [
-      { label: '运行它', prompt: '请执行这个方案', color: 'ask' },
-      { label: '查一下', prompt: '定位到出问题的位置', color: 'plan' },
-      { label: '随手', prompt: '随便说两句', color: 'neutral' }
+      { label: 'A', prompt: 'pa', color: 'spec' },
+      { label: 'B', prompt: 'pb', color: 'neutral' },
+      { label: 'C', prompt: 'pc', color: 'debug' },
+      { label: 'D', prompt: 'pd', color: 'ask' }
+    ]
+  })
+  injected.click()
+  const sortedChips = panelNode() ? chipsIn(panelNode()) : []
+  check(
+    'the panel groups chips by palette colour, keeping settings order inside one colour',
+    sortedChips.map(chip => chip.textContent).join(',') === 'B,D,C,A' &&
+      api.sortByColor([
+        { label: 'x', color: 'background' },
+        { label: 'y', color: 'nope' },
+        { label: 'z', color: 'background' }
+      ]).map(command => command.label).join(',') === 'y,x,z'
+  )
+  if (panelNode()) {
+    const closeX = findNode(panelNode(), node => 'data-veneer-qc-close' in node.attrs)[0]
+    if (closeX) closeX.click()
+  }
+  api.savePrefs({
+    commands: [
+      { label: '运行它', prompt: '请执行这个方案', color: 'neutral' },
+      { label: '查一下', prompt: '定位到出问题的位置', color: 'ask' },
+      { label: '随手', prompt: '随便说两句', color: 'plan' }
     ]
   })
   check(
@@ -7790,6 +8139,12 @@ async function quickCommandsChecks() {
     api.expandTokens('```\n@tool:运行它\n```') === '```\n@tool:运行它\n```' &&
       api.expandTokens('run `@tool:运行它` now') === 'run `@tool:运行它` now' &&
       api.expandTokens('```md\n@tool:运行它\n```\n@tool:运行它') === '```md\n@tool:运行它\n```\n请执行这个方案' &&
+      // A closing fence is at least as long as its opening one; a shorter run
+      // does NOT close the block (the ref after it stays literal code).
+      api.expandTokens('````\n@tool:运行它\n`````\n@tool:运行它') === '````\n@tool:运行它\n`````\n请执行这个方案' &&
+      api.expandTokens('~~~~\n@tool:运行它\n~~~~~~\n@tool:运行它') === '~~~~\n@tool:运行它\n~~~~~~\n请执行这个方案' &&
+      api.expandTokens('```\n@tool:运行它\n````\n@tool:运行它') === '```\n@tool:运行它\n````\n请执行这个方案' &&
+      api.expandTokens('````\n@tool:运行它\n```\n@tool:运行它') === '````\n@tool:运行它\n```\n@tool:运行它' &&
       api.expandTokens('前缀 @tool:运行它 与 `code` @tool:随手') === '前缀 请执行这个方案 与 `code` 随便说两句'
   )
 
@@ -10882,6 +11237,7 @@ if (targets.includes('git-ops')) {
   gitopsReviewRedirectChecks()
   await gitopsBranchMenuChecks()
   await gitopsRemoteBranchMenuChecks()
+  await gitopsRemoteMenuChecks()
   gitopsCopyChecks()
   gitopsOpenPathChecks()
   gitopsSearchExpandChecks()

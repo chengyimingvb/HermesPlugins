@@ -2276,11 +2276,13 @@ def _push_submodules(top: str, remote: str = "") -> list[dict]:
         if state["upstream"] and state["ahead"] == 0:
             out.append(entry)  # already published: nothing to send, and no remote probe needed
             continue
-        if not [r for r in _run(["remote"], cwd=sub, timeout=20).stdout.split() if r]:
+        names = [r for r in _run(["remote"], cwd=sub, timeout=20).stdout.split() if r]
+        if not names:
             out.append({**entry, "skipped": "no remote"})
             continue
         try:
-            use = remote if (remote and remote in _remote_names(sub)) else ""
+            # The same `git remote` answer decides both the skip and the explicit-name match.
+            use = remote if (remote and remote in names) else ""
             pushed = _push(sub, use)
         except GitOpsError as err:
             out.append({**entry, "error": str(err)})
@@ -2518,9 +2520,11 @@ def _pull(top: str, mode: str, submodules: bool, remote: str = "") -> dict:
     fetch_remote = remote or state["upstream"].split("/", 1)[0]
     warning = _fetch(top, fetch_remote)
     counts = _porcelain(top, untracked=False)  # ahead/behind/oid only: skip the untracked walk
-    if remote and counts["upstream"] != base:
-        # An explicit remote that is not this branch's upstream: count against the ref the
-        # fetch just moved, and leave the upstream config untouched.
+    # An explicit remote that is not this branch's upstream: every ahead/behind quoted below
+    # — up-to-date and after a merge/rebase alike — counts against the ref the fetch just
+    # moved, and the upstream config stays untouched.
+    explicit_base = bool(remote) and counts["upstream"] != base
+    if explicit_base:
         ahead, behind = _remote_counts(top, remote, branch)
     else:
         if counts["behind"] is None:
@@ -2554,8 +2558,14 @@ def _pull(top: str, mode: str, submodules: bool, remote: str = "") -> dict:
         raise GitOpsError(_failure(proc, f"git {command[0]} failed after fetch") + advice)
     final = _porcelain(top, untracked=False)
     new = (final["oid"] or _ok(top, "rev-parse", "HEAD").strip())[:7]
+    if explicit_base:
+        # Same base as the counts reported above: pulling an explicit remote must not
+        # answer ahead/behind against the branch's (untouched) upstream.
+        ahead_after, behind_after = _remote_counts(top, remote, branch)
+    else:
+        ahead_after, behind_after = final["ahead"] or 0, final["behind"] or 0
     result = {"path": top, "branch": branch, "pulled": behind, "old": old, "new": new,
-              "ahead": final["ahead"] or 0, "behind": final["behind"] or 0,
+              "ahead": ahead_after, "behind": behind_after,
               "remote": fetch_remote,
               "submodules": _sync_submodules(top) if submodules else None}
     if warning:
