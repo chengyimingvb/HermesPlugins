@@ -7527,7 +7527,7 @@ function quickCommandsChecks() {
       !api.CSS.includes('!important')
   )
   check(
-    'the panel sits outside the card: same-width flat row, one horizontal scrolling lane, hover tooltip, rise-in animation, no category chrome',
+    'the panel sits outside the card: same-width wrapping lane (2, 3… rows), hover tooltip, rise-in animation, no category chrome',
     api.CSS.includes('[data-veneer-qc-panel] {') &&
       api.CSS.includes('width: 100%;') &&
       api.CSS.includes('animation: veneer-qc-in 140ms cubic-bezier(0.16, 1, 0.3, 1);') &&
@@ -7535,10 +7535,13 @@ function quickCommandsChecks() {
       api.CSS.includes('transform: translateY(4px) scale(0.985);') &&
       api.CSS.includes('@media (prefers-reduced-motion: reduce) {') &&
       api.CSS.includes('[data-veneer-qc-lane] {') &&
-      api.CSS.includes('overflow-x: auto;') &&
+      api.CSS.includes('flex-wrap: wrap;') &&
+      api.CSS.includes('gap: 6px 8px;') &&
+      !api.CSS.includes('overflow-x: auto') &&
+      !api.CSS.includes('scrollbar-width: none') &&
+      !api.CSS.includes('max-height') &&
       api.CSS.includes('[data-veneer-qc-chip]::after {') &&
       api.CSS.includes('content: attr(data-prompt);') &&
-      !api.CSS.includes('flex-wrap') &&
       !api.CSS.includes('data-veneer-qc-cat') &&
       !api.CSS.includes('data-veneer-qc-group')
   )
@@ -7647,7 +7650,7 @@ function quickCommandsChecks() {
   const laneNode = panel ? findNode(panel, node => 'data-veneer-qc-lane' in node.attrs)[0] : null
   const closeNode = panel ? findNode(panel, node => 'data-veneer-qc-close' in node.attrs)[0] : null
   check(
-    'the panel lays the chips out flat in one horizontal lane, with the close button on the right',
+    'the panel lays the chips flat in a wrapping lane, with the close button on the right',
     Boolean(laneNode) &&
       panel.children[0] === laneNode && panel.children[1] === closeNode &&
       laneNode.children.length === 3 &&

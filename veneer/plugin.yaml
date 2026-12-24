@@ -44,8 +44,8 @@ description: >-
   right of the composer + (DOM seam: the SDK composer.leading render seam would
   force the Portal two-row layout) that opens a same-width command panel above
   the input — outside the composer card, as the composer-above strip's own row
-  (DOM seam; no render slot exists outside the card; one horizontal scrolling
-  row of chips and a close button at the right,
+  (DOM seam; no render slot exists outside the card; chips wrap into 2, 3… rows
+  when a row fills up, the dock row growing with them, and a close button at the right,
   rising in over 140 ms and off under prefers-reduced-motion; default 执行,
   修复, 增加需求, 定位到 plus 继续, 测试, 解释, 评审, 总结, 问答, 查一下, 修改) and appends the picked
   prompt to the end of the composer whose button opened it

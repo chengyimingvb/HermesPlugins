@@ -18,8 +18,9 @@
  * geometry untouched.
  *
  * The panel lists commands as tinted chips (label only; the prompt is the
- * `::after` hover tooltip) in one horizontal scrolling row in settings order
- * (no category grouping), with the close button at the right. Picking one inserts through
+ * `::after` hover tooltip) in settings order, wrapping into 2, 3… rows when a
+ * row fills up (the dock's in-flow row grows upward; no fixed height, no
+ * scrolling), with the close button at the right. Picking one inserts through
  * `host.composer.insertText(target, prompt, { mode: 'block' })` — a paragraph
  * appended at the end of that draft — addressing the focused runtime session
  * recorded at button-click time, or `'new'` for a fresh draft (`null` would
@@ -122,16 +123,12 @@ const CSS = [
   '}',
   '[data-veneer-qc-lane] {',
   '  display: flex;',
+  '  flex-wrap: wrap;',
   '  align-items: center;',
-  '  gap: 8px;',
+  '  align-content: center;',
+  '  gap: 6px 8px;',
   '  flex: 1;',
   '  min-width: 0;',
-  '  overflow-x: auto;',
-  '  overflow-y: visible;',
-  '  scrollbar-width: none;',
-  '}',
-  '[data-veneer-qc-lane]::-webkit-scrollbar {',
-  '  display: none;',
   '}',
   '[data-veneer-qc-empty] {',
   '  font-size: 0.75rem;',
