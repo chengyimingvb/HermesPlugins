@@ -24,19 +24,17 @@ description: >-
   project expand-collapse tween 180 ms linear, and Agent card
   expand / collapse easing overrides (cubic-bezier(0.45, 0, 0.55, 1) and
   ease-in, core timings unchanged); chat-switch fade 220 ms, offset 0, ease-out;
-  newchat shows a spinner on the sidebar New chat row, a project row's New
-  chat + (or an empty project's row) or the tab-strip + from pointerdown, and if
-  no new tab appears within 80 ms, a loading "Untitled chat" ghost tab at
-  the end of the chat tab strip plus an opaque cover over the current chat
-  (old transcript hidden, chat inert) and an "Opening new chat…" pill at the top of
-  the window, all swapped out on the frame the real tab lands, the chat
-  column's active pane switches (data-zone-pane) or the route changes; the
-  strip + on an untitled draft tab (core fronts that draft instead of creating
-  one) paints no ghost or cover and drops at 80 ms,
-  and a Browser (preview-tile) tab's + is not a New-chat entry; a repeat click
-  on the same entry while its create is pending is swallowed so it cannot open
-  a second tab and a failed create (core's error toast) clears the pending
-  state at once for a retry (cleared after 8 s at the latest);
+  newchat makes a New chat click look like an instant switch: the sidebar
+  row, a project +, an empty project's row, an agent-card + or the tab-strip +
+  immediately selects a loading new chat (ghost tab takes the selected fill,
+  the old tab and sidebar row drop theirs) and covers the current chat
+  (opaque cover with a centred spinner, "Opening new chat…" pill). The cover
+  stays while session.create or the new surface is still switching, and lifts
+  only when the new chat is actually on screen — a silently adopted tab is
+  not enough, so the previous conversation never flashes back. A strip + on
+  an untitled draft paints no cover; a Browser tab's + is not a New-chat
+  entry; a repeat click is swallowed; a failed create clears at once
+  (8 s cap);
   tabs adds a close-other-chat-tabs button at the end of a chat tab strip
   that closes every inactive conversation tab, skipping tabs that are running
   or waiting for input (shown while the strip holds an inactive conversation

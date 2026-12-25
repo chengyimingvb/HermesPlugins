@@ -91,7 +91,7 @@ const VENEER_MESSAGES = {
       },
       newchat: {
         label: '新对话即时反馈（占位标签）',
-        hint: '点侧栏「新建会话」、项目行「+」/项目空列表「新建对话」或标签条「+」按下即在按钮上显示加载圈；80ms 内新标签还没出现，就在对话标签条末尾放一个带加载圈的「无标题对话」占位标签、用不透明底色盖住当前对话（旧对话不显示、等待期间不可聚焦/输入）并在窗口顶部显示「正在打开新对话…」小胶囊，真标签到达、对话列活动面板切换或路由变化时同帧替换/撤掉；标签条「+」落在空白草稿标签（核心只前置草稿、不建新标签）时不出占位/盖层并在 80ms 收起；激活 Browser 标签时该「+」不介入；8 秒兜底清理；同一次创建返回前的同入口重复点击被吞掉，不会多开一个标签；创建失败弹错误 toast 时立即清掉，可立刻重试。'
+        hint: '点侧栏「新建会话」、项目行「+」/项目空列表「新建对话」、Agent 卡片「+」或标签条「+」后立刻切到加载中的新对话：选中态马上落到占位标签上，旧标签和侧栏当前行同时取消选中；并盖住旧对话、显示加载圈和顶部「正在打开新对话…」胶囊。后台 session.create 或新对话表面还在切换时一直保持加载态；只有新对话真正出现在屏幕上才揭开。标签条「+」落在空白草稿上时核心只前置草稿，不出盖层；激活 Browser 标签时该「+」不介入；8 秒兜底清理；同入口重复点击被吞掉；创建失败弹错误 toast 时立即清掉可重试。'
       },
       commands: {
         label: '快捷指令（输入框「+」旁闪电按钮）',
@@ -128,7 +128,7 @@ const VENEER_MESSAGES = {
       },
       newchat: {
         label: 'New chat instant feedback (ghost tab)',
-        hint: 'The sidebar New chat row, a project row\'s New chat + (or an empty project\'s row) or the tab-strip + shows a spinner from pointerdown; if no new tab appears within 80 ms a loading "Untitled chat" ghost tab is placed at the end of the chat tab strip, an opaque cover hides the current chat (inert while waiting) and an "Opening new chat…" pill appears at the top; all are swapped out on the frame the real tab lands, the active pane of the chat column switches or the route changes; a strip + on an untitled draft tab (core fronts that draft without creating one) paints no ghost or cover and drops at 80 ms, and a Browser tab plus is not a New chat entry; a repeat click on the same entry while its create is pending is swallowed so it cannot open a second tab; a failed create (core\'s error toast) clears the pending state at once so the next click retries; cleared after 8 s at the latest.'
+        hint: 'A New chat click (sidebar row, project +, empty-project row, agent-card +, tab-strip +) immediately selects a loading new chat: the ghost tab takes the selected fill, the old tab and sidebar row drop theirs, and an opaque cover with a centred spinner hides the old transcript. The cover stays while session.create or the new surface is still switching, and lifts only when the new chat is actually on screen. A strip + on an untitled draft paints no cover; a Browser tab plus is not a New chat entry; a repeat click is swallowed; a failed create clears at once; 8 s cap.'
       },
       commands: {
         label: 'Quick commands (bolt button beside composer +)',

@@ -9024,7 +9024,7 @@ function newchatChecks() {
       'document',
       'MutationObserver',
       'window',
-      `${body}\n  return { plugin: __plugin, CSS, GRACE_MS, LIMIT_MS, PRESS_MS, PENDING_ATTR, GHOST_ATTR, SPIN_ATTR, LABEL_ATTR, WAIT_ATTR, PILL_ATTR, STYLE_ID, MESSAGES }`
+      `${body}\n  return { plugin: __plugin, CSS, LIMIT_MS, PRESS_MS, PENDING_ATTR, GHOST_ATTR, SPIN_ATTR, LABEL_ATTR, WAIT_ATTR, PILL_ATTR, STYLE_ID, MESSAGES }`
     )(doc, Observer, win)
 
   // ── tiny fake DOM: tag + .class + [attr] / [attr="value"] + descendant combinator ──
@@ -9355,7 +9355,7 @@ function newchatChecks() {
     return ev
   }
 
-  // ── tab path: press → spinner, click → grace → ghost, real tab → swap ──
+  // ── tab path: press → spinner, click → ghost + cover, real tab → swap ──
   {
     const { doc, head, bodyEl } = makeDoc()
     const win = { location: { hash: '#/sess-1', pathname: '' } }
@@ -9374,7 +9374,10 @@ function newchatChecks() {
       api.CSS.includes(`[${api.PENDING_ATTR}]::after`) &&
         api.CSS.includes(`[${api.GHOST_ATTR}]`) &&
         api.CSS.includes(`[${api.WAIT_ATTR}]`) &&
+        api.CSS.includes(`[data-active='true']:not([data-veneer-nc-front])`) &&
+        api.CSS.includes(`.portal-session-row[aria-current='page']`) &&
         api.CSS.includes(`[data-chat-surface]::before`) &&
+        api.CSS.includes(`[data-chat-surface]::after`) &&
         api.CSS.includes(`[${api.PILL_ATTR}]`) &&
         api.CSS.includes('@keyframes veneer-nc-spin') &&
         api.CSS.includes('@keyframes veneer-nc-veil') &&
@@ -9395,8 +9398,8 @@ function newchatChecks() {
       )
     )
     check(
-      'documented constants are the pinned 80 ms grace, 8000 ms cap and 1500 ms leash',
-      api.GRACE_MS === 80 && api.LIMIT_MS === 8000 && api.PRESS_MS === 1500
+      'documented constants are the pinned 8000 ms cap and 1500 ms leash',
+      api.LIMIT_MS === 8000 && api.PRESS_MS === 1500
     )
 
     h.fire('pointerdown', { target: ui.label, button: 0 })
@@ -9415,19 +9418,16 @@ function newchatChecks() {
 
     h.fire('click', { target: ui.label })
     check(
-      'the click arms the grace and cap timers, not the leash',
-      h.timers.size === 2 && [...h.timers.values()].map(t => t.ms).join(',') === [api.GRACE_MS, api.LIMIT_MS].join(',')
+      'the click arms the cap timer, not the leash',
+      h.timers.size === 1 && [...h.timers.values()].map(t => t.ms).join(',') === String(api.LIMIT_MS)
     )
-    check('no ghost tab before the grace elapses', ui.list.querySelector(`[${api.GHOST_ATTR}]`) === null)
-    check(
-      'no veil or waiting pill before the grace elapses',
-      !doc.documentElement.hasAttribute(api.WAIT_ATTR) && bodyEl.querySelector(`[${api.PILL_ATTR}]`) === null
-    )
-
-    const graceFired = h.runTimer(api.GRACE_MS)
     const ghost = ui.list.querySelector(`[${api.GHOST_ATTR}]`)
 
-    check('the grace timer adds the ghost tab', graceFired && Boolean(ghost))
+    check('the click immediately adds the ghost tab', Boolean(ghost))
+    check(
+      'the click marks the window waiting so the old tab and sidebar row lose the selected look',
+      doc.documentElement.hasAttribute(api.WAIT_ATTR)
+    )
     check(
       'the ghost is the last child of the chat tablist',
       Boolean(ghost) && ui.list.children[ui.list.children.length - 1] === ghost
@@ -9442,7 +9442,7 @@ function newchatChecks() {
     const pill = bodyEl.querySelector(`[${api.PILL_ATTR}]`)
 
     check(
-      'the grace veils the chat root and puts the waiting pill on <body>, not in the strip',
+      'the click veils the chat root and puts the waiting pill on <body>, not in the strip',
       doc.documentElement.hasAttribute(api.WAIT_ATTR) &&
         Boolean(pill) &&
         pill.parentNode === bodyEl &&
@@ -9514,7 +9514,6 @@ function newchatChecks() {
     api.plugin.register(h.ctx)
     h.fire('pointerdown', { target: ui.btn, button: 0 })
     h.fire('click', { target: ui.btn })
-    h.runTimer(api.GRACE_MS)
     check('draft-path setup: the ghost is up before the route flips', Boolean(ui.list.querySelector(`[${api.GHOST_ATTR}]`)))
 
     win.location.hash = '#/'
@@ -9549,7 +9548,6 @@ function newchatChecks() {
 
     h.fire('pointerdown', { target: ui.btn, button: 0 })
     h.fire('click', { target: ui.btn, metaKey: true })
-    h.runTimer(api.GRACE_MS)
     check('a ⌘-click from the draft route still stacks: the ghost shows', Boolean(ui.list.querySelector(`[${api.GHOST_ATTR}]`)))
 
     const tile = new FakeNode('div')
@@ -9559,8 +9557,34 @@ function newchatChecks() {
     list[0]?.cb()
     h.fire('pointerdown', { target: ui.btn, button: 0 })
     h.fire('click', { target: ui.btn, ctrlKey: true })
-    h.runTimer(api.GRACE_MS)
     check('a ⌃-click from the draft route also stacks the ghost', Boolean(ui.list.querySelector(`[${api.GHOST_ATTR}]`)))
+  }
+
+  // ── another agent's "+" on a draft route still waits: owner switch is not a local reset ──
+  {
+    const { doc, bodyEl } = makeDoc()
+    const win = { location: { hash: '#/', pathname: '' } }
+    const { FakeObserver } = makeObserverClass()
+    const api = makeModule(doc, FakeObserver, win)
+    const ui = makeUi(bodyEl)
+    const reviewer = new FakeNode('button')
+
+    reviewer.className = 'portal-agent-new'
+    reviewer.setAttribute('aria-label', 'New chat: reviewer')
+    bodyEl.appendChild(reviewer)
+    const h = makeCtx()
+
+    api.plugin.register(h.ctx)
+    h.fire('pointerdown', { target: reviewer, button: 0 })
+    h.fire('click', eventFor(reviewer))
+    check(
+      'an agent-card "+" on the draft route still paints the ghost and cover',
+      reviewer.hasAttribute(api.PENDING_ATTR) &&
+        Boolean(ui.list.querySelector(`[${api.GHOST_ATTR}]`)) &&
+        doc.documentElement.hasAttribute(api.WAIT_ATTR) &&
+        h.timers.size === 1
+    )
+    h.runTimer(api.LIMIT_MS)
   }
 
   // ── other entries: project "+", empty-project row, tab-strip "+" + repeat-click swallow ──
@@ -9588,13 +9612,12 @@ function newchatChecks() {
     h.fire('pointerup', { target: project })
     h.fire('click', { target: project })
     check(
-      'the project "+" click arms the grace and cap timers',
-      h.timers.size === 2 && [...h.timers.values()].map(t => t.ms).join(',') === [api.GRACE_MS, api.LIMIT_MS].join(',')
+      'the project "+" click arms the cap timer',
+      h.timers.size === 1 && [...h.timers.values()].map(t => t.ms).join(',') === String(api.LIMIT_MS)
     )
 
-    h.runTimer(api.GRACE_MS)
     check(
-      'the project "+" shows the ghost and veil after the grace',
+      'the project "+" shows the ghost and veil on the click',
       Boolean(ui.list.querySelector(`[${api.GHOST_ATTR}]`)) && doc.documentElement.hasAttribute(api.WAIT_ATTR)
     )
 
@@ -9625,7 +9648,7 @@ function newchatChecks() {
         repeatClick.defaultPrevented === true &&
         repeatClick.stopped === true &&
         repeatClick.immediate === true &&
-        h.timers.size === 2
+        h.timers.size === 1
     )
 
     // a click on a different project "+" is not swallowed (other project, other entry)
@@ -9655,7 +9678,7 @@ function newchatChecks() {
     h.fire('click', eventFor(emptyNew))
     check(
       'the empty-project New chat row is a New chat entry (pending mark + timers)',
-      emptyNew.hasAttribute(api.PENDING_ATTR) && h.timers.size === 2
+      emptyNew.hasAttribute(api.PENDING_ATTR) && h.timers.size === 1
     )
     h.runTimer(api.LIMIT_MS)
     check(
@@ -9671,15 +9694,14 @@ function newchatChecks() {
 
     h.fire('click', stripClick)
     check(
-      'the tab-strip "+" click arms the grace and cap timers',
+      'the tab-strip "+" click arms the cap timer',
       stripClick.defaultPrevented !== true &&
-        h.timers.size === 2 &&
-        [...h.timers.values()].map(t => t.ms).join(',') === [api.GRACE_MS, api.LIMIT_MS].join(',')
+        h.timers.size === 1 &&
+        [...h.timers.values()].map(t => t.ms).join(',') === String(api.LIMIT_MS)
     )
 
-    h.runTimer(api.GRACE_MS)
     check(
-      'the tab-strip "+" shows the ghost and veil after the grace',
+      'the tab-strip "+" shows the ghost and veil on the click',
       Boolean(ui.list.querySelector(`[${api.GHOST_ATTR}]`)) && doc.documentElement.hasAttribute(api.WAIT_ATTR)
     )
 
@@ -9710,7 +9732,7 @@ function newchatChecks() {
     h.fire('click', eventFor(ui.plusBtn))
     check(
       'a tab-strip "+" click on the draft route still arms its timers (no stand-down)',
-      ui.plusBtn.hasAttribute(api.PENDING_ATTR) && h.timers.size === 2
+      ui.plusBtn.hasAttribute(api.PENDING_ATTR) && h.timers.size === 1
     )
     h.runTimer(api.LIMIT_MS)
     check(
@@ -9731,7 +9753,6 @@ function newchatChecks() {
     api.plugin.register(h.ctx)
     h.fire('pointerdown', { target: ui.btn, button: 0 })
     h.fire('click', eventFor(ui.btn))
-    h.runTimer(api.GRACE_MS)
     check(
       'failure setup: pending with ghost, veil and pill',
       Boolean(ui.list.querySelector(`[${api.GHOST_ATTR}]`)) &&
@@ -9759,7 +9780,7 @@ function newchatChecks() {
     h.fire('click', retry)
     check(
       'a retry click after the failure is not swallowed and re-arms the timers',
-      retry.defaultPrevented !== true && ui.btn.hasAttribute(api.PENDING_ATTR) && h.timers.size === 2
+      retry.defaultPrevented !== true && ui.btn.hasAttribute(api.PENDING_ATTR) && h.timers.size === 1
     )
     h.runTimer(api.LIMIT_MS)
   }
@@ -9856,9 +9877,8 @@ function newchatChecks() {
     h.fire('click', clickB)
     check(
       'the click on the second entry is tracked under its own identity and timers',
-      clickB.defaultPrevented !== true && project.hasAttribute(api.PENDING_ATTR) && h.timers.size === 2
+      clickB.defaultPrevented !== true && project.hasAttribute(api.PENDING_ATTR) && h.timers.size === 1
     )
-    h.runTimer(api.GRACE_MS)
     const repeatB = eventFor(project)
 
     h.fire('click', repeatB)
@@ -9933,14 +9953,16 @@ function newchatChecks() {
 
     api.plugin.register(h.ctx)
     check(
-      'observer watches both data-shell and data-zone-pane attribute changes',
+      'observer watches shell, pane, keep-alive, session-anchor and switching attributes',
       Array.isArray(list[0]?.options?.attributeFilter) &&
         list[0].options.attributeFilter.includes('data-shell') &&
-        list[0].options.attributeFilter.includes('data-zone-pane')
+        list[0].options.attributeFilter.includes('data-zone-pane') &&
+        list[0].options.attributeFilter.includes('data-pane-hidden') &&
+        list[0].options.attributeFilter.includes('data-session-anchor') &&
+        list[0].options.attributeFilter.includes('data-session-switching')
     )
     h.fire('pointerdown', { target: ui.btn, button: 0 })
     h.fire('click', eventFor(ui.btn))
-    h.runTimer(api.GRACE_MS)
     check('pane-switch setup: the ghost is up', Boolean(ui.list.querySelector(`[${api.GHOST_ATTR}]`)))
 
     // a new session opens with no new [data-tree-tab] node (compact strip): the
@@ -9957,7 +9979,7 @@ function newchatChecks() {
     )
   }
 
-  // ── strip "+" on an untitled draft tab: core fronts it, no ghost/veil, drops at the grace ──
+  // ── strip "+" on an untitled draft tab: core fronts it, no ghost/veil, drops on the click ──
   {
     const { doc, bodyEl } = makeDoc()
     const win = { location: { hash: '#/sess-1', pathname: '' } }
@@ -9982,14 +10004,9 @@ function newchatChecks() {
     api.plugin.register(h.ctx)
     h.fire('pointerdown', { target: ui.plusBtn, button: 0 })
     h.fire('click', eventFor(ui.plusBtn))
-    check('untitled-draft strip "+": the click still arms the grace and cap timers', h.timers.size === 2)
-
-    const graceFired = h.runTimer(api.GRACE_MS)
-
     check(
-      'a strip "+" on an active untitled draft tab drops at the grace: no ghost, no veil, no pending state',
-      graceFired &&
-        !ui.plusBtn.hasAttribute(api.PENDING_ATTR) &&
+      'a strip "+" on an active untitled draft tab drops on the click: no ghost, no veil, no pending state',
+      !ui.plusBtn.hasAttribute(api.PENDING_ATTR) &&
         h.timers.size === 0 &&
         ui.list.querySelector(`[${api.GHOST_ATTR}]`) === null &&
         !doc.documentElement.hasAttribute(api.WAIT_ATTR) &&
@@ -10011,9 +10028,8 @@ function newchatChecks() {
     api2.plugin.register(h2.ctx)
     h2.fire('pointerdown', { target: ui2.plusBtn, button: 0 })
     h2.fire('click', eventFor(ui2.plusBtn))
-    h2.runTimer(api2.GRACE_MS)
     check(
-      'a strip "+" on a blank main draft (route "/") also drops at the grace without a ghost or veil',
+      'a strip "+" on a blank main draft (route "/") also drops on the click without a ghost or veil',
       !ui2.plusBtn.hasAttribute(api2.PENDING_ATTR) &&
         h2.timers.size === 0 &&
         ui2.list.querySelector(`[${api2.GHOST_ATTR}]`) === null &&
@@ -10038,7 +10054,6 @@ function newchatChecks() {
     api.plugin.register(h.ctx)
     h.fire('pointerdown', { target: ui.plusBtn, button: 0 })
     h.fire('click', eventFor(ui.plusBtn))
-    h.runTimer(api.GRACE_MS)
     check(
       'a titled draft keeps the strip "+" feedback: ghost and veil still show',
       Boolean(ui.list.querySelector(`[${api.GHOST_ATTR}]`)) && doc.documentElement.hasAttribute(api.WAIT_ATTR)
@@ -10055,7 +10070,7 @@ function newchatChecks() {
     )
   }
 
-  // ── grace re-checks the draft route before painting ──
+  // ── HashRouter can flip to '/' with no DOM mutation: hashchange still clears ──
   {
     const { doc, bodyEl } = makeDoc()
     const win = { location: { hash: '#/sess-1', pathname: '' } }
@@ -10067,16 +10082,16 @@ function newchatChecks() {
     api.plugin.register(h.ctx)
     h.fire('pointerdown', { target: ui.btn, button: 0 })
     h.fire('click', eventFor(ui.btn))
+    check('draft-route hash setup: the click already painted the ghost', Boolean(ui.list.querySelector(`[${api.GHOST_ATTR}]`)))
 
-    // HashRouter writes the hash before React commits: the route is already '/'
-    // when the grace fires, and no observed DOM mutation reported it.
+    // HashRouter writes the hash before React commits, and no observed DOM
+    // mutation reported it.
     win.location.hash = '#/'
-    const graceFired = h.runTimer(api.GRACE_MS)
+    h.fire('hashchange', {})
 
     check(
-      'the grace re-checks the draft route: a route already at "/" paints no ghost, veil or pill',
-      graceFired &&
-        ui.list.querySelector(`[${api.GHOST_ATTR}]`) === null &&
+      'a hashchange onto "/" clears the ghost, veil, pill and pending state',
+      ui.list.querySelector(`[${api.GHOST_ATTR}]`) === null &&
         !doc.documentElement.hasAttribute(api.WAIT_ATTR) &&
         bodyEl.querySelector(`[${api.PILL_ATTR}]`) === null &&
         !ui.btn.hasAttribute(api.PENDING_ATTR) &&
@@ -10100,7 +10115,6 @@ function newchatChecks() {
     api.plugin.register(h.ctx)
     h.fire('pointerdown', { target: ui.btn, button: 0 })
     h.fire('click', eventFor(ui.btn))
-    h.runTimer(api.GRACE_MS)
     check('replaced-alert setup: the ghost is up with one pre-existing alert', Boolean(ui.list.querySelector(`[${api.GHOST_ATTR}]`)))
 
     // unchanged pre-existing alert: not a failure signal
@@ -10166,6 +10180,7 @@ function newchatChecks() {
     const surface = new FakeNode('div')
 
     surface.setAttribute('data-chat-surface', '')
+    surface.setAttribute('data-session-anchor', 'workspace')
     bodyEl.appendChild(surface)
     // a surface core already made inert must keep its own inert after reset
     const coreInert = new FakeNode('div')
@@ -10216,8 +10231,10 @@ function newchatChecks() {
       i = j
     }
 
-    const coverRule = waitRules.length === 1 ? waitRules[0] : null
+    const coverRule = waitRules.find(rule => rule.selector.includes('::before')) || null
+    const spinRule = waitRules.find(rule => rule.selector.includes('[data-chat-surface]::after')) || null
     const canonicalCoverSelector = `:root[data-shell='portal'][${api.WAIT_ATTR}] [data-chat-surface]::before {`
+    const canonicalSpinSelector = `:root[data-shell='portal'][${api.WAIT_ATTR}] [data-chat-surface]::after {`
     const expectedCoverDecls = {
       content: '""',
       position: 'absolute',
@@ -10229,19 +10246,24 @@ function newchatChecks() {
     const expectedCoverKeys = Object.keys(expectedCoverDecls).sort()
 
     check(
-      'exactly one waiting-cover rule exists with the canonical scoped selector and its declarations are exactly the opaque cover set (no unparsed line, shorthand or extra property)',
+      'the waiting-cover rule exists with the canonical scoped selector and its declarations are exactly the opaque cover set (no unparsed line, shorthand or extra property)',
       Boolean(coverRule) &&
         coverRule.selector === canonicalCoverSelector &&
         !coverRule.parseError &&
-        normalizedCss.split(`[${api.WAIT_ATTR}]`).length - 1 === 1 &&
         normalizedCss.split('[data-chat-surface]::before').length - 1 === 1 &&
         JSON.stringify(Object.keys(coverRule.decls).sort()) === JSON.stringify(expectedCoverKeys) &&
         expectedCoverKeys.every(key => coverRule.decls[key] === expectedCoverDecls[key])
     )
+    check(
+      'the waiting cover also paints a centred loading spinner',
+      Boolean(spinRule) &&
+        spinRule.selector === canonicalSpinSelector &&
+        !spinRule.parseError &&
+        spinRule.decls.animation === 'veneer-nc-spin 0.7s linear infinite'
+    )
 
     h.fire('pointerdown', { target: ui.btn, button: 0 })
     h.fire('click', eventFor(ui.btn))
-    h.runTimer(api.GRACE_MS)
     check(
       'cover setup: the veil attribute and the waiting pill are both up',
       doc.documentElement.hasAttribute(api.WAIT_ATTR) && Boolean(bodyEl.querySelector(`[${api.PILL_ATTR}]`))
@@ -10255,6 +10277,13 @@ function newchatChecks() {
 
     realTab.setAttribute('data-tree-tab', 'session-tile:inert-1')
     ui.list.appendChild(realTab)
+    list[0]?.cb()
+    check(
+      'a new tab alone does not lift the cover while the previous chat surface is still visible',
+      surface.hasAttribute('inert') && doc.documentElement.hasAttribute(api.WAIT_ATTR)
+    )
+
+    surface.setAttribute('data-session-anchor', 'session-tile:inert-1')
     list[0]?.cb()
     check(
       'landing the real tab clears the module-owned inert and leaves a core-owned inert alone',
@@ -10277,7 +10306,6 @@ function newchatChecks() {
     api.plugin.register(h.ctx)
     h.fire('pointerdown', { target: ui.btn, button: 0 })
     h.fire('click', eventFor(ui.btn))
-    h.runTimer(api.GRACE_MS)
     check('navigation setup: the ghost and cover are up', Boolean(ui.list.querySelector(`[${api.GHOST_ATTR}]`)))
 
     win.location.hash = '#/sess-2'
@@ -10305,7 +10333,6 @@ function newchatChecks() {
     api.plugin.register(h.ctx)
     h.fire('pointerdown', { target: ui.btn, button: 0 })
     h.fire('click', eventFor(ui.btn))
-    h.runTimer(api.GRACE_MS)
     check('hashchange setup: the ghost is up', Boolean(ui.list.querySelector(`[${api.GHOST_ATTR}]`)))
 
     win.location.hash = '#/sess-2'
@@ -10332,7 +10359,6 @@ function newchatChecks() {
     api.plugin.register(h.ctx)
     h.fire('pointerdown', { target: ui.btn, button: 0 })
     h.fire('click', eventFor(ui.btn))
-    h.runTimer(api.GRACE_MS)
     check('search-navigation setup: the ghost is up', Boolean(ui.list.querySelector(`[${api.GHOST_ATTR}]`)))
 
     win.location.search = '?profile=reviewer'
@@ -10372,12 +10398,9 @@ function newchatChecks() {
     check('the ja draft placeholder bundle carries core ja copy', api.MESSAGES.ja?.ghost === '無題のチャット')
     h.fire('pointerdown', { target: ui.plusBtn, button: 0 })
     h.fire('click', eventFor(ui.plusBtn))
-    const graceFired = h.runTimer(api.GRACE_MS)
-
     check(
-      'a ja-locale untitled draft tab (aria-selected active) still front-drops at the grace: no ghost or cover',
-      graceFired &&
-        !ui.plusBtn.hasAttribute(api.PENDING_ATTR) &&
+      'a ja-locale untitled draft tab (aria-selected active) still front-drops on the click: no ghost or cover',
+      !ui.plusBtn.hasAttribute(api.PENDING_ATTR) &&
         h.timers.size === 0 &&
         ui.list.querySelector(`[${api.GHOST_ATTR}]`) === null &&
         !doc.documentElement.hasAttribute(api.WAIT_ATTR)
@@ -10405,7 +10428,6 @@ function newchatChecks() {
     api.plugin.register(h.ctx)
     h.fire('pointerdown', { target: ui.plusBtn, button: 0 })
     h.fire('click', eventFor(ui.plusBtn))
-    h.runTimer(api.GRACE_MS)
     check(
       'an inactive draft tab beside an active non-draft tab keeps the strip "+" feedback (ghost and cover show)',
       Boolean(ui.list.querySelector(`[${api.GHOST_ATTR}]`)) && doc.documentElement.hasAttribute(api.WAIT_ATTR)
@@ -10430,7 +10452,6 @@ function newchatChecks() {
     api.plugin.register(h.ctx)
     h.fire('pointerdown', { target: ui.btn, button: 0 })
     h.fire('click', eventFor(ui.btn))
-    h.runTimer(api.GRACE_MS)
 
     sideZone.setAttribute('data-zone-pane', 'terminal')
     list[0]?.cb()
@@ -10464,7 +10485,6 @@ function newchatChecks() {
     api.plugin.register(h.ctx)
     h.fire('pointerdown', { target: ui.btn, button: 0 })
     h.fire('click', eventFor(ui.btn))
-    h.runTimer(api.GRACE_MS)
 
     win.location.pathname = '/settings'
     list[0]?.cb()
@@ -10477,7 +10497,7 @@ function newchatChecks() {
     )
   }
 
-  // ── a chat surface mounted AFTER the grace becomes inert on the next observer pass ──
+  // ── a chat surface mounted AFTER the click becomes inert on the next observer pass ──
   {
     const { doc, bodyEl } = makeDoc()
     const win = { location: { hash: '#/sess-1', pathname: '' } }
@@ -10489,7 +10509,6 @@ function newchatChecks() {
     api.plugin.register(h.ctx)
     h.fire('pointerdown', { target: ui.btn, button: 0 })
     h.fire('click', eventFor(ui.btn))
-    h.runTimer(api.GRACE_MS)
 
     const lateSurface = new FakeNode('div')
 
@@ -10497,11 +10516,176 @@ function newchatChecks() {
     bodyEl.appendChild(lateSurface)
     list[0]?.cb()
     check(
-      'a chat surface mounted after the grace becomes inert on the observer pass (ensureWaiting re-runs while pending)',
+      'a chat surface mounted after the click becomes inert on the observer pass (ensureWaiting re-runs while pending)',
       lateSurface.hasAttribute('inert') && doc.documentElement.hasAttribute(api.WAIT_ATTR)
     )
     h.runTimer(api.LIMIT_MS)
     check('cap cleanup clears the late surface inert too', !lateSurface.hasAttribute('inert'))
+  }
+
+  // ── silent tab adoption must not uncover the previous chat ──
+  {
+    const { doc, bodyEl } = makeDoc()
+    const win = { location: { hash: '#/sess-1', pathname: '' } }
+    const { FakeObserver, list } = makeObserverClass()
+    const api = makeModule(doc, FakeObserver, win)
+    const ui = makeUi(bodyEl)
+    const surface = new FakeNode('div')
+
+    surface.setAttribute('data-chat-surface', '')
+    surface.setAttribute('data-session-anchor', 'workspace')
+    bodyEl.appendChild(surface)
+    const h = makeCtx()
+
+    api.plugin.register(h.ctx)
+    h.fire('pointerdown', { target: ui.btn, button: 0 })
+    h.fire('click', eventFor(ui.btn))
+    check(
+      'silent-adopt setup: the click already covered the current chat',
+      Boolean(ui.list.querySelector(`[${api.GHOST_ATTR}]`)) && doc.documentElement.hasAttribute(api.WAIT_ATTR)
+    )
+
+    const realTab = new FakeNode('div')
+
+    realTab.setAttribute('data-tree-tab', 'session-tile:silent-1')
+    ui.list.appendChild(realTab)
+    list[0]?.cb()
+    check(
+      'a silently adopted tab drops the ghost but keeps the cover while the old surface is still visible',
+      ui.list.querySelector(`[${api.GHOST_ATTR}]`) === null &&
+        realTab.hasAttribute('data-veneer-nc-front') &&
+        doc.documentElement.hasAttribute(api.WAIT_ATTR) &&
+        Boolean(bodyEl.querySelector(`[${api.PILL_ATTR}]`)) &&
+        ui.btn.hasAttribute(api.PENDING_ATTR)
+    )
+
+    surface.setAttribute('data-session-switching', 'true')
+    surface.setAttribute('data-session-anchor', 'session-tile:silent-1')
+    list[0]?.cb()
+    check(
+      'the new surface still switching keeps the loading cover up',
+      doc.documentElement.hasAttribute(api.WAIT_ATTR) && Boolean(bodyEl.querySelector(`[${api.PILL_ATTR}]`))
+    )
+
+    surface.removeAttribute('data-session-switching')
+    list[0]?.cb()
+    check(
+      'the cover lifts once the new chat surface is visible and no longer switching',
+      !doc.documentElement.hasAttribute(api.WAIT_ATTR) &&
+        bodyEl.querySelector(`[${api.PILL_ATTR}]`) === null &&
+        !realTab.hasAttribute('data-veneer-nc-front') &&
+        !ui.btn.hasAttribute(api.PENDING_ATTR) &&
+        h.timers.size === 0
+    )
+  }
+
+  // ── old pane hidden, new pane not mounted yet: keep covering ──
+  {
+    const { doc, bodyEl } = makeDoc()
+    const win = { location: { hash: '#/sess-1', pathname: '' } }
+    const { FakeObserver, list } = makeObserverClass()
+    const api = makeModule(doc, FakeObserver, win)
+    const ui = makeUi(bodyEl)
+    const host = new FakeNode('div')
+    const surface = new FakeNode('div')
+
+    host.appendChild(surface)
+    surface.setAttribute('data-chat-surface', '')
+    surface.setAttribute('data-session-anchor', 'workspace')
+    bodyEl.appendChild(host)
+    const h = makeCtx()
+
+    api.plugin.register(h.ctx)
+    h.fire('pointerdown', { target: ui.btn, button: 0 })
+    h.fire('click', eventFor(ui.btn))
+
+    const realTab = new FakeNode('div')
+
+    realTab.setAttribute('data-tree-tab', 'session-tile:gap-1')
+    ui.list.appendChild(realTab)
+    host.setAttribute('data-pane-hidden', '')
+    list[0]?.cb()
+    check(
+      'hiding the old pane before the new surface mounts keeps the loading cover',
+      doc.documentElement.hasAttribute(api.WAIT_ATTR) && Boolean(bodyEl.querySelector(`[${api.PILL_ATTR}]`))
+    )
+
+    const next = new FakeNode('div')
+
+    next.setAttribute('data-chat-surface', '')
+    next.setAttribute('data-session-anchor', 'session-tile:gap-1')
+    bodyEl.appendChild(next)
+    list[0]?.cb()
+    check(
+      'the cover lifts when the new chat surface mounts visible',
+      !doc.documentElement.hasAttribute(api.WAIT_ATTR) && h.timers.size === 0
+    )
+  }
+
+  // ── another agent's New chat remounts the current surface / rewrites the profile URL ──
+  {
+    const { doc, bodyEl } = makeDoc()
+    const win = { location: { hash: '#/sess-fronter', pathname: '', search: '?profile=fronter' } }
+    const { FakeObserver, list } = makeObserverClass()
+    const api = makeModule(doc, FakeObserver, win)
+    const ui = makeUi(bodyEl)
+    const surface = new FakeNode('div')
+
+    surface.setAttribute('data-chat-surface', '')
+    surface.setAttribute('data-session-anchor', 'session-tile:fronter-draft')
+    bodyEl.appendChild(surface)
+    ui.ws.setAttribute('data-active', 'false')
+    const draftTab = new FakeNode('div')
+
+    draftTab.setAttribute('data-tree-tab', 'session-tile:fronter-draft')
+    draftTab.setAttribute('data-active', 'true')
+    ui.list.appendChild(draftTab)
+    const reviewer = new FakeNode('button')
+
+    reviewer.className = 'portal-agent-new'
+    reviewer.setAttribute('aria-label', 'New chat: reviewer')
+    bodyEl.appendChild(reviewer)
+    const h = makeCtx()
+
+    api.plugin.register(h.ctx)
+    h.fire('pointerdown', { target: reviewer, button: 0 })
+    h.fire('click', eventFor(reviewer))
+    check(
+      'cross-agent setup: reviewer "+" already selected the loading new chat',
+      Boolean(ui.list.querySelector(`[${api.GHOST_ATTR}]`)) && doc.documentElement.hasAttribute(api.WAIT_ATTR)
+    )
+
+    surface.remove()
+    const remounted = new FakeNode('div')
+
+    remounted.setAttribute('data-chat-surface', '')
+    remounted.setAttribute('data-session-anchor', 'session-tile:fronter-draft')
+    bodyEl.appendChild(remounted)
+    win.location.search = '?profile=reviewer'
+    win.location.hash = '#/?profile=reviewer'
+    list[0]?.cb()
+    h.fire('hashchange', {})
+    check(
+      'a profile switch that remounts the same chat and rewrites the URL keeps the cover and selected ghost',
+      Boolean(ui.list.querySelector(`[${api.GHOST_ATTR}]`)) &&
+        doc.documentElement.hasAttribute(api.WAIT_ATTR) &&
+        reviewer.hasAttribute(api.PENDING_ATTR)
+    )
+
+    const reviewerTab = new FakeNode('div')
+
+    reviewerTab.setAttribute('data-tree-tab', 'session-tile:reviewer-draft')
+    ui.list.appendChild(reviewerTab)
+    draftTab.setAttribute('data-active', 'false')
+    reviewerTab.setAttribute('data-active', 'true')
+    remounted.setAttribute('data-session-anchor', 'session-tile:reviewer-draft')
+    list[0]?.cb()
+    check(
+      'the cover lifts only after the reviewer draft is the visible chat',
+      !doc.documentElement.hasAttribute(api.WAIT_ATTR) &&
+        !reviewer.hasAttribute(api.PENDING_ATTR) &&
+        h.timers.size === 0
+    )
   }
 
   // ── the chat-zone gate via a session-tile strip (no workspace tab, no chat surface yet) ──
@@ -10525,7 +10709,6 @@ function newchatChecks() {
     api.plugin.register(h.ctx)
     h.fire('pointerdown', { target: ui.btn, button: 0 })
     h.fire('click', eventFor(ui.btn))
-    h.runTimer(api.GRACE_MS)
     check('session-tile zone setup: the ghost is up', Boolean(ui.list.querySelector(`[${api.GHOST_ATTR}]`)))
 
     tileZone.setAttribute('data-zone-pane', 'session-tile:new')
@@ -10558,7 +10741,6 @@ function newchatChecks() {
     api.plugin.register(h.ctx)
     h.fire('pointerdown', { target: ui.btn, button: 0 })
     h.fire('click', eventFor(ui.btn))
-    h.runTimer(api.GRACE_MS)
 
     paneHost.setAttribute('data-zone-pane', 'session-tile:b')
     list[0]?.cb()
@@ -10602,7 +10784,6 @@ function newchatChecks() {
     api.plugin.register(h.ctx)
     h.fire('pointerdown', { target: ui.plusBtn, button: 0 })
     h.fire('click', eventFor(ui.plusBtn))
-    h.runTimer(api.GRACE_MS)
     check(
       'a route-tile active tab labelled with the placeholder text is not treated as an untitled draft tab: ghost and cover still show',
       Boolean(ui.list.querySelector(`[${api.GHOST_ATTR}]`)) && doc.documentElement.hasAttribute(api.WAIT_ATTR)
@@ -10661,7 +10842,6 @@ function newchatChecks() {
 
     h.fire('pointerdown', { target: ui.btn, button: 0 })
     h.fire('click', { target: ui.btn })
-    h.runTimer(api.GRACE_MS)
     check('cap scenario: the ghost is up', Boolean(ui.list.querySelector(`[${api.GHOST_ATTR}]`)))
 
     h.fire('click', { target: ui.btn })
@@ -10681,12 +10861,11 @@ function newchatChecks() {
       !doc.documentElement.hasAttribute(api.WAIT_ATTR) && bodyEl.querySelector(`[${api.PILL_ATTR}]`) === null
     )
 
+    ui.list.remove()
     h.fire('pointerdown', { target: ui.btn, button: 0 })
     h.fire('click', { target: ui.btn })
-    ui.list.remove()
-    h.runTimer(api.GRACE_MS)
     check(
-      'no tablist at the grace: no ghost anywhere and no crash',
+      'no tablist at the click: no ghost anywhere and no crash',
       ui.list.querySelector(`[${api.GHOST_ATTR}]`) === null && doc.querySelectorAll(`[${api.GHOST_ATTR}]`).length === 0
     )
     check(

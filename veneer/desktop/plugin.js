@@ -113,7 +113,7 @@ const VENEER_MESSAGES = {
       },
       newchat: {
         label: '新对话即时反馈（占位标签）',
-        hint: '点侧栏「新建会话」、项目行「+」/项目空列表「新建对话」或标签条「+」按下即在按钮上显示加载圈；80ms 内新标签还没出现，就在对话标签条末尾放一个带加载圈的「无标题对话」占位标签、用不透明底色盖住当前对话（旧对话不显示、等待期间不可聚焦/输入）并在窗口顶部显示「正在打开新对话…」小胶囊，真标签到达、对话列活动面板切换或路由变化时同帧替换/撤掉；标签条「+」落在空白草稿标签（核心只前置草稿、不建新标签）时不出占位/盖层并在 80ms 收起；激活 Browser 标签时该「+」不介入；8 秒兜底清理；同一次创建返回前的同入口重复点击被吞掉，不会多开一个标签；创建失败弹错误 toast 时立即清掉，可立刻重试。'
+        hint: '点侧栏「新建会话」、项目行「+」/项目空列表「新建对话」、Agent 卡片「+」或标签条「+」后立刻切到加载中的新对话：选中态马上落到占位标签上，旧标签和侧栏当前行同时取消选中；并盖住旧对话、显示加载圈和顶部「正在打开新对话…」胶囊。后台 session.create 或新对话表面还在切换时一直保持加载态；只有新对话真正出现在屏幕上才揭开。标签条「+」落在空白草稿上时核心只前置草稿，不出盖层；激活 Browser 标签时该「+」不介入；8 秒兜底清理；同入口重复点击被吞掉；创建失败弹错误 toast 时立即清掉可重试。'
       },
       commands: {
         label: '快捷指令（输入框「+」旁闪电按钮）',
@@ -150,7 +150,7 @@ const VENEER_MESSAGES = {
       },
       newchat: {
         label: 'New chat instant feedback (ghost tab)',
-        hint: 'The sidebar New chat row, a project row\'s New chat + (or an empty project\'s row) or the tab-strip + shows a spinner from pointerdown; if no new tab appears within 80 ms a loading "Untitled chat" ghost tab is placed at the end of the chat tab strip, an opaque cover hides the current chat (inert while waiting) and an "Opening new chat…" pill appears at the top; all are swapped out on the frame the real tab lands, the active pane of the chat column switches or the route changes; a strip + on an untitled draft tab (core fronts that draft without creating one) paints no ghost or cover and drops at 80 ms, and a Browser tab plus is not a New chat entry; a repeat click on the same entry while its create is pending is swallowed so it cannot open a second tab; a failed create (core\'s error toast) clears the pending state at once so the next click retries; cleared after 8 s at the latest.'
+        hint: 'A New chat click (sidebar row, project +, empty-project row, agent-card +, tab-strip +) immediately selects a loading new chat: the ghost tab takes the selected fill, the old tab and sidebar row drop theirs, and an opaque cover with a centred spinner hides the old transcript. The cover stays while session.create or the new surface is still switching, and lifts only when the new chat is actually on screen. A strip + on an untitled draft paints no cover; a Browser tab plus is not a New chat entry; a repeat click is swallowed; a failed create clears at once; 8 s cap.'
       },
       commands: {
         label: 'Quick commands (bolt button beside composer +)',
@@ -6148,18 +6148,28 @@ function createNewChatModule() {
  *
  * Presentation only, no core edit:
  *  - pointerdown on a New-chat entry (sidebar row, a project row's "+", an
- *    empty project's New chat row, the tab-strip "+") shows a spinner on it
- *    (data-veneer-nc-pending);
- *  - 80 ms after the click, when no new session-tile tab has appeared yet, a
- *    ghost tab (spinner + the draft placeholder name) is placed at the end of
- *    the chat strip's tablist — the strip the real tab lands in — the current
- *    chat is covered by an opaque surface-coloured veil (the old transcript is
- *    NOT shown), and a small "Opening new chat…" pill appears at the top
- *    centre of the window;
- *  - the ghost is pulled in the mutation-observer microtask that sees the real
- *    tab (`session-tile:<id>`), a chat column's active pane switching (portal
- *    `data-zone-pane`) or any location change (draft route, another chat, a
- *    page), i.e. before the frame paints, so the swap never flashes;
+ *    empty project's New chat row, an agent card's "+", the tab-strip "+")
+ *    shows a spinner on it (data-veneer-nc-pending);
+ *  - the click immediately covers the current chat with an opaque
+ *    surface-coloured veil and a centred spinner (the old transcript is NOT
+ *    shown), places a ghost tab (spinner + the draft placeholder name) at the
+ *    end of the chat strip, and puts a small "Opening new chat…" pill at the
+ *    top centre of the window — the click reads as an instant switch onto a
+ *    loading new chat, even while `session.create` is still in flight;
+ *  - the selected conversation moves at the same moment: while waiting, the
+ *    previously active tab and the sidebar's current row lose their selected
+ *    look, and the ghost (then the silently adopted real tab) wears the
+ *    selected-tab fill. Core keeps `data-active` / `aria-current` on the old
+ *    chat until it fronts the new pane, so this is CSS on the waiting root
+ *    rather than a fight with React over those attributes;
+ *  - core adopts a new tile SILENTLY (the tab appears, the zone's active pane
+ *    stays put) and only fronts it afterwards (`revealTreePane`). Treating the
+ *    new tab as arrival used to lift the cover while the previous chat was
+ *    still on screen. A later New chat for another agent also remounts the
+ *    current surface and may rewrite the profile URL before the new tab
+ *    exists. The cover stays until the VISIBLE chat is a session-tile the
+ *    click had not seen, and that surface is no longer holding
+ *    `data-session-switching`;
  *  - a repeat click on the SAME entry while its create is pending is swallowed
  *    in the capture phase, before core's onClick runs: project "+" and the
  *    tab-strip "+" are not single-flighted in core, so a double click there
@@ -6169,7 +6179,7 @@ function createNewChatModule() {
  *    next click retries instead of being swallowed;
  *  - the strip "+" on an ACTIVE untitled draft tab is core's
  *    frontUntouchedDraftTab (no create, no new tab): no ghost/veil is painted
- *    and the press drops at the grace. A Browser (preview-tile:*) tab's "+"
+ *    and the press drops on the click. A Browser (preview-tile:*) tab's "+"
  *    mints another Browser tab, not a chat, and is never a New-chat entry;
  *  - fail-safes: an 8 s cap after the click, a 1.5 s leash for a press that
  *    never became a click (dragged off the row), and dispose removes style,
@@ -6180,11 +6190,16 @@ function createNewChatModule() {
  * (sidebar/simplified-new-session.tsx), a project row's New chat `+`
  * (`button.portal-project-new`) and an empty project's New chat row
  * (`button.portal-project-empty-new`) (sidebar/portal/portal-agent-projects.tsx),
+ * an agent card's New chat `+` (`button.portal-agent-new`)
+ * (sidebar/portal/portal-agent-groups.tsx),
  * the tab-strip "+" (a `<button>` in a `<span>` directly under the strip's
  * `[role="tablist"]`, ui/pane-tab.tsx PaneStripGlyph / tree-group.tsx), and
  * `[data-zone-tabstrip]` → `[role="tablist"]` → `[data-tree-tab]`
  * (ui/pane-tab.tsx PaneTabStrip; tile tabs are `session-tile:<storedId>`).
- * Portal shell only (all of these are portal chrome).
+ * Chat surfaces carry `data-session-anchor` (`workspace` or
+ * `session-tile:<storedId>`, app/chat/index.tsx); keep-alive hosts hide
+ * inactive tabs with `data-pane-hidden`. Portal shell only (all of these
+ * are portal chrome).
  *
  * No core edit. Disable the module's switch to restore the stock click.
  */
@@ -6197,9 +6212,11 @@ const I18N_NS = 'newchat'
 const STYLE_ID = 'veneer-newchat-css'
 
 const BTN_SEL = 'button.portal-new-session-main'
-const BTN_SELS = [BTN_SEL, 'button.portal-project-new', 'button.portal-project-empty-new']
+const BTN_SELS = [BTN_SEL, 'button.portal-project-new', 'button.portal-project-empty-new', 'button.portal-agent-new']
 const PENDING_ATTR = 'data-veneer-nc-pending'
 const GHOST_ATTR = 'data-veneer-nc-ghost'
+/** Stamped on the silently adopted real tab so it looks selected before core fronts it. */
+const FRONT_ATTR = 'data-veneer-nc-front'
 const SPIN_ATTR = 'data-veneer-nc-spin'
 const LABEL_ATTR = 'data-veneer-nc-label'
 /** Set on the document root while waiting: veils every chat surface. */
@@ -6213,11 +6230,12 @@ const ZONE_SEL = '[data-tree-group]'
 const SURFACE_SEL = '[data-chat-surface]'
 const LABEL_SEL = '[data-slot="pane-tab-label"]'
 const WORKSPACE_TAB_SEL = '[data-tree-tab="workspace"]'
+const HIDDEN_PANE_SEL = '[data-pane-hidden]'
+const ANCHOR_ATTR = 'data-session-anchor'
+const SWITCHING_ATTR = 'data-session-switching'
 const SESSION_PREFIX = 'session-tile:'
 const PREVIEW_PREFIX = 'preview-tile:'
 
-/** Long enough that a switch that settles in a few frames never shows a ghost. */
-const GRACE_MS = 80
 /** Cap on the whole pending presentation (a failed create answers with a toast). */
 const LIMIT_MS = 8000
 /** A pointerdown that produces no click (drag off the row) drops its spinner here. */
@@ -6247,22 +6265,44 @@ const CSS = [
   '  align-items: center;',
   '  gap: 0.375rem;',
   '  flex: none;',
-  '  height: 100%;',
+  '  height: 2rem;',
   '  min-width: 0;',
   '  max-width: 12rem;',
-  '  padding: 0 0.5rem;',
+  '  padding: 0 0.75rem;',
   '  overflow: hidden;',
   '  white-space: nowrap;',
-  '  font-size: 0.6875rem;',
-  '  font-weight: 500;',
+  '  border-radius: var(--portal-radius-control, 0.375rem);',
+  '  font-size: var(--portal-type-ui-size, 0.6875rem);',
+  '  font-weight: var(--portal-weight-medium, 500);',
   '  line-height: 1;',
-  '  color: var(--ui-text-primary);',
-  '  border-left: 1px solid var(--ui-stroke-quaternary);',
-  '  background-color: var(--pane-tab-active-bg, var(--ui-editor-surface-background));',
-  '  box-shadow: inset 0 -2px 0 var(--pane-tab-active-accent, var(--theme-primary));',
+  '  color: var(--portal-nav-ink-active, var(--ui-text-primary));',
+  '  background-color: var(--portal-nav-fill-selected, var(--pane-tab-active-bg, var(--ui-editor-surface-background)));',
+  '  box-shadow: none;',
   '  pointer-events: none;',
   '  user-select: none;',
   '  -webkit-app-region: no-drag;',
+  '}',
+  /* Core leaves data-active / aria-current on the chat being left until it
+     fronts the new pane. While waiting, paint those as idle and let the ghost
+     or the silently adopted tab wear the selected fill. */
+  `:root[data-shell='portal'][${WAIT_ATTR}] [data-zone-tabstrip] [role='tab'][data-active='true']:not([${FRONT_ATTR}]) {`,
+  '  background-color: transparent;',
+  '  box-shadow: none;',
+  '  color: var(--portal-nav-ink, var(--ui-text-tertiary));',
+  '  font-weight: var(--portal-weight-regular, 400);',
+  '}',
+  `:root[data-shell='portal'][${WAIT_ATTR}] [${FRONT_ATTR}] {`,
+  '  background-color: var(--portal-nav-fill-selected, var(--pane-tab-active-bg, var(--ui-editor-surface-background)));',
+  '  box-shadow: none;',
+  '  color: var(--portal-nav-ink-active, var(--ui-text-primary));',
+  '  font-weight: var(--portal-weight-medium, 500);',
+  '}',
+  `:root[data-shell='portal'][${WAIT_ATTR}] .portal-session-row[aria-current='page']::after {`,
+  '  opacity: 0;',
+  '  box-shadow: none;',
+  '}',
+  `:root[data-shell='portal'][${WAIT_ATTR}] .portal-session-row[aria-current='page'] .portal-session-title {`,
+  '  font-weight: var(--portal-weight-medium, 500);',
   '}',
   `:root[data-shell='portal'] [${GHOST_ATTR}] > [${SPIN_ATTR}] {`,
   '  flex: none;',
@@ -6292,6 +6332,21 @@ const CSS = [
   '  z-index: 40;',
   '  pointer-events: auto;',
   '  background-color: var(--portal-surface-stage, var(--ui-chat-surface-background));',
+  '}',
+  `:root[data-shell='portal'][${WAIT_ATTR}] ${SURFACE_SEL}::after {`,
+  '  content: "";',
+  '  position: absolute;',
+  '  left: 50%;',
+  '  top: 50%;',
+  '  z-index: 41;',
+  '  width: 1.25rem;',
+  '  height: 1.25rem;',
+  '  margin: -0.625rem 0 0 -0.625rem;',
+  '  border-radius: 50%;',
+  '  border: 2px solid var(--ui-text-tertiary, currentColor);',
+  '  border-top-color: transparent;',
+  '  pointer-events: none;',
+  '  animation: veneer-nc-spin 0.7s linear infinite;',
   '}',
   `:root[data-shell='portal'] [${PILL_ATTR}] {`,
   '  position: fixed;',
@@ -6331,6 +6386,7 @@ const CSS = [
   '@media (prefers-reduced-motion: reduce) {',
   `  :root[data-shell='portal'] [${PENDING_ATTR}]::after,`,
   `  :root[data-shell='portal'] [${GHOST_ATTR}] > [${SPIN_ATTR}],`,
+  `  :root[data-shell='portal'][${WAIT_ATTR}] ${SURFACE_SEL}::after,`,
   `  :root[data-shell='portal'] [${PILL_ATTR}]::before,`,
   `  :root[data-shell='portal'] [${PILL_ATTR}] {`,
   '    animation: none;',
@@ -6338,6 +6394,7 @@ const CSS = [
   '}',
   `:root[data-renderer-animations-paused] [${PENDING_ATTR}]::after,`,
   `:root[data-renderer-animations-paused][data-shell='portal'] [${GHOST_ATTR}] > [${SPIN_ATTR}],`,
+  `:root[data-renderer-animations-paused][data-shell='portal'][${WAIT_ATTR}] ${SURFACE_SEL}::after,`,
   `:root[data-renderer-animations-paused][data-shell='portal'] [${PILL_ATTR}]::before,`,
   `:root[data-renderer-animations-paused][data-shell='portal'] [${PILL_ATTR}] {`,
   '  animation: none;',
@@ -6398,7 +6455,7 @@ return {
   id: ID,
   name: 'New chat feedback',
   description:
-    'Instant feedback on New chat clicks (sidebar, project +, tab-strip +): button spinner, then a ghost tab, an opaque cover over the current chat and an "Opening new chat…" pill until the real tab lands.',
+    'Instant New chat switch: the click selects a loading new chat at once, and the cover lifts only when that chat is actually on screen.',
   messages: MESSAGES,
   register(ctx) {
     if (ctx.i18n) {
@@ -6422,7 +6479,7 @@ return {
 
     style.textContent = CSS
 
-    /** The pending click: `{ btn, clicked, ghost, grace, leash, pill, seen, panes, alerts, route, inerted, timers, wasDraft, draftFront }`. */
+    /** The pending click: `{ btn, clicked, ghost, leash, pill, seen, panes, alerts, route, inerted, timers, wasDraft, draftFront, anchor, surface, pane }`. */
     let session = null
     let observer = null
     let routeFrame = 0
@@ -6709,6 +6766,68 @@ return {
       return null
     }
 
+    /** The chat surface the user can actually see. Keep-alive tabs stay mounted
+     *  under `data-pane-hidden`, so a document-wide query would otherwise pick
+     *  a background conversation. */
+    const visibleChatSurface = () => {
+      if (typeof document.querySelectorAll !== 'function') {
+        return null
+      }
+
+      for (const el of document.querySelectorAll(SURFACE_SEL)) {
+        if (!el) {
+          continue
+        }
+
+        if (typeof el.closest === 'function' && el.closest(HIDDEN_PANE_SEL)) {
+          continue
+        }
+
+        return el
+      }
+
+      return null
+    }
+
+    const surfaceAnchor = surface =>
+      surface && typeof surface.getAttribute === 'function' ? String(surface.getAttribute(ANCHOR_ATTR) || '') : ''
+
+    const surfaceLoading = surface =>
+      Boolean(surface && typeof surface.hasAttribute === 'function' && surface.hasAttribute(SWITCHING_ATTR))
+
+    /** The chat column's active pane id (`workspace` or `session-tile:<id>`). */
+    const visibleChatPane = () => {
+      const list = targetTablist()
+      const tab = activeTab(list)
+      const tabId = tab && typeof tab.getAttribute === 'function' ? String(tab.getAttribute('data-tree-tab') || '') : ''
+
+      if (tabId === 'workspace' || tabId.indexOf(SESSION_PREFIX) === 0) {
+        return tabId
+      }
+
+      if (typeof document.querySelectorAll !== 'function') {
+        return ''
+      }
+
+      for (const zone of document.querySelectorAll(ZONE_SEL)) {
+        if (!zone || typeof zone.getAttribute !== 'function' || typeof zone.hasAttribute !== 'function') {
+          continue
+        }
+
+        if (zone.hasAttribute('data-pane-host')) {
+          continue
+        }
+
+        const pane = String(zone.getAttribute('data-zone-pane') || '')
+
+        if (pane === 'workspace' || pane.indexOf(SESSION_PREFIX) === 0) {
+          return pane
+        }
+      }
+
+      return ''
+    }
+
     const makeGhost = () => {
       const ghost = document.createElement('div')
       ghost.setAttribute(GHOST_ATTR, '')
@@ -6746,6 +6865,52 @@ return {
       }
 
       list.appendChild(session.ghost)
+    }
+
+    /** The silently adopted tab, if core has already inserted it. */
+    const landedTab = () => {
+      if (!session || !session.seen || typeof document.querySelectorAll !== 'function') {
+        return null
+      }
+
+      for (const tab of document.querySelectorAll(TAB_SEL)) {
+        const id = String(tab.getAttribute('data-tree-tab') || '')
+
+        if (id.indexOf(SESSION_PREFIX) === 0 && !session.seen.has(id)) {
+          return tab
+        }
+      }
+
+      return null
+    }
+
+    const clearFront = () => {
+      if (typeof document.querySelectorAll !== 'function') {
+        return
+      }
+
+      for (const tab of document.querySelectorAll(`[${FRONT_ATTR}]`)) {
+        if (tab && typeof tab.removeAttribute === 'function') {
+          tab.removeAttribute(FRONT_ATTR)
+        }
+      }
+    }
+
+    /** Once the real tab exists, it takes the selected look; the ghost steps aside. */
+    const ensureFront = () => {
+      const tab = landedTab()
+
+      if (!tab || typeof tab.setAttribute !== 'function') {
+        return
+      }
+
+      if (!tab.hasAttribute(FRONT_ATTR)) {
+        tab.setAttribute(FRONT_ATTR, '')
+      }
+
+      if (session.ghost && typeof session.ghost.remove === 'function') {
+        session.ghost.remove()
+      }
     }
 
     /**
@@ -6836,6 +7001,8 @@ return {
         current.ghost.remove()
       }
 
+      clearFront()
+
       if (current.pill && typeof current.pill.remove === 'function') {
         current.pill.remove()
       }
@@ -6911,7 +7078,7 @@ return {
         return
       }
 
-      session = { btn, sel: sel === undefined ? BTN_SEL : sel, ident: entryKey(btn), alerts: null, clicked: false, draftFront: false, ghost: null, grace: false, inerted: [], leash: null, panes: '', pill: null, route: '', seen: null, timers: [], wasDraft: false }
+      session = { btn, sel: sel === undefined ? BTN_SEL : sel, ident: entryKey(btn), alerts: null, anchor: '', clicked: false, draftFront: false, ghost: null, inerted: [], leash: null, pane: '', panes: '', pill: null, route: '', seen: null, surface: null, timers: [], wasDraft: false }
 
       if (btn && typeof btn.setAttribute === 'function') {
         btn.setAttribute(PENDING_ATTR, '')
@@ -6930,15 +7097,9 @@ return {
       }
     }
 
-    const arrived = () => {
+    const tabLanded = () => {
       if (!session || !session.seen) {
         return false
-      }
-
-      // Any navigation since the click (new draft route, another chat, a page)
-      // means the screen the click asked to leave is already gone.
-      if (locationKey() !== session.route) {
-        return true
       }
 
       for (const id of sessionTabIds()) {
@@ -6947,7 +7108,90 @@ return {
         }
       }
 
-      return zonePaneSig().join('\n') !== session.panes
+      return false
+    }
+
+    /** A session-tile the click had not already seen: the new chat's own pane. */
+    const isNewSessionPane = id =>
+      Boolean(session && session.seen && id && id.indexOf(SESSION_PREFIX) === 0 && !session.seen.has(id))
+
+    /**
+     * The new chat is actually on screen. A new tab in the strip is NOT enough:
+     * core adopts the tile without fronting it, so the previous conversation
+     * can still be the visible pane for a frame (or longer). A profile /
+     * gateway switch for another agent (fronter → reviewer) also remounts the
+     * current surface and may rewrite `?profile=` or `#/` before the new tab
+     * exists — that is not arrival either. Arrival is the visible chat becoming
+     * a session-tile the click had not seen, or an in-place draft on the
+     * workspace the click started from.
+     */
+    const arrived = () => {
+      if (!session || !session.seen) {
+        return false
+      }
+
+      const surface = visibleChatSurface()
+
+      if (surface) {
+        if (surfaceLoading(surface)) {
+          return false
+        }
+
+        // Same chat, new DOM node: a profile switch remounts ChatView. Keep
+        // covering and track the replacement surface.
+        if (session.surface && surface !== session.surface) {
+          session.surface = surface
+        }
+
+        const anchor = surfaceAnchor(surface)
+        const pane = visibleChatPane()
+
+        if (isNewSessionPane(anchor) || isNewSessionPane(pane)) {
+          return true
+        }
+
+        // The user left for another already-open chat: the visible identity
+        // changed, so the pending new-chat presentation ends.
+        if (session.anchor && anchor && anchor !== session.anchor) {
+          return true
+        }
+
+        if (session.pane && pane && pane !== session.pane) {
+          return true
+        }
+
+        // In-place draft: the click started on the workspace, and that same
+        // workspace is still showing after the route became `/`.
+        if (
+          session.pane === 'workspace' &&
+          pane === 'workspace' &&
+          locationKey() !== session.route &&
+          onNewChatRoute()
+        ) {
+          return true
+        }
+
+        return false
+      }
+
+      // The click started on a chat surface: keep covering while the old pane
+      // is hidden and the new one has not mounted yet. Falling through to
+      // "tab landed" here would uncover a blank column or the previous chat.
+      if (session.surface) {
+        return false
+      }
+
+      // No chat surface in the document (compact chrome, a test harness):
+      // fall back to pane / route / tab, which is all there is to observe.
+      if (locationKey() !== session.route) {
+        return true
+      }
+
+      if (zonePaneSig().join('\n') !== session.panes) {
+        return true
+      }
+
+      return tabLanded()
     }
 
     const startClick = (btn, sel, event) => {
@@ -6971,16 +7215,28 @@ return {
       session.panes = zonePaneSig().join('\n')
       session.alerts = new Set(alertNodes())
       session.draftFront = session.sel === null && draftTabActive(btn)
+      session.surface = visibleChatSurface()
+      session.anchor = surfaceAnchor(session.surface)
+      session.pane = visibleChatPane()
 
-      // An unmodified click while the route already names a draft cannot stack a
-      // tab (core's newChatOpensNewTab needs mainChatOccupied): it is the local
-      // draft reset, which lands in a frame or two — no spinner or ghost to keep.
-      // A ⌘/⌃-click still stacks, so only the unmodified one stands down. The
-      // tab-strip "+" has no `sel`, so it is never stood down here: the draft
-      // tab case is `draftFront`, handled at the grace below.
+      // An unmodified click on the SIDEBAR New chat row while the route already
+      // names a draft cannot stack a tab (core's newChatOpensNewTab needs
+      // mainChatOccupied): it is the local draft reset, which lands in a frame
+      // or two — no spinner or ghost to keep. A ⌘/⌃-click still stacks. Agent
+      // / project "+" is never stood down here: a click on another agent's
+      // "+" (fronter draft → reviewer) switches owner and waits on the
+      // gateway, even when the route already names a draft. The tab-strip "+"
+      // has no `sel`; its untitled-draft case is `draftFront`.
       const modified = Boolean(event && (event.ctrlKey || event.metaKey))
 
-      if (session.sel !== null && session.wasDraft && !modified) {
+      if (session.sel === BTN_SEL && session.wasDraft && !modified) {
+        reset()
+
+        return
+      }
+
+      // Already on an untitled draft: core fronts it, nothing to wait for.
+      if (session.draftFront) {
         reset()
 
         return
@@ -6991,26 +7247,11 @@ return {
         session.leash = null
       }
 
-      session.timers.push(
-        ctx.setTimeout(() => {
-          if (!session || !session.clicked) {
-            return
-          }
+      // Paint on the click itself: the old chat must not stay on screen while
+      // session.create is in flight.
+      ensureGhost()
+      ensureWaiting()
 
-          // Re-check before painting: a tab that already landed inside the
-          // grace, a route that already moved, or a strip "+" on an untitled
-          // draft tab (core fronts it; no tab will arrive) paint nothing.
-          if (arrived() || session.draftFront) {
-            reset()
-
-            return
-          }
-
-          session.grace = true
-          ensureGhost()
-          ensureWaiting()
-        }, GRACE_MS)
-      )
       session.timers.push(
         ctx.setTimeout(() => {
           if (session) {
@@ -7064,7 +7305,8 @@ return {
      * The New-chat entry `target` sits in: the sidebar row
      * (`button.portal-new-session-main`), a project row's "+"
      * (`button.portal-project-new`), an empty project's New chat row
-     * (`button.portal-project-empty-new`), or the tab-strip "+" (`sel` null —
+     * (`button.portal-project-empty-new`), an agent card's New chat "+"
+     * (`button.portal-agent-new`), or the tab-strip "+" (`sel` null —
      * it has no stable selector). Returns `{ btn, sel }`.
      */
     const matchedButton = target => {
@@ -7167,9 +7409,8 @@ return {
     }
 
     // Idle: the observer callback returns on its first line (no DOM reads).
-    // Pending: one small tab scan per mutation batch, only until the tab lands
-    // (<= 8 s). The ghost is only kept in step once the grace has passed, so a
-    // switch that settles inside 80 ms never shows one.
+    // Pending: one small tab scan per mutation batch, only until the new chat
+    // is actually on screen (<= 8 s).
     const watch = () => {
       if (!session) {
         return
@@ -7202,10 +7443,16 @@ return {
         return
       }
 
-      if (session.grace) {
+      // The real tab can land in the strip before the pane fronts: it takes
+      // the selected look, the ghost steps aside, and the cover stays until
+      // the new chat is the visible surface.
+      if (tabLanded()) {
+        ensureFront()
+      } else {
         ensureGhost()
-        ensureWaiting()
       }
+
+      ensureWaiting()
     }
 
     if (typeof MutationObserver === 'function') {
@@ -7214,7 +7461,7 @@ return {
         subtree: true,
         childList: true,
         attributes: true,
-        attributeFilter: ['data-shell', 'data-zone-pane']
+        attributeFilter: ['data-shell', 'data-zone-pane', 'data-pane-hidden', 'data-session-anchor', 'data-session-switching', 'data-active', 'aria-selected']
       })
     }
 
