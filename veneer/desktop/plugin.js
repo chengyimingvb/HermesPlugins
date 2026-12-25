@@ -8050,11 +8050,26 @@ function createQuickCommandsModule() {
  * a duplicate label row is dropped on save. The panel plays a 140 ms rise-in
  * animation (disabled under prefers-reduced-motion).
  *
+ * A command can also be bound to a slash action (the `skill` field: a skill as
+ * `commands.catalog`'s `skills` lists them, or a built-in free-text command:
+ * `/plan` `/init` `/learn` `/moa` `/blueprint` plus `/btw` `/bg` `/refine`;
+ * the settings page's 关联技能 select picks it). The backend only treats a slash as a skill
+ * or prompt-command invocation when it opens the message (`/name <instruction>`),
+ * so the same expansion hoists the bound command(s) to the very front of the
+ * text — `/a /b <rest>` for several, capped at the backend's stacked-skill
+ * limit — unless the text already starts with `/` (the user's own slash command
+ * wins and the binding is ignored for that send). A bound command the current
+ * catalog no longer offers is skipped (the prompt still expands), so
+ * uninstalling a skill never turns the message into an unknown-command reply.
+ *
  * Commands are edited on the Veneer settings page (Settings ▸ Plugins ▸
  * Veneer, under this module's switch) and stored in `commands.prefs`. The
- * reader coerces every field (label, prompt, palette colour): a hand-edited
- * record cannot poison the panel, and an empty list is
- * a real value ("no commands"), never a fallback to the defaults.
+ * reader coerces every field (label, prompt, palette colour, skill): a
+ * hand-edited record cannot poison the panel, and an empty list is
+ * a real value ("no commands"), never a fallback to the defaults. A record
+ * without the `promptDefaults` stamp is migrated once: rows still carrying a
+ * shipped skill-bound default's exact skill + prompt lose that prompt, while
+ * rows the user edited keep theirs.
  *
  * Plain ESM; only react / react/jsx-runtime / @hermes/plugin-sdk resolve.
  */
@@ -8069,6 +8084,13 @@ const PREF_KEY = 'prefs'
 const MAX_COMMANDS = 30
 const LABEL_MAX = 40
 const PROMPT_MAX = 4000
+const SKILL_MAX = 64
+/** The backend's stacked `/a /b …` skill limit (agent.skill_commands._MAX_STACKED_SKILLS). */
+const MAX_HOISTED_SKILLS = 5
+/** How long a fetched slash-skill list is trusted before a panel/reopen refetches. */
+const SKILLS_TTL_MS = 60_000
+/** Select value standing for "no skill bound" (a slug is never empty). */
+const NO_SKILL = '__none__'
 
 /** One `@tool:` ref token as the composer's own ref pattern writes it. */
 const TOOL_REF_RE = /@tool:(`[^`\n]+`|"[^"\n]+"|'[^'\n]+'|\S+)/g
@@ -8260,27 +8282,29 @@ const LEGACY_COLORS = {
 
 const CHIP_COLOR_KEYS = Object.keys(CHIP_COLORS)
 
-/** Default prompts end in a full stop — unless written as a lead-in (`：`) to
- *  the words the user adds after the chip; an existing terminator stays put. */
-const sentence = text => (/[。：:]$/.test(text) ? text : `${text}。`)
-
+/** A command bound to a slash skill/command expands to that bare slash on send
+ *  (prompt stays empty by default; the user may still type one in settings). */
 const DEFAULT_COMMANDS = [
   { label: '执行', prompt: '执行', color: 'neutral' },
   { label: '继续', prompt: '继续。', color: 'neutral' },
-  { label: '测试', prompt: '跑一下相关测试，报告结果。', color: 'spec' },
-  { label: '修复', prompt: '修复这个问题。', color: 'debug' },
-  { label: '定位到', prompt: '定位到相关代码位置。', color: 'debug' },
-  { label: '解释', prompt: '解释一下这段代码。', color: 'ask' },
-  { label: '增加需求', prompt: '增加这个需求：', color: 'plan' },
-  { label: '评审', prompt: '评审一下当前改动。', color: 'plan' },
-  { label: '总结', prompt: '总结一下上面内容。', color: 'spec' },
+  { label: '修复', prompt: '', color: 'debug', skill: 'systematic-debugging' },
+  { label: '旁问', prompt: '', color: 'ask', skill: 'btw' },
+  { label: '计划', prompt: '', color: 'plan', skill: 'plan' },
+  { label: '评审', prompt: '', color: 'plan', skill: 'requesting-code-review' },
+  { label: '精简', prompt: '', color: 'spec', skill: 'simplify-code' },
+  { label: '复盘', prompt: '', color: 'spec', skill: 'refine' },
+  { label: '盘点', prompt: '', color: 'spec', skill: 'codebase-inspection' },
   { label: '问答', prompt: '只读回答，不做修改：', color: 'ask' },
-  { label: '查一下', prompt: '只读排查，先不修改：', color: 'ask' },
   { label: '修改', prompt: '按下面说的修改：', color: 'neutral' },
+  { label: '初始化', prompt: '', color: 'neutral', skill: 'init' },
+  { label: '后台', prompt: '', color: 'background', skill: 'bg' },
   { label: '提交并推送', prompt: '提交并推送当前对话修改/增加/删除的文件。', color: 'neutral' }
 ]
 
-const PREF_DEFAULTS = { commands: DEFAULT_COMMANDS.map(command => ({ ...command })) }
+/** Defaults carry the same shape a saved row normalizes to (an empty `skill`). */
+const PREF_DEFAULTS = {
+  commands: DEFAULT_COMMANDS.map(command => normalizeCommand({ ...command })).filter(Boolean)
+}
 
 const MESSAGES = {
   zh: {
@@ -8290,16 +8314,18 @@ const MESSAGES = {
     insertFailed: '没能插入输入框，请再试一次',
     settings: {
       intro:
-        '配置输入框旁「快捷指令」按钮打开的面板中的指令。名称为空或提示词为空的条目不会保存。点一条指令把同名标签（如 执行）插进输入框，发送时展开成提示词。',
+        '配置输入框旁「快捷指令」按钮打开的面板中的指令。名称不能为空；提示词和关联技能至少填一个，两者都空的条目不会保存。点一条指令把同名标签（如 执行）插进输入框，发送时展开成提示词；关联了技能时再把 / 技能名 放到消息最前面。',
       labelPlaceholder: '名称，例如：执行',
       promptPlaceholder: '点击后追加到输入框的提示词',
+      noSkill: '不使用技能 / 命令',
+      skillHint: '关联技能或内置命令（如 /plan）：发送时把 /名称 放到消息最前面，提示词就是给它的指令；消息本身以 / 开头时不加。',
       add: '添加指令',
       edit: '编辑',
       done: '完成',
       untitled: '未命名',
       remove: '删除',
       limit: n => `最多 ${n} 条`,
-      droppedHint: '标签显示的就是这里填的名称，名称须唯一；点击后输入框里出现同名标签，发送时标签替换为该条提示词。保存时名称或提示词为空、名称重复的行会被丢弃；面板按颜色分组横排（色板顺序），同色内按下方顺序。',
+      droppedHint: '标签显示的就是这里填的名称，名称须唯一；点击后输入框里出现同名标签，发送时标签替换为该条提示词。保存时名称为空、提示词与技能都为空、名称重复的行会被丢弃；面板按颜色分组横排（色板顺序），同色内按下方顺序。',
       colors: {
         neutral: '默认（Agent，无色）',
         ask: 'Ask（绿）',
@@ -8320,16 +8346,18 @@ const MESSAGES = {
     insertFailed: 'Could not insert into the input — try again',
     settings: {
       intro:
-        'Configure the commands offered by the Quick commands button beside the composer. A command needs a name and a prompt to be saved. Picking one drops a chip showing its own name into the input; the prompt replaces it on send.',
+        'Configure the commands offered by the Quick commands button beside the composer. A command needs a name and either a prompt or a bound skill to be saved. Picking one drops a chip showing its own name into the input; the prompt replaces it on send, and a bound skill is hoisted in front of the message as /skill-name.',
       labelPlaceholder: 'Name, e.g. Run',
       promptPlaceholder: 'Prompt the chip expands to on send',
+      noSkill: 'No skill or command',
+      skillHint: 'Bound skill or built-in command (e.g. /plan): on send /name goes in front of the message and the prompt becomes its instruction; skipped when the message already starts with a slash.',
       add: 'Add command',
       edit: 'Edit',
       done: 'Done',
       untitled: 'Untitled',
       remove: 'Remove',
       limit: n => `Up to ${n}`,
-      droppedHint: 'The chip shows this name, so names must be unique; picking one drops a chip by that name into the input and the prompt replaces it on send. Rows with an empty name or prompt, or a duplicate name, are dropped when saving; the panel groups the list below by colour (palette order), keeping this order inside one colour.',
+      droppedHint: 'The chip shows this name, so names must be unique; picking one drops a chip by that name into the input and the prompt replaces it on send. Rows with an empty name, no prompt and no skill, or a duplicate name are dropped when saving; the panel groups the list below by colour (palette order), keeping this order inside one colour.',
       colors: {
         neutral: 'Default (Agent, no tint)',
         ask: 'Ask (green)',
@@ -8404,6 +8432,19 @@ function labelText(raw) {
     : value
 }
 
+/** A bound skill slug: the slash command exactly as `commands.catalog` spells
+ *  it, minus the leading `/`. Whitespace cannot ride in a slash command, and a
+ *  value that is all slashes is nothing. */
+function skillText(raw) {
+  if (typeof raw !== 'string') {
+    return ''
+  }
+
+  const value = raw.trim().replace(/^\/+/, '')
+
+  return !value || /\s/.test(value) ? '' : value.slice(0, SKILL_MAX)
+}
+
 function normalizeCommand(raw) {
   if (!raw || typeof raw !== 'object') {
     return null
@@ -8411,6 +8452,7 @@ function normalizeCommand(raw) {
 
   const label = typeof raw.label === 'string' ? labelText(raw.label).slice(0, LABEL_MAX) : ''
   const prompt = typeof raw.prompt === 'string' ? raw.prompt.trim().slice(0, PROMPT_MAX) : ''
+  const skill = skillText(raw.skill)
   const rawColor = typeof raw.color === 'string' ? raw.color : ''
   const color = hasOwn(CHIP_COLORS, rawColor)
     ? rawColor
@@ -8418,14 +8460,16 @@ function normalizeCommand(raw) {
       ? LEGACY_COLORS[rawColor]
       : 'neutral'
 
-  return label && prompt ? { label, prompt, color } : null
+  // A skill-bound command may leave the prompt empty: that is a bare `/skill`
+  // invocation, a real thing to ask for.
+  return label && (prompt || skill) ? { label, prompt, color, skill } : null
 }
 
 function normalizeCommands(value) {
   // A missing / non-array field is "not configured yet" → defaults. An EMPTY
   // array is a real value (the user removed every command) and stays empty.
   if (!Array.isArray(value)) {
-    return DEFAULT_COMMANDS.map(command => ({ ...command }))
+    return PREF_DEFAULTS.commands.map(command => ({ ...command }))
   }
 
   const out = []
@@ -8454,10 +8498,47 @@ function normalizeCommands(value) {
   return out
 }
 
+/** Legacy default prompts that shipped paired with the skill-bound defaults,
+ *  keyed by label → [skill, prompt]. A stored row still carrying that exact pair
+ *  was never touched by the user, so its prompt is cleared once (see
+ *  `PROMPT_DEFAULTS_VERSION`); a hand-edited prompt or a rebound skill is kept. */
+const LEGACY_BOUND_PROMPTS = {
+  修复: ['systematic-debugging', '修复这个问题。'],
+  旁问: ['btw', '就上面的内容问一句：'],
+  计划: ['plan', '先出一份实施计划，不要动代码。'],
+  评审: ['requesting-code-review', '评审一下当前改动。'],
+  精简: ['simplify-code', '精简最近的代码改动。'],
+  复盘: ['refine', '复盘这次对话，把经验写进记忆和技能。'],
+  盘点: ['codebase-inspection', '盘点这个仓库的代码量与依赖。'],
+  初始化: ['init', '扫描这个仓库，生成 AGENTS.md。'],
+  后台: ['bg', '在后台会话里处理这个任务：']
+}
+
+/** Stored-prefs version stamped into the record: 2 = skill-bound defaults carry
+ *  an empty prompt and the legacy paired prompts have been cleared. */
+const PROMPT_DEFAULTS_VERSION = 2
+
+/** One-shot migration: clear the prompt of a row that still holds a legacy
+ *  default (label + skill + prompt all as shipped). */
+function migrateBoundPrompts(commands) {
+  return commands.map(command => {
+    const legacy = hasOwn(LEGACY_BOUND_PROMPTS, command.label) ? LEGACY_BOUND_PROMPTS[command.label] : null
+
+    return legacy && command.skill === legacy[0] && command.prompt === legacy[1]
+      ? { ...command, prompt: '' }
+      : command
+  })
+}
+
 function readPrefsFrom(raw) {
   const source = raw && typeof raw === 'object' ? raw : {}
+  const commands = normalizeCommands(source.commands)
 
-  return { commands: normalizeCommands(source.commands) }
+  return {
+    commands:
+      source.promptDefaults === PROMPT_DEFAULTS_VERSION ? commands : migrateBoundPrompts(commands),
+    promptDefaults: PROMPT_DEFAULTS_VERSION
+  }
 }
 
 function readPrefs() {
@@ -8522,10 +8603,119 @@ function refLabel(raw) {
   return value.replace(/\s+/g, ' ').trim()
 }
 
+// ── slash skill catalog (commands.catalog) ────────────────────────────────
+// A command can bind a slash action: a skill (`commands.catalog`'s `skills`)
+// or a built-in prompt command (gateway `_PROMPT_COMMANDS` — `/plan` and
+// friends, which run the agent on their own text and are not skills). The
+// backend expands `/skill-name <instruction>` into the skill's body, but only
+// when the slash opens the message, so the middleware below hoists the bound
+// slash in front of the text. The list here is the same vocabulary the
+// composer's `/` popover reads, so a picked value is spelled exactly like the
+// slash command the gateway resolves.
+
+/** Built-in slash commands that take free text as their instruction, so a
+ *  command can bind them and the middleware can hoist `/name <prompt>`: the
+ *  gateway's `_PROMPT_COMMANDS` (plan / init / learn / moa / blueprint) plus
+ *  the free-text commands the desktop or gateway run on their arguments
+ *  (btw / bg / refine). Offered only when the catalog lists them. Not skills:
+ *  no SKILL.md, no skill name on the wire. */
+const BINDABLE_SLASH_COMMANDS = ['bg', 'blueprint', 'btw', 'init', 'learn', 'moa', 'plan', 'refine']
+
+/** `{ loaded, items: [{ slug, description, kind }] }` — `kind` is `'skill'` or
+ *  `'command'` (a built-in prompt command). `loaded` gates the expansion
+ *  check: before the first catalog answer nothing is known, so a saved binding
+ *  is used as saved rather than being dropped as unknown. */
+const $skills = atom({ loaded: false, items: [] })
+
+let skillsFetchedAt = 0
+let skillsInFlight = null
+
+/** `{ skills: { '/name': { usage, origin } }, pairs: [['/name', 'description']] }`
+ *  → `[{ slug, description, kind }]` (no leading slash, duplicates dropped):
+ *  every offered skill, then the built-in prompt commands the catalog lists. */
+function parseSkillCatalog(payload) {
+  const map = payload && payload.skills && typeof payload.skills === 'object' ? payload.skills : {}
+  const descriptions = new Map()
+
+  if (payload && Array.isArray(payload.pairs)) {
+    for (const pair of payload.pairs) {
+      if (Array.isArray(pair) && typeof pair[0] === 'string' && typeof pair[1] === 'string') {
+        descriptions.set(pair[0], pair[1])
+      }
+    }
+  }
+
+  const items = []
+  const seen = new Set()
+
+  for (const key of Object.keys(map)) {
+    const slug = skillText(key)
+
+    if (!slug || seen.has(slug)) {
+      continue
+    }
+
+    seen.add(slug)
+    items.push({ slug, description: descriptions.get(key) || '', kind: 'skill' })
+  }
+
+  for (const slug of BINDABLE_SLASH_COMMANDS) {
+    if (seen.has(slug) || !descriptions.has(`/${slug}`)) {
+      continue
+    }
+
+    seen.add(slug)
+    items.push({ slug, description: descriptions.get(`/${slug}`) || '', kind: 'command' })
+  }
+
+  return items
+}
+
+/** Best-effort: one fetch in flight at a time, an answer trusted for
+ *  SKILLS_TTL_MS. A failed request keeps the previous list (or `loaded: false`). */
+function refreshSkills(force) {
+  if (!host || typeof host.request !== 'function' || skillsInFlight) {
+    return
+  }
+
+  if (!force && skillsFetchedAt && Date.now() - skillsFetchedAt < SKILLS_TTL_MS) {
+    return
+  }
+
+  skillsInFlight = Promise.resolve()
+    .then(() => host.request('commands.catalog', {}))
+    .then(payload => {
+      $skills.set({ loaded: true, items: parseSkillCatalog(payload) })
+      skillsFetchedAt = Date.now()
+    })
+    .catch(error => {
+      console.warn('[veneer] commands skill catalog', error instanceof Error ? error.message : error)
+    })
+    .then(() => {
+      skillsInFlight = null
+    })
+}
+
+/** Whether a bound skill may be hoisted: always before the first catalog answer,
+ *  afterwards only while the catalog still offers it — an uninstalled skill
+ *  falls back to the bare prompt instead of becoming an unknown slash reply. */
+function skillUsable(slug) {
+  const current = $skills.get()
+
+  if (!current || !current.loaded) {
+    return true
+  }
+
+  return (current.items || []).some(item => item.slug === slug)
+}
+
 /** Rewrite every `@tool:` ref whose value is a configured label to that
- *  command's prompt. Runs on the composer's own middleware seam, before slash
- *  routing; refs of any other kind pass through untouched. Fenced blocks and
- *  inline code spans stay literal. */
+ *  command's prompt, and hoist the skill(s) bound to those commands in front of
+ *  the message as `/a /b ` (the backend reads a skill slash only at the head,
+ *  up to MAX_HOISTED_SKILLS stacked ones). Runs on the composer's own middleware
+ *  seam, before slash routing; refs of any other kind pass through untouched.
+ *  Fenced blocks and inline code spans stay literal, and a message that already
+ *  starts with `/` keeps its own slash command (no skill prefix is added). */
 function expandTokens(text) {
   if (typeof text !== 'string' || !text.includes('@tool:')) {
     return text
@@ -8538,18 +8728,44 @@ function expandTokens(text) {
     return text
   }
 
-  const byLabel = new Map(commands.map(command => [command.label, command.prompt]))
+  const byLabel = new Map(commands.map(command => [command.label, command]))
   const code = [...text.matchAll(CODE_REGION_RE)].map(match => [match.index, match.index + match[0].length])
+  const skills = []
 
-  return text.replace(TOOL_REF_RE, (token, raw, offset) => {
+  const expanded = text.replace(TOOL_REF_RE, (token, raw, offset) => {
     if (code.some(([start, end]) => offset >= start && offset < end)) {
       return token
     }
 
-    const prompt = byLabel.get(refLabel(raw))
+    const command = byLabel.get(refLabel(raw))
 
-    return prompt === undefined ? token : prompt
+    if (command === undefined) {
+      return token
+    }
+
+    if (
+      command.skill &&
+      skills.length < MAX_HOISTED_SKILLS &&
+      !skills.includes(command.skill) &&
+      skillUsable(command.skill)
+    ) {
+      skills.push(command.skill)
+    }
+
+    return command.prompt
   })
+
+  if (!skills.length) {
+    return expanded
+  }
+
+  const body = expanded.replace(/^\s+/, '')
+
+  if (body.startsWith('/')) {
+    return expanded
+  }
+
+  return `${skills.map(skill => `/${skill}`).join(' ')} ${body}`
 }
 
 /** Inline custom properties the module stylesheet consumes for the chip tint. */
@@ -8730,6 +8946,15 @@ function sortByColor(commands) {
     .map(entry => entry.command)
 }
 
+/** Hover text: the prompt, led by the bound skill's slash command when there is one. */
+function chipTooltip(command) {
+  if (!command.skill) {
+    return command.prompt
+  }
+
+  return command.prompt ? `/${command.skill} — ${command.prompt}` : `/${command.skill}`
+}
+
 /** Build one panel element from the current prefs (plain DOM; labels/prompts
  *  go in as text/attributes, never as markup). */
 function buildPanel(target) {
@@ -8744,7 +8969,7 @@ function buildPanel(target) {
     for (const command of commands) {
       const chip = nodeElement(
         'button',
-        { type: 'button', [CHIP_ATTR]: '', 'data-prompt': command.prompt },
+        { type: 'button', [CHIP_ATTR]: '', 'data-prompt': chipTooltip(command) },
         command.label
       )
       const tint = chipStyle(command.color)
@@ -8810,6 +9035,10 @@ function openPanelFor(button, dock) {
   }
 
   const target = focusedSession() || 'new'
+
+  // A skill may have been installed/uninstalled since the last panel opened.
+  refreshSkills()
+
   const panel = buildPanel(target)
 
   if (typeof strip.insertBefore === 'function') {
@@ -9052,9 +9281,26 @@ function SettingsPage() {
   const rawT = usePluginI18n(VENEER_ID)
   const t = (key, ...args) => rawT(`${I18N_NS}.${key}`, ...args)
   const saved = useValue($prefs)
+  const skills = useValue($skills)
+  const skillList = (skills && skills.items) || []
   const [draft, setDraft] = useState(() => readPrefsFrom(saved))
   // One row expanded at a time; every row starts collapsed to a single line.
   const [editing, setEditing] = useState(null)
+
+  // The picker lists exactly the slash skills the backend offers right now.
+  useEffect(() => {
+    refreshSkills(true)
+  }, [])
+
+  const skillOptionsFor = row => {
+    const options = skillList.slice()
+
+    if (row.skill && !options.some(item => item.slug === row.skill)) {
+      options.push({ slug: row.skill, description: '' })
+    }
+
+    return options
+  }
 
   const update = (index, field, value) =>
     setDraft(previous => ({
@@ -9071,7 +9317,7 @@ function SettingsPage() {
     setDraft(previous =>
       previous.commands.length >= MAX_COMMANDS
         ? previous
-        : { ...previous, commands: [...previous.commands, { label: '', prompt: '', color: 'neutral' }] }
+        : { ...previous, commands: [...previous.commands, { label: '', prompt: '', color: 'neutral', skill: '' }] }
     )
   }
 
@@ -9134,6 +9380,30 @@ function SettingsPage() {
                       ]
                     })
                   }),
+                  jsxs('div', {
+                    className: 'flex flex-col gap-1',
+                    children: [
+                      jsxs(Select, {
+                        value: row.skill || NO_SKILL,
+                        onValueChange: value => update(index, 'skill', value === NO_SKILL ? '' : value),
+                        children: [
+                          jsx(SelectTrigger, {
+                            style: { width: '100%' },
+                            children: jsx(SelectValue, { placeholder: t('settings.noSkill') })
+                          }),
+                          jsx(SelectContent, {
+                            children: [
+                              jsx(SelectItem, { value: NO_SKILL, children: t('settings.noSkill') }, NO_SKILL),
+                              ...skillOptionsFor(row).map(item =>
+                                jsx(SelectItem, { value: item.slug, children: `/${item.slug}` }, item.slug)
+                              )
+                            ]
+                          })
+                        ]
+                      }),
+                      jsx('span', { className: 'text-xs', style: MUTED, children: t('settings.skillHint') })
+                    ]
+                  }),
                   jsx(Textarea, {
                     value: row.prompt,
                     maxLength: PROMPT_MAX,
@@ -9172,6 +9442,9 @@ function SettingsPage() {
                         },
                         children: row.label || t('settings.untitled')
                       }),
+                      row.skill
+                        ? jsx('span', { className: 'text-xs', style: MUTED, children: `/${row.skill}` })
+                        : null,
                       jsx(Button, {
                         size: 'sm',
                         variant: 'secondary',
@@ -9246,6 +9519,10 @@ return {
     $prefs.set(readPrefs())
     moduleDisposed = false
     activePanel = null
+
+    // The bound-skill picker and the expansion's "still offered?" check both
+    // read the slash skill catalog; best-effort, the settings page refetches.
+    refreshSkills(true)
 
     if (ctx.i18n) {
       i18nRef = ctx.i18n

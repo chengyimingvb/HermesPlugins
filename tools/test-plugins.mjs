@@ -7347,7 +7347,7 @@ function veneerChecks() {
       'chat-switch fade 220 ms, offset 0, ease-out',
       'commands injects a bolt button right of the composer +',
       'opens a same-width command panel above the input',
-      'default 执行, 修复, 增加需求, 定位到 plus 继续, 测试, 解释, 评审, 总结'
+      'default 执行, 修复, 旁问, 计划, 评审, 精简, 复盘, 盘点 plus 继续, 问答, 修改, 初始化, 后台, 提交并推送'
     ]
     const text = desc.join(' ').replace(/\s+/g, ' ')
     const missingDefaults = expectedPhrases.filter(phrase => !text.includes(phrase))
@@ -7506,9 +7506,11 @@ async function quickCommandsChecks() {
   const wrapped =
     `function build() {\n${body.slice(0, moduleReturn)}const plugin = {${body.slice(moduleReturn + 'return {'.length)}\n` +
     'return { plugin, ID, PREF_KEY, PREF_DEFAULTS, DEFAULT_COMMANDS, MAX_COMMANDS, LABEL_MAX, PROMPT_MAX, ' +
-    'sentence, chipToken, refLabel, expandTokens, TOOL_REF_RE, sortByColor, ' +
+    'chipToken, refLabel, expandTokens, TOOL_REF_RE, sortByColor, ' +
     'STYLE_ID, CSS, CHIP_COLORS, CHIP_COLOR_KEYS, MESSAGES, FALLBACK_STRINGS, normalizeCommand, normalizeCommands, ' +
     'readPrefsFrom, savePrefs, chipStyle, focusedSession, clearButtonActive, togglePanel, scanComposers, ' +
+    'parseSkillCatalog, refreshSkills, skillUsable, skillText, chipTooltip, $skills, NO_SKILL, SKILL_MAX, ' +
+    'MAX_HOISTED_SKILLS, ' +
     'createButton, closePanel, buildPanel, BUTTON_ATTR, PANEL_ATTR, CHIP_ATTR, ICON, SettingsPage }\n}'
 
   const atomStub = initial => {
@@ -7529,10 +7531,32 @@ async function quickCommandsChecks() {
       }
     }
   }
-  const calls = { getDraft: [], setDraft: [], notify: [], focused: 'rt-1', draftText: null, setOk: true }
+  const calls = { getDraft: [], setDraft: [], notify: [], request: [], focused: 'rt-1', draftText: null, setOk: true }
+  // What the stub gateway answers for `commands.catalog` (the slash palette the
+  // composer reads): two skills + one built-in pair that is not a skill.
+  const catalogPayload = {
+    pairs: [
+      ['/bg', 'Run a prompt in a background session'],
+      ['/btw', 'Ask a side question about this conversation'],
+      ['/docx', 'Edit Word documents'],
+      ['/git-ops', 'Git operations'],
+      ['/new', 'Start a new session'],
+      ['/plan', 'Write a markdown implementation plan'],
+      ['/refine', 'Review this conversation now and save lessons']
+    ],
+    skills: {
+      '/docx': { usage: 0, origin: 'bundled' },
+      '/git-ops': { usage: 12, origin: 'local' }
+    }
+  }
   let useStateImpl = value => [typeof value === 'function' ? value() : value, () => {}]
   const hostStub = {
     state: { focusedSessionId: { get: () => calls.focused } },
+    request: (method, params) => {
+      calls.request.push([method, params])
+
+      return Promise.resolve(method === 'commands.catalog' ? catalogPayload : {})
+    },
     composer: {
       getDraft: target => {
         calls.getDraft.push(target)
@@ -7706,13 +7730,14 @@ async function quickCommandsChecks() {
   }
 
   const api = new Function(
-    'atom', 'useState', 'jsx', 'jsxs', 'Button', 'host', 'Input', 'Select', 'SelectContent', 'SelectItem',
+    'atom', 'useState', 'useEffect', 'jsx', 'jsxs', 'Button', 'host', 'Input', 'Select', 'SelectContent', 'SelectItem',
     'SelectTrigger', 'SelectValue', 'Textarea', 'usePluginI18n', 'useValue', 'document', 'MutationObserver',
     'COMPOSER_AREAS',
     `${wrapped}\nreturn build();`
   )(
     atomStub,
     (...args) => useStateImpl(...args),
+    () => {},
     ui.jsx, ui.jsxs, ui.Button, hostStub, ui.Input, ui.Select, ui.SelectContent, ui.SelectItem, ui.SelectTrigger,
     ui.SelectValue, ui.Textarea,
     () => key => key,
@@ -7724,32 +7749,52 @@ async function quickCommandsChecks() {
 
   check('module id + pref key are the stable names', api.ID === 'quick-commands' && api.PREF_KEY === 'prefs')
   check(
-    'default commands carry the four original labels plus more, each with a palette colour and no category field',
-    api.PREF_DEFAULTS.commands.length >= 6 &&
-      ['执行', '修复', '增加需求', '定位到'].every(label =>
+    'default commands are the trimmed 14, each with a palette colour and no category field',
+    api.PREF_DEFAULTS.commands.length === 14 &&
+      ['执行', '修复'].every(label =>
         api.PREF_DEFAULTS.commands.some(command => command.label === label)
+      ) &&
+      // The six removed defaults stay out of the list.
+      ['测试', '总结', '解释', '查一下', '增加需求', '定位到'].every(
+        label => !api.PREF_DEFAULTS.commands.some(command => command.label === label)
       ) &&
       api.PREF_DEFAULTS.commands.every(
         command => api.CHIP_COLOR_KEYS.includes(command.color) && !('category' in command)
       ) &&
       api.PREF_DEFAULTS.commands.every(
-        command => command.label && command.prompt && api.CHIP_COLOR_KEYS.includes(command.color)
+        command => command.label && (command.prompt || command.skill) && api.CHIP_COLOR_KEYS.includes(command.color)
+      ) &&
+      // A skill-bound default ships an EMPTY prompt (the chip expands to the bare
+      // slash); the prompt box stays editable when someone wants one back.
+      api.PREF_DEFAULTS.commands.every(command =>
+        command.skill ? command.prompt === '' : Boolean(command.prompt)
       ) &&
       new Set(api.PREF_DEFAULTS.commands.map(command => command.label)).size ===
         api.PREF_DEFAULTS.commands.length &&
       api.PREF_DEFAULTS.commands.some(
         command => command.label === '问答' && command.prompt === '只读回答，不做修改：' && command.color === 'ask'
       ) &&
-      api.PREF_DEFAULTS.commands.some(
-        command => command.label === '查一下' && command.prompt === '只读排查，先不修改：'
-      ) &&
       api.PREF_DEFAULTS.commands.some(command => command.label === '修改' && command.prompt === '按下面说的修改：') &&
-      api.PREF_DEFAULTS.commands.every(command =>
-        command.label === '执行' ? command.prompt === '执行' : /[。：]$/.test(command.prompt)
+      api.PREF_DEFAULTS.commands.some(
+        command => command.label === '继续' && command.prompt === '继续。' && command.color === 'neutral'
       ) &&
-      api.sentence('已有。') === '已有。' &&
-      api.sentence('增加：') === '增加：' &&
-      api.sentence('没有句号') === '没有句号。'
+      api.PREF_DEFAULTS.commands.some(
+        command =>
+          command.label === '提交并推送' &&
+          command.prompt === '提交并推送当前对话修改/增加/删除的文件。' &&
+          !command.skill
+      ) &&
+      api.PREF_DEFAULTS.commands.filter(command => command.skill).length === 9 &&
+      ['修复|systematic-debugging', '旁问|btw', '计划|plan', '评审|requesting-code-review', '精简|simplify-code', '复盘|refine', '盘点|codebase-inspection', '初始化|init', '后台|bg'].every(pair => {
+        const [label, skill] = pair.split('|')
+
+        return api.PREF_DEFAULTS.commands.some(
+          command => command.label === label && command.skill === skill && command.prompt === ''
+        )
+      }) &&
+      api.PREF_DEFAULTS.commands
+        .filter(command => !command.skill)
+        .every(command => command.label === '执行' ? command.prompt === '执行' : /[。：]$/.test(command.prompt))
   )
 
   // i18n parity: the settings page reads `settings.*`, the DOM panel reads the rest.
@@ -7770,6 +7815,8 @@ async function quickCommandsChecks() {
     'settings.remove',
     'settings.limit',
     'settings.droppedHint',
+    'settings.noSkill',
+    'settings.skillHint',
     ...api.CHIP_COLOR_KEYS.map(key => `settings.colors.${key}`),
     'button.save',
     'button.reset',
@@ -7801,6 +7848,45 @@ async function quickCommandsChecks() {
     Array.isArray(api.readPrefsFrom({ commands: [] }).commands) && api.readPrefsFrom({ commands: [] }).commands.length === 0
   )
   check(
+    'a stored record from before the empty-prompt defaults is migrated once: shipped bound prompts clear, user edits stay',
+    (() => {
+      const legacy = api.readPrefsFrom({
+        commands: [
+          { label: '修复', prompt: '修复这个问题。', color: 'debug', skill: 'systematic-debugging' },
+          { label: '计划', prompt: '先出一份实施计划，不要动代码。', color: 'plan', skill: 'plan' },
+          { label: '评审', prompt: '评审一下当前改动，重点看并发。', color: 'plan', skill: 'requesting-code-review' },
+          { label: '盘点', prompt: '盘点这个仓库的代码量与依赖。', color: 'spec', skill: 'docx' },
+          { label: '问答', prompt: '只读回答，不做修改：', color: 'ask' },
+          { label: '自定义', prompt: '自定提示。', color: 'neutral', skill: 'bg' }
+        ]
+      })
+
+      return (
+        legacy.promptDefaults === 2 &&
+        JSON.stringify(legacy.commands.map(command => [command.label, command.prompt])) ===
+          JSON.stringify([
+            ['修复', ''],
+            ['计划', ''],
+            ['评审', '评审一下当前改动，重点看并发。'],
+            ['盘点', '盘点这个仓库的代码量与依赖。'],
+            ['问答', '只读回答，不做修改：'],
+            ['自定义', '自定提示。']
+          ])
+      )
+    })()
+  )
+  check(
+    'a stamped record is never migrated again, even if a legacy prompt is typed back in',
+    (() => {
+      const typed = api.readPrefsFrom({
+        promptDefaults: 2,
+        commands: [{ label: '修复', prompt: '修复这个问题。', color: 'debug', skill: 'systematic-debugging' }]
+      })
+
+      return typed.promptDefaults === 2 && typed.commands[0].prompt === '修复这个问题。'
+    })()
+  )
+  check(
     'invalid rows are dropped, valid ones trimmed, unknown colours fall back to neutral',
     JSON.stringify(
       api.readPrefsFrom({
@@ -7814,8 +7900,8 @@ async function quickCommandsChecks() {
       }).commands
     ) ===
       JSON.stringify([
-        { label: 'A', prompt: 'P', color: 'ask' },
-        { label: 'C', prompt: 'Q', color: 'neutral' }
+        { label: 'A', prompt: 'P', color: 'ask', skill: '' },
+        { label: 'C', prompt: 'Q', color: 'neutral', skill: '' }
       ])
   )
   check(
@@ -7830,8 +7916,8 @@ async function quickCommandsChecks() {
       }).commands
     ) ===
       JSON.stringify([
-        { label: '执行', prompt: '执行', color: 'neutral' },
-        { label: '修复', prompt: '修复。', color: 'neutral' }
+        { label: '执行', prompt: '执行', color: 'neutral', skill: '' },
+        { label: '修复', prompt: '修复。', color: 'neutral', skill: '' }
       ]) &&
       api.chipToken('执行') === '@tool:执行' &&
       api.chipToken('查 一下') === '@tool:`查 一下`' &&
@@ -7877,7 +7963,7 @@ async function quickCommandsChecks() {
   check(
     'a stale category field in a stored record is ignored, never echoed back',
     JSON.stringify(api.normalizeCommand({ label: 'X', prompt: 'Y', category: '旧分组' })) ===
-      JSON.stringify({ label: 'X', prompt: 'Y', color: 'neutral' })
+      JSON.stringify({ label: 'X', prompt: 'Y', color: 'neutral', skill: '' })
   )
 
   // Tint + stylesheet contract.
@@ -8269,7 +8355,7 @@ async function quickCommandsChecks() {
   check(
     'savePrefs writes normalized commands into the namespaced prefs record',
     JSON.stringify(storageData.prefs) ===
-      JSON.stringify({ commands: [{ label: '执行', prompt: '按方案执行', color: 'neutral' }] }) &&
+      JSON.stringify({ commands: [{ label: '执行', prompt: '按方案执行', color: 'neutral', skill: '' }], promptDefaults: 2 }) &&
       JSON.stringify(saved) === JSON.stringify(storageData.prefs)
   )
   check('savePrefs({}) keeps the stored commands instead of wiping them', api.savePrefs({}).commands.length === 1)
@@ -8311,10 +8397,11 @@ async function quickCommandsChecks() {
   }
   const settingsButton = (tree, text) => findAll(tree, item => item.type === 'Button' && item.props?.children === text)
 
+  api.$skills.set({ loaded: true, items: api.parseSkillCatalog(catalogPayload) })
   api.savePrefs({
     commands: [
       { label: '甲', prompt: '提示 A', color: 'ask' },
-      { label: '乙', prompt: '提示 B', color: 'debug' }
+      { label: '乙', prompt: '提示 B', color: 'debug', skill: 'git-ops' }
     ]
   })
   settingsCells = []
@@ -8323,18 +8410,53 @@ async function quickCommandsChecks() {
     'settings rows start collapsed to a single line with an edit button each',
     settingsButton(settingsTree, 'commands.settings.edit').length === 2 &&
       findAll(settingsTree, item => item.type === 'Textarea').length === 0 &&
-      findAll(settingsTree, item => item.type === 'Input').length === 0
+      findAll(settingsTree, item => item.type === 'Input').length === 0 &&
+      // A bound row carries its /skill next to the name.
+      findAll(settingsTree, item => item.props?.children === '/git-ops').length === 1
   )
   settingsButton(settingsTree, 'commands.settings.edit')[0].props.onClick()
   settingsTree = renderSettings()
+  const expandedSelects = findAll(settingsTree, item => item.type === 'Select')
   check(
-    'clicking 编辑 expands only that row into the full editor (label, colour, prompt)',
+    'clicking 编辑 expands only that row into the full editor (label, colour, skill, prompt)',
     findAll(settingsTree, item => item.type === 'Textarea').length === 1 &&
       findAll(settingsTree, item => item.type === 'Input').length === 1 &&
       findAll(settingsTree, item => item.type === 'Input')[0].props.value === '甲' &&
-      findAll(settingsTree, item => item.type === 'Select').length === 1 &&
+      expandedSelects.length === 2 &&
+      expandedSelects[0].props.value === 'ask' &&
+      expandedSelects[1].props.value === api.NO_SKILL &&
       settingsButton(settingsTree, 'commands.settings.done').length === 1 &&
       settingsButton(settingsTree, 'commands.settings.edit').length === 1
+  )
+  // The skill select offers "no skill" first, then the catalog's slash skills.
+  const skillItems = findAll(expandedSelects[1], item => item.type === 'SelectItem')
+  check(
+    'the skill select lists 不使用技能 / 命令 plus every skill and bindable built-in command the catalog offers',
+    skillItems.length === 7 &&
+      skillItems[0].props.value === api.NO_SKILL &&
+      skillItems.map(item => item.props.children).slice(1).join(',') ===
+        '/docx,/git-ops,/bg,/btw,/plan,/refine' &&
+      skillItems[1].props.value === 'docx' &&
+      skillItems[2].props.value === 'git-ops' &&
+      skillItems[3].props.value === 'bg' &&
+      skillItems[4].props.value === 'btw' &&
+      skillItems[5].props.value === 'plan' &&
+      skillItems[6].props.value === 'refine'
+  )
+  // Picking a skill updates the draft row; picking "no skill" clears it.
+  expandedSelects[1].props.onValueChange('docx')
+  settingsTree = renderSettings()
+  const boundSelect = findAll(settingsTree, item => item.type === 'Select')[1]
+  check(
+    'choosing a skill in the select sets the row\'s skill',
+    boundSelect.props.value === 'docx',
+    JSON.stringify(boundSelect.props.value)
+  )
+  boundSelect.props.onValueChange(api.NO_SKILL)
+  settingsTree = renderSettings()
+  check(
+    'choosing 不使用技能 clears the bound skill',
+    findAll(settingsTree, item => item.type === 'Select')[1].props.value === api.NO_SKILL
   )
   settingsButton(settingsTree, 'commands.settings.done')[0].props.onClick()
   settingsTree = renderSettings()
@@ -8351,6 +8473,157 @@ async function quickCommandsChecks() {
       findAll(settingsTree, item => item.type === 'Input').length === 1 &&
       findAll(settingsTree, item => item.type === 'Input')[0].props.value === '' &&
       settingsButton(settingsTree, 'commands.settings.edit').length === 2
+  )
+
+  // ── skill binding: coercion, catalog parse, hoist on send, tooltip ───────
+  check(
+    'the skill field is coerced: padding and leading slashes dropped, whitespace rejected, clamped',
+    api.normalizeCommand({ label: 'A', prompt: 'p', skill: ' /git-ops ' }).skill === 'git-ops' &&
+      api.normalizeCommand({ label: 'A', prompt: 'p', skill: 'git ops' }).skill === '' &&
+      api.normalizeCommand({ label: 'A', prompt: 'p', skill: 'x'.repeat(api.SKILL_MAX + 5) }).skill.length ===
+        api.SKILL_MAX &&
+      api.normalizeCommand({ label: 'A', prompt: 'p' }).skill === ''
+  )
+  check(
+    'a skill-only command survives (bare /skill invocation); a row with neither prompt nor skill is dropped',
+    (() => {
+      const bare = api.normalizeCommand({ label: 'B', prompt: '', skill: 'docx' })
+
+      return (
+        Boolean(bare) && bare.prompt === '' && bare.skill === 'docx' &&
+        api.normalizeCommand({ label: 'C', prompt: '', skill: '' }) === null &&
+        api.readPrefsFrom({
+          commands: [{ label: 'D', prompt: '', skill: 'docx' }, { label: 'E', prompt: '', skill: '' }]
+        }).commands.length === 1
+      )
+    })()
+  )
+  check(
+    'parseSkillCatalog keeps catalog order, joins pair descriptions, and appends the bindable built-in commands it lists',
+    (() => {
+      const items = api.parseSkillCatalog(catalogPayload)
+
+      return (
+        items.length === 6 &&
+        items[0].slug === 'docx' && items[0].description === 'Edit Word documents' && items[0].kind === 'skill' &&
+        items[1].slug === 'git-ops' && items[1].description === 'Git operations' && items[1].kind === 'skill' &&
+        items[2].slug === 'bg' && items[2].kind === 'command' &&
+        items[3].slug === 'btw' && items[3].kind === 'command' &&
+        items[4].slug === 'plan' && items[4].description === 'Write a markdown implementation plan' &&
+        items[4].kind === 'command' &&
+        items[5].slug === 'refine' && items[5].kind === 'command' &&
+        // A bindable built-in is offered only when the catalog actually lists it
+        // (this stub has no /init, /learn, /moa, /blueprint).
+        !items.some(item => item.slug === 'init') &&
+        api.parseSkillCatalog(null).length === 0 &&
+        api.parseSkillCatalog({ skills: { '/x': {} } })[0].description === '' &&
+        api.parseSkillCatalog({ pairs: [['/new', 'Start a new session']] }).length === 0
+      )
+    })()
+  )
+
+  api.$skills.set({ loaded: true, items: api.parseSkillCatalog(catalogPayload) })
+  api.savePrefs({
+    commands: [
+      { label: '提交', prompt: '提交并推送。', color: 'neutral', skill: 'git-ops' },
+      { label: '改文档', prompt: '改一下。', color: 'plan', skill: 'docx' },
+      { label: '裸技能', prompt: '', color: 'spec', skill: 'docx' },
+      { label: '普通', prompt: '普通提示。', color: 'ask' }
+    ]
+  })
+  check(
+    'a bound command expands to its prompt with the skill hoisted in front (the backend reads it only at the head)',
+    api.expandTokens('@tool:提交') === '/git-ops 提交并推送。' &&
+      api.expandTokens('先说明\n\n@tool:提交 ') === '/git-ops 先说明\n\n提交并推送。 ' &&
+      api.expandTokens('@tool:裸技能') === '/docx ' &&
+      api.expandTokens('a @tool:普通 b') === 'a 普通提示。 b'
+  )
+  check(
+    'several bound commands stack their skills in token order, each once, capped at the backend limit',
+    api.expandTokens('做 @tool:提交 和 @tool:改文档') === '/git-ops /docx 做 提交并推送。 和 改一下。' &&
+      api.expandTokens('@tool:提交 @tool:提交') === '/git-ops 提交并推送。 提交并推送。'
+  )
+  check(
+    'a message that already opens with a slash command keeps it and gains no skill prefix',
+    api.expandTokens('/new @tool:提交') === '/new 提交并推送。' &&
+      api.expandTokens('/gap @tool:提交 清理') === '/gap 提交并推送。 清理'
+  )
+  check(
+    'a bound skill the catalog no longer lists is skipped while the prompt still expands',
+    (() => {
+      api.$skills.set({ loaded: true, items: [{ slug: 'git-ops', description: '' }] })
+      const out = api.expandTokens('@tool:改文档')
+      api.$skills.set({ loaded: true, items: api.parseSkillCatalog(catalogPayload) })
+
+      return out === '改一下。'
+    })()
+  )
+  check(
+    'before the first catalog answer a saved skill is used as saved (never dropped as unknown)',
+    (() => {
+      api.$skills.set({ loaded: false, items: [] })
+      const unknown = api.skillUsable('anything-at-all')
+      const out = api.expandTokens('@tool:提交')
+      api.$skills.set({ loaded: true, items: api.parseSkillCatalog(catalogPayload) })
+
+      return out === '/git-ops 提交并推送。' && unknown
+    })()
+  )
+  check(
+    'a ref inside code stays literal even when its command is skill-bound',
+    api.expandTokens('```\n@tool:提交\n```') === '```\n@tool:提交\n```' &&
+      api.expandTokens('run `@tool:提交`') === 'run `@tool:提交`'
+  )
+  check(
+    'hoisted skills stop at the backend stacked-skill limit (5)',
+    (() => {
+      api.$skills.set({ loaded: false, items: [] })
+      const six = ['a', 'b', 'c', 'd', 'e', 'f'].map((slug, at) => ({
+        label: `L${at}`,
+        prompt: `p${at}.`,
+        color: 'neutral',
+        skill: slug
+      }))
+      api.savePrefs({ commands: six })
+      const out = api.expandTokens(six.map(command => `@tool:${command.label}`).join(' '))
+      api.$skills.set({ loaded: true, items: api.parseSkillCatalog(catalogPayload) })
+
+      return out === '/a /b /c /d /e p0. p1. p2. p3. p4. p5.'
+    })()
+  )
+  api.savePrefs({
+    commands: [
+      { label: '提交', prompt: '提交并推送。', color: 'neutral', skill: 'git-ops' },
+      { label: '改文档', prompt: '改一下。', color: 'plan', skill: 'docx' },
+      { label: '裸技能', prompt: '', color: 'spec', skill: 'docx' },
+      { label: '普通', prompt: '普通提示。', color: 'ask' }
+    ]
+  })
+  injected.click()
+  const boundChips = panelNode() ? chipsIn(panelNode()) : []
+  check(
+    "a bound chip's hover tooltip leads with its /skill",
+    boundChips.length === 4 &&
+      boundChips.some(chip => chip.attrs['data-prompt'] === '/git-ops — 提交并推送。') &&
+      boundChips.some(chip => chip.attrs['data-prompt'] === '/docx') &&
+      boundChips.some(chip => chip.attrs['data-prompt'] === '普通提示。'),
+    JSON.stringify(boundChips.map(chip => chip.attrs['data-prompt']))
+  )
+  api.closePanel()
+
+  api.savePrefs({
+    commands: [{ label: '计划', prompt: '先出一份实施计划，不要动代码。', color: 'plan', skill: 'plan' }]
+  })
+  check(
+    'a built-in prompt command binding hoists like a skill, and is skipped when the catalog stops listing it',
+    (() => {
+      const withIt = api.expandTokens('@tool:计划')
+      api.$skills.set({ loaded: true, items: api.parseSkillCatalog({ skills: {}, pairs: [['/docx', 'x']] }) })
+      const without = api.expandTokens('@tool:计划')
+      api.$skills.set({ loaded: true, items: api.parseSkillCatalog(catalogPayload) })
+
+      return withIt === '/plan 先出一份实施计划，不要动代码。' && without === '先出一份实施计划，不要动代码。'
+    })()
   )
 }
 
