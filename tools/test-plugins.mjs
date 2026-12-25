@@ -3466,7 +3466,7 @@ return { MESSAGES, translate, label, setI18n: runtime => { i18nRef = runtime } }
       'gateway states use generic wait labels, never tool detail',
       plainSource.includes("onLive('message.delta', () => setActivity(translate('activity.writing')))") &&
         plainSource.includes("setActivity(translate('activity.summarizing'))") &&
-        plainSource.includes("onWaiting('approval.request', translate('activity.waitingApproval'))")
+        plainSource.includes("onWaiting('approval.request', 'activity.waitingApproval')")
     )
     check(
       'reasoning deltas refresh only the latch — the handler prints no text',
@@ -7169,7 +7169,7 @@ function veneerChecks() {
     }
   }
   const run = new Function(
-    'atom', 'useState', 'jsx', 'jsxs', 'Button', 'Checkbox', 'host', 'usePluginI18n', 'useValue',
+    'atom', 'useState', 'useEffect', 'jsx', 'jsxs', 'Button', 'Checkbox', 'host', 'usePluginI18n', 'useValue',
     'createBubbleLayoutModule', 'createBubbleProcessModule', 'createSidebarToolkitModule', 'createChatSwitchFadeModule', 'createNewChatModule', 'createTabsModule', 'createQuickCommandsModule',
     `${shell}\nreturn { plugin, $switches, saveSwitches, readSwitches, VENEER_ID }`
   )
@@ -7218,6 +7218,7 @@ function veneerChecks() {
   const api = run(
     atomStub,
     v => [v, () => {}],
+    () => {},
     (type, props) => ({ type, props }),
     (type, props) => ({ type, props }),
     () => null,
@@ -10291,6 +10292,34 @@ function newchatChecks() {
     )
   }
 
+  // HashRouter pushState fires no DOM mutation the observer sees: hashchange
+  // (or the per-frame route watch) must still drop the pending presentation.
+  {
+    const { doc, bodyEl } = makeDoc()
+    const win = { location: { hash: '#/sess-1', pathname: '' } }
+    const { FakeObserver } = makeObserverClass()
+    const api = makeModule(doc, FakeObserver, win)
+    const ui = makeUi(bodyEl)
+    const h = makeCtx()
+
+    api.plugin.register(h.ctx)
+    h.fire('pointerdown', { target: ui.btn, button: 0 })
+    h.fire('click', eventFor(ui.btn))
+    h.runTimer(api.GRACE_MS)
+    check('hashchange setup: the ghost is up', Boolean(ui.list.querySelector(`[${api.GHOST_ATTR}]`)))
+
+    win.location.hash = '#/sess-2'
+    h.fire('hashchange', {})
+    check(
+      'a hashchange with no DOM mutation still clears the ghost, cover, pill and pending state',
+      ui.list.querySelector(`[${api.GHOST_ATTR}]`) === null &&
+        !ui.btn.hasAttribute(api.PENDING_ATTR) &&
+        !doc.documentElement.hasAttribute(api.WAIT_ATTR) &&
+        bodyEl.querySelector(`[${api.PILL_ATTR}]`) === null &&
+        h.timers.size === 0
+    )
+  }
+
   // ── pathname / search count as navigation too (locationKey is not hash-only) ──
   {
     const { doc, bodyEl } = makeDoc()
@@ -10772,8 +10801,8 @@ function pluginImporterChecks() {
     stripped.includes("restDoor('/profiles', { method: 'GET'")
   )
   check(
-    'default selection is the request\'s own profile',
-    stripped.includes('setPicked(activeName ? [activeName] : [])')
+    'default selection is every listed profile',
+    stripped.includes('setPicked(list.map(p => p && p.name).filter(Boolean))')
   )
   check(
     'import posts the checked profiles, falling back to a bare directory without them',
@@ -11033,6 +11062,8 @@ async function gitopsFixRegressionChecks() {
     const invalidAt = block.indexOf('invalidateFiles(repo)')
     check('the change effect skips before invalidating inside the pane self-refresh window',
       windowAt > 0 && invalidAt > windowAt)
+    check('a hidden pane skips the change-effect git refresh',
+      block.includes('if (!paneVisible)') && block.includes('invalidateFiles(change.repo || repo)'))
   }
   check('loadFiles drops superseded answers and shares an in-flight listing per key',
     source.includes('if (mine !== filesSeq.current) return') &&
@@ -11167,7 +11198,9 @@ async function gitopsFixRegressionChecks() {
       source.includes('const rest = found.filter((r) => r.pending && normPath(r.path) !== normPath(pick.path))') &&
       source.includes('if (rest.length) probeRows(rest)') &&
       source.includes('probeRows = useCallback((rows) => {') &&
-      source.includes('Math.min(4, queue.length)'))
+      source.includes('Math.min(4, queue.length)') &&
+      source.includes('if (seq !== scanSeq.current) return') &&
+      source.includes('await refreshRow(row.path, seq)'))
   check('a pending row says it is loading and a failed one reports the reason',
     source.includes("children: r.pending ? '…' : r.error ? t('git.unreadable')") &&
       source.includes('? { ...r, pending: false, error: err.message }'))

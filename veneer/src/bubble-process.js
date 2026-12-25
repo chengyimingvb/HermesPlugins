@@ -1798,7 +1798,7 @@ export default {
     /** A user-facing request (approval card, clarify, secret/sudo/vault code):
      *  the turn is paused but NOT over, so the line stays and says what it is
      *  waiting for until the next real activity clears the wait. */
-    const onWaiting = (type, text) =>
+    const onWaiting = (type, key) =>
       ctx.onEvent(type, event => {
         if (!isMine(event) || event.replayed) {
           return
@@ -1810,7 +1810,7 @@ export default {
         }
 
         live()
-        setActivity(text)
+        setActivity(translate(key))
       })
 
     ctx.onEvent('tool.start', event => {
@@ -1861,14 +1861,14 @@ export default {
     onLive('thinking.delta', () => setActivity(''))
     onLive('reasoning.delta')
 
-    onWaiting('approval.request', translate('activity.waitingApproval'))
-    onWaiting('clarify.request', translate('activity.waitingReply'))
-    onWaiting('connection.request', translate('activity.waitingConnection'))
-    onWaiting('secret.request', translate('activity.waitingCredential'))
-    onWaiting('sudo.request', translate('activity.waitingPermission'))
-    onWaiting('vault.code.request', translate('activity.waitingCode'))
-    onWaiting('vault.save_login.request', translate('activity.waitingSignIn'))
-    onWaiting('vault.unlock.request', translate('activity.waitingUnlock'))
+    onWaiting('approval.request', 'activity.waitingApproval')
+    onWaiting('clarify.request', 'activity.waitingReply')
+    onWaiting('connection.request', 'activity.waitingConnection')
+    onWaiting('secret.request', 'activity.waitingCredential')
+    onWaiting('sudo.request', 'activity.waitingPermission')
+    onWaiting('vault.code.request', 'activity.waitingCode')
+    onWaiting('vault.save_login.request', 'activity.waitingSignIn')
+    onWaiting('vault.unlock.request', 'activity.waitingUnlock')
 
     onLive('status.update', event => {
       if (event.payload?.kind === 'compacting') {

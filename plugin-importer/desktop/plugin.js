@@ -51,7 +51,8 @@ const MESSAGES = {
     picker: { title: '选择插件目录' },
     status: {
       importing: '导入中…',
-      done: n => `已处理 ${n} 个插件`
+      done: n => `已处理 ${n} 个插件`,
+      doneWithErrors: (n, e) => `已处理 ${n} 个插件，${e} 项失败`
     },
     result: {
       desktop: '桌面半边',
@@ -93,7 +94,8 @@ const MESSAGES = {
     picker: { title: 'Choose plugin directory' },
     status: {
       importing: 'Importing…',
-      done: n => `Processed ${n} plugin(s)`
+      done: n => `Processed ${n} plugin(s)`,
+      doneWithErrors: (n, e) => `Processed ${n} plugin(s), ${e} failed`
     },
     result: {
       desktop: 'Desktop half',
@@ -419,7 +421,13 @@ function SettingsPage() {
         storage.set(PREF_KEY, directory)
       }
 
-      host.notify({ kind: 'success', message: t('status.done', count) })
+      const errCount = Array.isArray(data.errors) ? data.errors.length : 0
+      const enableFailed = data.enable && Array.isArray(data.enable.failed) ? data.enable.failed.length : 0
+
+      host.notify({
+        kind: errCount || enableFailed ? 'warning' : 'success',
+        message: errCount || enableFailed ? t('status.doneWithErrors', count, errCount + enableFailed) : t('status.done', count)
+      })
     } catch (e) {
       if (alive.current) {
         setError(`${t('error.failed')}: ${e && e.message ? e.message : e}`)

@@ -163,7 +163,13 @@ function translate(key) {
     }
   }
 
-  return FALLBACK_STRINGS[key] || key
+  const lang =
+    typeof document !== 'undefined' && document.documentElement && typeof document.documentElement.getAttribute === 'function'
+      ? String(document.documentElement.getAttribute('lang') || '')
+      : ''
+  const bundle = lang && !/^zh/i.test(lang) ? MESSAGES.en : FALLBACK_STRINGS
+
+  return bundle[key] || FALLBACK_STRINGS[key] || key
 }
 
 const label = () => translate('closeOthers')

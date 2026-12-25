@@ -379,7 +379,13 @@ function translate(key) {
     }
   }
 
-  return FALLBACK_STRINGS[key] || key
+  const lang =
+    typeof document !== 'undefined' && document.documentElement && typeof document.documentElement.getAttribute === 'function'
+      ? String(document.documentElement.getAttribute('lang') || '')
+      : ''
+  const bundle = lang && !/^zh/i.test(lang) ? MESSAGES.en : FALLBACK_STRINGS
+
+  return bundle[key] || FALLBACK_STRINGS[key] || key
 }
 
 // ── preferences (ctx.storage) ────────────────────────────────────────────
@@ -942,13 +948,86 @@ function queueScan() {
   })
 }
 
+function nodeTouchesComposer(node) {
+  if (!node || node.nodeType !== 1) {
+    return false
+  }
+
+  if (typeof node.matches === 'function') {
+    try {
+      if (node.matches(LEADING_SLOT) || node.matches(DOCK_SLOT) || node.matches(ABOVE_STRIP)) {
+        return true
+      }
+    } catch {
+      // fall through to subtree search
+    }
+  }
+
+  if (typeof node.querySelector === 'function') {
+    try {
+      return Boolean(node.querySelector(`${LEADING_SLOT}, ${DOCK_SLOT}, ${ABOVE_STRIP}`))
+    } catch {
+      return false
+    }
+  }
+
+  return false
+}
+
+function batchTouchesComposer(records) {
+  if (!records || typeof records.length !== 'number') {
+    return true
+  }
+
+  for (const record of records) {
+    const target = record && record.target
+
+    if (target && typeof target.closest === 'function') {
+      try {
+        if (target.closest(`${DOCK_SLOT}, ${LEADING_SLOT}, [${BUTTON_ATTR}], [${PANEL_ATTR}]`)) {
+          return true
+        }
+      } catch {
+        return true
+      }
+    }
+
+    const added = record && record.addedNodes
+    const removed = record && record.removedNodes
+
+    if (added) {
+      for (const node of added) {
+        if (nodeTouchesComposer(node)) {
+          return true
+        }
+      }
+    }
+
+    if (removed) {
+      for (const node of removed) {
+        if (node && node.nodeType === 1) {
+          return true
+        }
+      }
+    }
+  }
+
+  return false
+}
+
 function startObserver() {
   if (typeof document === 'undefined' || !document.body || typeof MutationObserver !== 'function') {
     return
   }
 
   try {
-    observer = new MutationObserver(queueScan)
+    observer = new MutationObserver(records => {
+      if (!batchTouchesComposer(records)) {
+        return
+      }
+
+      queueScan()
+    })
     observer.observe(document.body, { childList: true, subtree: true })
   } catch {
     observer = null

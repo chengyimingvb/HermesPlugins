@@ -2153,14 +2153,19 @@ function GitPane() {
   // A change reported for a repo OTHER than the one on screen still moves that repo's own
   // row (branch / ahead / behind / dirty): one status call keeps the list honest, where
   // before the row stayed stale until the next manual refresh.
-  const refreshRow = useCallback(async (path) => {
+  const refreshRow = useCallback(async (path, seq = null) => {
     if (!path) return
+    // A scan that has already been superseded must not fold its late /status into the
+    // new project's rows: the same checkout can reappear under the next workspace pick.
+    if (seq !== null && seq !== scanSeq.current) return
     try {
       const st = await api(`/status?repo=${enc(path)}&cwd=${enc(base || path)}`)
+      if (seq !== null && seq !== scanSeq.current) return
       setRepos((prev) => prev.map((r) => (normPath(r.path) === normPath(st.path)
         ? foldRow(r, st)
         : r)))
     } catch (err) {
+      if (seq !== null && seq !== scanSeq.current) return
       // A pending row that cannot be read says so instead of sitting on "…" forever.
       setRepos((prev) => prev.map((r) => (normPath(r.path) === normPath(path)
         ? { ...r, pending: false, error: err.message }
@@ -2172,13 +2177,15 @@ function GitPane() {
   // /repos?probe=0 paints the list without a git spawn per repo; each pending row then asks
   // for its own status, four at a time so a big tree does not spawn the whole fleet at once.
   const probeRows = useCallback((rows) => {
+    const seq = scanSeq.current
     const queue = rows.filter((r) => r && r.pending)
     if (!queue.length) return
     let next = 0
     const worker = async () => {
       while (next < queue.length) {
+        if (seq !== scanSeq.current) return
         const row = queue[next++]
-        await refreshRow(row.path)
+        await refreshRow(row.path, seq)
       }
     }
     void Promise.all(Array.from({ length: Math.min(4, queue.length) }, worker))
@@ -2417,9 +2424,9 @@ function GitPane() {
   // instead of keeping paths a commit just added or a pull just landed; a change for
   // another repo leaves this cache warm and the call below costs nothing.
   useEffect(() => {
-    if (!searchOpen || !repo) return
+    if (!searchOpen || !repo || !paneVisible) return
     void loadFiles(repo)
-  }, [searchOpen, repo, loadFiles, change.seq])
+  }, [searchOpen, repo, loadFiles, change.seq, paneVisible])
 
   // The agent commits in the same repo from its own tool calls; without a poll the pane
   // would keep showing a stale file list until the user hit 刷新.
@@ -2479,6 +2486,12 @@ function GitPane() {
   // matters — a replayed frame from a reconnect never fires here.
   useEffect(() => {
     if (!change.seq || !repo) return
+    // Hidden keep-alive pane: drop the cached listing so the next reveal refetches, but
+    // do not spawn git for a pane nobody is looking at. The poll already pauses here.
+    if (!paneVisible) {
+      invalidateFiles(change.repo || repo)
+      return
+    }
     // A change in ANOTHER repo still moves that repo's row; the repo on screen is untouched,
     // so re-probe the row instead of re-reading the selection.
     if (change.repo && normPath(change.repo) !== normPath(repo)) {
@@ -2495,7 +2508,7 @@ function GitPane() {
     invalidateFiles(repo)
     // keep the user's selection across the refresh, exactly like the poll does
     void refresh(repo, base)
-  }, [change.seq, change.repo, repo, base, refresh, refreshRow])
+  }, [change.seq, change.repo, repo, base, refresh, refreshRow, paneVisible])
 
   // The poll backs off to 12x while nothing moves, so work done by ANOTHER program — a
   // terminal `git checkout`, TortoiseGit, an editor — could stay invisible for a minute.
@@ -2506,6 +2519,7 @@ function GitPane() {
     if (!repo) return undefined
     let last = 0
     const poke = () => {
+      if (!paneVisible) return
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
       const now = Date.now()
       if (now - last < 2000) return
@@ -2520,7 +2534,7 @@ function GitPane() {
       document.removeEventListener('visibilitychange', poke)
       window.removeEventListener('focus', poke)
     }
-  }, [repo])
+  }, [repo, paneVisible])
 
   const onPick = useCallback((path, on) => {
     // Avoid the double array copy + Set build on the hot path: an include-guard is enough.
@@ -2744,7 +2758,7 @@ function GitPane() {
   // path picked?", and `picked.includes()` answers that in O(picked) — O(files × picked)
   // for a single repaint of a repo with hundreds of selected files.
   const pickedSet = useMemo(() => new Set(picked), [picked])
-  const repoReady = Boolean(repo) && repos.some((r) => r.path === repo)
+  const repoReady = Boolean(repo) && repos.some((r) => normPath(r.path) === normPath(repo))
   // An unfinished rebase/merge owns the repo: the backend refuses commit/push/pull/discard
   // until git_operation finishes it, so the buttons say so instead of failing on click.
   const running = (status && status.operation) || ''

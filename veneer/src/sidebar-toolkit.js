@@ -285,7 +285,12 @@ function translate(key, ...args) {
     }
   }
 
-  const fallback = FALLBACK_STRINGS[key]
+  const lang =
+    typeof document !== 'undefined' && document.documentElement && typeof document.documentElement.getAttribute === 'function'
+      ? String(document.documentElement.getAttribute('lang') || '')
+      : ''
+  const bundle = lang && !/^zh/i.test(lang) ? MESSAGES.en : FALLBACK_STRINGS
+  const fallback = bundle[key] ?? FALLBACK_STRINGS[key]
 
   return typeof fallback === 'function' ? fallback(...args) : fallback || key
 }

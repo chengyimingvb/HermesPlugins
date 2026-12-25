@@ -1961,10 +1961,22 @@ class GitOpsTests(unittest.TestCase):
         self.fx.write(self.fx.work, "prof.txt", "one\n")
         gitops.commit(".", ["prof.txt"], "feat: 增加 prof 文件", str(self.fx.work))
         self.fx.write(self.fx.work, "prof.txt", "two\n")
-        walked = gitops.text_diff(".", ["prof.txt"], str(self.fx.work))
+        calls = []
+        real = gitops._run
+
+        def spy(args, cwd=None, timeout=60):
+            calls.append(args[0] if args else "")
+            return real(args, cwd, timeout)
+
+        gitops._run = spy
+        try:
+            walked = gitops.text_diff(".", ["prof.txt"], str(self.fx.work))
+        finally:
+            gitops._run = real
         self.assertIn("+two", walked["diff"])
         self.assertEqual(walked["files"], ["prof.txt"])
         self.assertFalse(walked["truncated"])
+        self.assertEqual(calls, ["diff"], calls)
         commits = gitops.log(".", 3, str(self.fx.work))
         self.assertLessEqual(commits["count"], 3)
         self.assertTrue(commits["commits"][0]["subject"].startswith("feat: 增加 prof"))

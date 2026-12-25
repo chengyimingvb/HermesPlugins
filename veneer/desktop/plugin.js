@@ -3,7 +3,7 @@
  * Source: veneer/src/*.js. Rebuild: node tools/build-veneer.mjs
  */
 
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 import {
   atom,
@@ -226,6 +226,10 @@ function VeneerSettingsPage({ modules }) {
   const t = (key, ...args) => rawT(`veneer.${key}`, ...args)
   const saved = useValue($switches)
   const [draft, setDraft] = useState(saved)
+
+  useEffect(() => {
+    setDraft(saved)
+  }, [saved])
 
   return jsxs('div', {
     className: 'flex flex-col gap-3 text-sm',
@@ -3248,7 +3252,7 @@ return {
     /** A user-facing request (approval card, clarify, secret/sudo/vault code):
      *  the turn is paused but NOT over, so the line stays and says what it is
      *  waiting for until the next real activity clears the wait. */
-    const onWaiting = (type, text) =>
+    const onWaiting = (type, key) =>
       ctx.onEvent(type, event => {
         if (!isMine(event) || event.replayed) {
           return
@@ -3260,7 +3264,7 @@ return {
         }
 
         live()
-        setActivity(text)
+        setActivity(translate(key))
       })
 
     ctx.onEvent('tool.start', event => {
@@ -3311,14 +3315,14 @@ return {
     onLive('thinking.delta', () => setActivity(''))
     onLive('reasoning.delta')
 
-    onWaiting('approval.request', translate('activity.waitingApproval'))
-    onWaiting('clarify.request', translate('activity.waitingReply'))
-    onWaiting('connection.request', translate('activity.waitingConnection'))
-    onWaiting('secret.request', translate('activity.waitingCredential'))
-    onWaiting('sudo.request', translate('activity.waitingPermission'))
-    onWaiting('vault.code.request', translate('activity.waitingCode'))
-    onWaiting('vault.save_login.request', translate('activity.waitingSignIn'))
-    onWaiting('vault.unlock.request', translate('activity.waitingUnlock'))
+    onWaiting('approval.request', 'activity.waitingApproval')
+    onWaiting('clarify.request', 'activity.waitingReply')
+    onWaiting('connection.request', 'activity.waitingConnection')
+    onWaiting('secret.request', 'activity.waitingCredential')
+    onWaiting('sudo.request', 'activity.waitingPermission')
+    onWaiting('vault.code.request', 'activity.waitingCode')
+    onWaiting('vault.save_login.request', 'activity.waitingSignIn')
+    onWaiting('vault.unlock.request', 'activity.waitingUnlock')
 
     onLive('status.update', event => {
       if (event.payload?.kind === 'compacting') {
@@ -3731,7 +3735,12 @@ function translate(key, ...args) {
     }
   }
 
-  const fallback = FALLBACK_STRINGS[key]
+  const lang =
+    typeof document !== 'undefined' && document.documentElement && typeof document.documentElement.getAttribute === 'function'
+      ? String(document.documentElement.getAttribute('lang') || '')
+      : ''
+  const bundle = lang && !/^zh/i.test(lang) ? MESSAGES.en : FALLBACK_STRINGS
+  const fallback = bundle[key] ?? FALLBACK_STRINGS[key]
 
   return typeof fallback === 'function' ? fallback(...args) : fallback || key
 }
@@ -6376,7 +6385,13 @@ function translate(key) {
     }
   }
 
-  return FALLBACK_STRINGS[key] || key
+  const lang =
+    typeof document !== 'undefined' && document.documentElement && typeof document.documentElement.getAttribute === 'function'
+      ? String(document.documentElement.getAttribute('lang') || '')
+      : ''
+  const bundle = lang && !/^zh/i.test(lang) ? MESSAGES.en : FALLBACK_STRINGS
+
+  return bundle[key] || FALLBACK_STRINGS[key] || key
 }
 
 return {
@@ -6410,6 +6425,37 @@ return {
     /** The pending click: `{ btn, clicked, ghost, grace, leash, pill, seen, panes, alerts, route, inerted, timers, wasDraft, draftFront }`. */
     let session = null
     let observer = null
+    let routeFrame = 0
+
+    const stopRouteWatch = () => {
+      if (routeFrame && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(routeFrame)
+      }
+
+      routeFrame = 0
+    }
+
+    const startRouteWatch = () => {
+      if (routeFrame || typeof requestAnimationFrame !== 'function') {
+        return
+      }
+
+      const tick = () => {
+        routeFrame = 0
+
+        if (!session || !session.clicked) {
+          return
+        }
+
+        watch()
+
+        if (session && session.clicked) {
+          routeFrame = requestAnimationFrame(tick)
+        }
+      }
+
+      routeFrame = requestAnimationFrame(tick)
+    }
 
     /** NEW_CHAT_ROUTE is '/' (core keeps a new-chat draft on the root route). */
     const onNewChatRoute = () => {
@@ -6774,6 +6820,7 @@ return {
       }
 
       session = null
+      stopRouteWatch()
 
       for (const cancel of current.timers) {
         try {
@@ -6918,6 +6965,7 @@ return {
 
       session.clicked = true
       session.route = locationKey()
+      startRouteWatch()
       session.wasDraft = onNewChatRoute()
       session.seen = new Set(sessionTabIds())
       session.panes = zonePaneSig().join('\n')
@@ -7175,6 +7223,17 @@ return {
     ctx.addEventListener(document, 'pointerup', onRelease, true)
     ctx.addEventListener(document, 'pointercancel', onRelease, true)
 
+    const onRoute = () => {
+      if (session && session.clicked) {
+        watch()
+      }
+    }
+
+    if (typeof window !== 'undefined') {
+      ctx.addEventListener(window, 'hashchange', onRoute)
+      ctx.addEventListener(window, 'popstate', onRoute)
+    }
+
     if (typeof ctx.onDispose === 'function') {
       ctx.onDispose(() => {
         if (i18nOwner === ctx) {
@@ -7359,7 +7418,13 @@ function translate(key) {
     }
   }
 
-  return FALLBACK_STRINGS[key] || key
+  const lang =
+    typeof document !== 'undefined' && document.documentElement && typeof document.documentElement.getAttribute === 'function'
+      ? String(document.documentElement.getAttribute('lang') || '')
+      : ''
+  const bundle = lang && !/^zh/i.test(lang) ? MESSAGES.en : FALLBACK_STRINGS
+
+  return bundle[key] || FALLBACK_STRINGS[key] || key
 }
 
 const label = () => translate('closeOthers')
@@ -8060,7 +8125,13 @@ function translate(key) {
     }
   }
 
-  return FALLBACK_STRINGS[key] || key
+  const lang =
+    typeof document !== 'undefined' && document.documentElement && typeof document.documentElement.getAttribute === 'function'
+      ? String(document.documentElement.getAttribute('lang') || '')
+      : ''
+  const bundle = lang && !/^zh/i.test(lang) ? MESSAGES.en : FALLBACK_STRINGS
+
+  return bundle[key] || FALLBACK_STRINGS[key] || key
 }
 
 // ── preferences (ctx.storage) ────────────────────────────────────────────
@@ -8623,13 +8694,86 @@ function queueScan() {
   })
 }
 
+function nodeTouchesComposer(node) {
+  if (!node || node.nodeType !== 1) {
+    return false
+  }
+
+  if (typeof node.matches === 'function') {
+    try {
+      if (node.matches(LEADING_SLOT) || node.matches(DOCK_SLOT) || node.matches(ABOVE_STRIP)) {
+        return true
+      }
+    } catch {
+      // fall through to subtree search
+    }
+  }
+
+  if (typeof node.querySelector === 'function') {
+    try {
+      return Boolean(node.querySelector(`${LEADING_SLOT}, ${DOCK_SLOT}, ${ABOVE_STRIP}`))
+    } catch {
+      return false
+    }
+  }
+
+  return false
+}
+
+function batchTouchesComposer(records) {
+  if (!records || typeof records.length !== 'number') {
+    return true
+  }
+
+  for (const record of records) {
+    const target = record && record.target
+
+    if (target && typeof target.closest === 'function') {
+      try {
+        if (target.closest(`${DOCK_SLOT}, ${LEADING_SLOT}, [${BUTTON_ATTR}], [${PANEL_ATTR}]`)) {
+          return true
+        }
+      } catch {
+        return true
+      }
+    }
+
+    const added = record && record.addedNodes
+    const removed = record && record.removedNodes
+
+    if (added) {
+      for (const node of added) {
+        if (nodeTouchesComposer(node)) {
+          return true
+        }
+      }
+    }
+
+    if (removed) {
+      for (const node of removed) {
+        if (node && node.nodeType === 1) {
+          return true
+        }
+      }
+    }
+  }
+
+  return false
+}
+
 function startObserver() {
   if (typeof document === 'undefined' || !document.body || typeof MutationObserver !== 'function') {
     return
   }
 
   try {
-    observer = new MutationObserver(queueScan)
+    observer = new MutationObserver(records => {
+      if (!batchTouchesComposer(records)) {
+        return
+      }
+
+      queueScan()
+    })
     observer.observe(document.body, { childList: true, subtree: true })
   } catch {
     observer = null

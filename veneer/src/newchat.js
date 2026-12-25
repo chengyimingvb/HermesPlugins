@@ -246,7 +246,13 @@ function translate(key) {
     }
   }
 
-  return FALLBACK_STRINGS[key] || key
+  const lang =
+    typeof document !== 'undefined' && document.documentElement && typeof document.documentElement.getAttribute === 'function'
+      ? String(document.documentElement.getAttribute('lang') || '')
+      : ''
+  const bundle = lang && !/^zh/i.test(lang) ? MESSAGES.en : FALLBACK_STRINGS
+
+  return bundle[key] || FALLBACK_STRINGS[key] || key
 }
 
 export default {
@@ -280,6 +286,37 @@ export default {
     /** The pending click: `{ btn, clicked, ghost, grace, leash, pill, seen, panes, alerts, route, inerted, timers, wasDraft, draftFront }`. */
     let session = null
     let observer = null
+    let routeFrame = 0
+
+    const stopRouteWatch = () => {
+      if (routeFrame && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(routeFrame)
+      }
+
+      routeFrame = 0
+    }
+
+    const startRouteWatch = () => {
+      if (routeFrame || typeof requestAnimationFrame !== 'function') {
+        return
+      }
+
+      const tick = () => {
+        routeFrame = 0
+
+        if (!session || !session.clicked) {
+          return
+        }
+
+        watch()
+
+        if (session && session.clicked) {
+          routeFrame = requestAnimationFrame(tick)
+        }
+      }
+
+      routeFrame = requestAnimationFrame(tick)
+    }
 
     /** NEW_CHAT_ROUTE is '/' (core keeps a new-chat draft on the root route). */
     const onNewChatRoute = () => {
@@ -644,6 +681,7 @@ export default {
       }
 
       session = null
+      stopRouteWatch()
 
       for (const cancel of current.timers) {
         try {
@@ -788,6 +826,7 @@ export default {
 
       session.clicked = true
       session.route = locationKey()
+      startRouteWatch()
       session.wasDraft = onNewChatRoute()
       session.seen = new Set(sessionTabIds())
       session.panes = zonePaneSig().join('\n')
@@ -1044,6 +1083,17 @@ export default {
     ctx.addEventListener(document, 'click', onClick, true)
     ctx.addEventListener(document, 'pointerup', onRelease, true)
     ctx.addEventListener(document, 'pointercancel', onRelease, true)
+
+    const onRoute = () => {
+      if (session && session.clicked) {
+        watch()
+      }
+    }
+
+    if (typeof window !== 'undefined') {
+      ctx.addEventListener(window, 'hashchange', onRoute)
+      ctx.addEventListener(window, 'popstate', onRoute)
+    }
 
     if (typeof ctx.onDispose === 'function') {
       ctx.onDispose(() => {

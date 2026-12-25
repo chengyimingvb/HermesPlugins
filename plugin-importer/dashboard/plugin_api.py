@@ -21,6 +21,7 @@ validate 警告），与 `plugins.manage toggle` 是同一套事务写入；副�
 
 from __future__ import annotations
 
+import filecmp
 import json
 import logging
 import os
@@ -40,13 +41,26 @@ logger = logging.getLogger(__name__)
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _WINDOWS_DEVICE = re.compile(r"^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|CLOCK\$|COM[0-9¹²³]|LPT[0-9¹²³])(?:\..*)?$", re.IGNORECASE)
 _SKIP_DIRS = frozenset({"tests", "__pycache__", "node_modules", ".git", ".venv", ".mypy_cache", ".pytest_cache"})
+_SKIP_DIRS_NORMCASE = frozenset(os.path.normcase(s) for s in _SKIP_DIRS)
 # Python 3.12+ exposes Path.is_junction / os.path.isjunction; 3.11 has neither. Probed
 # once at import so tests can simulate a 3.11 interpreter by flipping these off.
 _HAS_PATH_IS_JUNCTION = callable(getattr(Path, "is_junction", None))
 _HAS_OS_ISJUNCTION = callable(getattr(os.path, "isjunction", None))
 _FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 _MARKER = ".hermes-package.json"
-_SWAP_LOCK = threading.Lock()
+_SWAP_LOCKS: dict[str, threading.Lock] = {}
+_SWAP_LOCKS_GUARD = threading.Lock()
+
+
+def _dst_lock(dst: Path) -> threading.Lock:
+    """One lock per destination tree: concurrent imports of different plugins no longer wait on each other."""
+    key = os.path.normcase(str(dst))
+    with _SWAP_LOCKS_GUARD:
+        lock = _SWAP_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _SWAP_LOCKS[key] = lock
+        return lock
 
 
 def _hermes_homes() -> tuple[Path, Path]:
@@ -131,6 +145,10 @@ def _valid_name(raw: object) -> str:
 
 def _read_manifest(plugin_dir: Path) -> dict[str, Any]:
     text = (plugin_dir / "plugin.yaml").read_text(encoding="utf-8-sig")
+    return _parse_manifest(text)
+
+
+def _parse_manifest(text: str) -> dict[str, Any]:
     try:
         from hermes_yaml import safe_load
     except ImportError:  # pragma: no cover - only outside a Hermes checkout
@@ -165,7 +183,10 @@ def _is_reparse_link(path: Path) -> bool:
         if _HAS_OS_ISJUNCTION and os.path.isjunction(path):
             return True
     except OSError:
-        return True
+        # Fall through to lstat: a transient error on is_symlink must not hide a
+        # real directory from the scan, and a Windows reparse point is still
+        # visible on the file attributes.
+        pass
     if os.name == "nt":
         try:
             attrs = getattr(os.lstat(path), "st_file_attributes", 0)
@@ -182,6 +203,8 @@ def _is_skipped_dir(name: str, skip: frozenset[str]) -> bool:
         return False
     if name in skip:
         return True
+    if skip is _SKIP_DIRS:
+        return os.path.normcase(name) in _SKIP_DIRS_NORMCASE
     return os.path.normcase(name) in {os.path.normcase(s) for s in skip}
 
 
@@ -231,23 +254,24 @@ def _sync_dir(src: Path, dst: Path, *, skip: frozenset[str] = frozenset(),
     A destination already equal to the source (same file set, same bytes) is not touched,
     so a repeated import over the same directory triggers no reload at all.
 
-    The whole compare + stage + swap runs under one process-wide lock so two concurrent
-    imports of the same target cannot race the renames (Windows raises FileExistsError).
+    Compare + stage + swap for one destination run under that destination's lock so two
+    concurrent imports of the same target cannot race the renames (Windows raises
+    FileExistsError). Different plugins copy in parallel.
     On any failure the previous directory is rolled back when possible. The backup is
     removed in ``finally`` after a success or a completed rollback; if the rollback
     rename itself fails, the backup is kept because it is then the only copy of the old
     tree (never silently discarded).
     """
-    with _SWAP_LOCK:
+    with _dst_lock(dst):
         files = _collect_files(src, skip)
         wanted = {rel for rel, _ in files}
         changed: list[str] = []
         for rel, source in files:
             target = dst / rel
             try:
-                # A size mismatch is already a change; only equal-size files pay the read.
-                same = (target.is_file() and target.stat().st_size == source.stat().st_size
-                        and target.read_bytes() == source.read_bytes())
+                # Stream the compare: a warm re-import used to load every equal-size
+                # file twice into memory just to decide nothing had changed.
+                same = target.is_file() and filecmp.cmp(target, source, shallow=False)
             except OSError:
                 same = False
             if not same:
@@ -348,22 +372,25 @@ def _import_one(src: Path, name: str, active: Path, root: Path, desktop_root: Pa
 
     if has_desktop:
         target = desktop_root / name
-        existed = target.is_dir()
-        copied = _sync_dir(src / "desktop", target, preserve=(_MARKER,))
-        desktop_info: dict[str, Any] = {
-            "copied": bool(copied),
-            "existed": existed,
-            "files": len(copied),
-            "target": str(target),
-        }
-        marker = target / _MARKER
-        if marker.is_file():
-            pkg_desktop = _package_desktop_target(marker, name, root)
-            if pkg_desktop is not None and pkg_desktop.resolve() != (src / "desktop").resolve():
-                synced = _sync_dir(src / "desktop", pkg_desktop)
-                if synced:
-                    desktop_info["packageSynced"] = len(synced)
-        item["desktop"] = desktop_info
+        try:
+            existed = target.is_dir()
+            copied = _sync_dir(src / "desktop", target, preserve=(_MARKER,))
+            desktop_info: dict[str, Any] = {
+                "copied": bool(copied),
+                "existed": existed,
+                "files": len(copied),
+                "target": str(target),
+            }
+            marker = target / _MARKER
+            if marker.is_file():
+                pkg_desktop = _package_desktop_target(marker, name, root)
+                if pkg_desktop is not None and pkg_desktop.resolve() != (src / "desktop").resolve():
+                    synced = _sync_dir(src / "desktop", pkg_desktop)
+                    if synced:
+                        desktop_info["packageSynced"] = len(synced)
+            item["desktop"] = desktop_info
+        except Exception as exc:  # noqa: BLE001 - keep the Python half going
+            item["notes"].append(f"桌面半边复制失败: {type(exc).__name__}: {exc}")
 
     if has_python:
         copied_total = 0
@@ -371,26 +398,35 @@ def _import_one(src: Path, name: str, active: Path, root: Path, desktop_root: Pa
         report: list[dict[str, Any]] = []
         for label, home in _python_targets(name, active, root, selected):
             t = home / "plugins" / name
-            existed = t.is_dir()
-            # 源目录与目标重叠（例如目录选的就是已安装的 plugins 目录）时不复制，避免自我覆盖。
-            if src.resolve(strict=False) == t.resolve(strict=False) or _within(t, src) or _within(src, t):
-                skipped_targets.append(str(t))
+            try:
+                existed = t.is_dir()
+                # 源目录与目标重叠（例如目录选的就是已安装的 plugins 目录）时不复制，避免自我覆盖。
+                if src.resolve(strict=False) == t.resolve(strict=False) or _within(t, src) or _within(src, t):
+                    skipped_targets.append(str(t))
+                    report.append({"name": label, "target": str(t), "copied": False, "files": 0,
+                                   "existed": existed, "inPlace": True})
+                    continue
+                copied = len(_sync_dir(src, t, skip=_SKIP_DIRS))
+                copied_total += copied
+                report.append({"name": label, "target": str(t), "copied": copied > 0, "files": copied,
+                               "existed": existed, "inPlace": False})
+            except Exception as exc:  # noqa: BLE001 - one profile must not abort the rest
                 report.append({"name": label, "target": str(t), "copied": False, "files": 0,
-                               "existed": existed, "inPlace": True})
-                continue
-            copied = len(_sync_dir(src, t, skip=_SKIP_DIRS))
-            copied_total += copied
-            report.append({"name": label, "target": str(t), "copied": copied > 0, "files": copied,
-                           "existed": existed, "inPlace": False})
-        item["python"] = {
-            "copied": copied_total > 0,
-            "files": copied_total,
-            "target": report[0]["target"],
-            "targets": [r["target"] for r in report],
-            "profiles": report,
-        }
-        if skipped_targets:
-            item["python"]["alreadyInPlace"] = skipped_targets
+                               "existed": False, "inPlace": False,
+                               "error": f"{type(exc).__name__}: {exc}"})
+                item["notes"].append(f"Python 半边写入 {label} 失败: {type(exc).__name__}: {exc}")
+        if report:
+            item["python"] = {
+                "copied": copied_total > 0,
+                "files": copied_total,
+                "target": report[0]["target"],
+                "targets": [r["target"] for r in report],
+                "profiles": report,
+            }
+            if skipped_targets:
+                item["python"]["alreadyInPlace"] = skipped_targets
+    if item["desktop"] is None and item["python"] is None and item["notes"]:
+        raise RuntimeError("; ".join(item["notes"]))
     return item
 
 
@@ -406,8 +442,14 @@ def _import_directory(directory: Path, active: Path, root: Path,
     # Symlinked/junction top-level directories are never followed (untrusted input);
     # check the link BEFORE is_dir() so the target directory is never touched.
     candidates = [p for p in directory.iterdir() if not _is_reparse_link(p)]
-    entries = sorted((p for p in candidates if p.is_dir()),
-                     key=lambda p: (p.name.lower(), p.name))
+    found: list[Path] = []
+    for path in candidates:
+        try:
+            if path.is_dir():
+                found.append(path)
+        except OSError as exc:
+            errors.append({"dir": path.name, "error": f"{type(exc).__name__}: {exc}"})
+    entries = sorted(found, key=lambda p: (p.name.lower(), p.name))
     seen: dict[str, str] = {}
     for entry in entries:
         # Hidden and junk folder names are not plugins, even if they carry a plugin.yaml.
@@ -418,6 +460,9 @@ def _import_directory(directory: Path, active: Path, root: Path,
             manifest = (_read_manifest(entry)
                         if (not _is_reparse_link(manifest_path) and manifest_path.is_file())
                         else None)
+        except OSError as exc:
+            errors.append({"dir": entry.name, "error": f"plugin.yaml 读取失败: {type(exc).__name__}: {exc}"})
+            continue
         except Exception as exc:  # noqa: BLE001 - 报给界面，继续处理其它目录
             errors.append({"dir": entry.name, "error": f"plugin.yaml 解析失败: {type(exc).__name__}: {exc}"})
             continue
@@ -526,13 +571,16 @@ def _enable_for_profiles(items: list[dict[str, Any]],
     for pname, home in selected:
         entries = [
             item for item in items
-            if item.get("python") and any(p.get("name") == pname for p in item["python"].get("profiles", []))
+            if item.get("python") and any(
+                p.get("name") == pname and not p.get("error")
+                for p in item["python"].get("profiles", [])
+            )
         ]
         names = [item["name"] for item in entries]
         # Files freshly copied into this profile also need the gateway reload, even
         # when the plugin was already enabled (changed stays False).
         rows = [p for item in entries for p in item["python"].get("profiles", [])
-                if p.get("name") == pname]
+                if p.get("name") == pname and not p.get("error")]
         copied = any(p.get("copied") for p in rows)
         if rows and not any("copied" in p for p in rows):
             copied = any(item["python"].get("copied") for item in entries)
@@ -600,7 +648,13 @@ def import_directory(payload: dict = Body(...)) -> dict[str, Any]:
             data["enable"] = _enable_for_profiles(data["items"], selected)
             data["profiles"] = [name for name, _home in selected]
         else:
-            python_items = [item for item in data["items"] if item.get("python") is not None]
+            python_items = [
+                item for item in data["items"]
+                if item.get("python") is not None and (
+                    not item["python"].get("profiles")
+                    or any(not p.get("error") for p in item["python"].get("profiles", []))
+                )
+            ]
             python_names = [item["name"] for item in python_items]
             copied = any(item["python"].get("copied") for item in python_items)
             data["enable"] = (_enable_python(python_names, files_changed=True) if copied

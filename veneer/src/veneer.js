@@ -31,7 +31,7 @@
  * @hermes/plugin-sdk resolve as bare specifiers.
  */
 
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 import { atom, Button, Checkbox, host, usePluginI18n, useValue } from '@hermes/plugin-sdk'
 
@@ -204,6 +204,10 @@ function VeneerSettingsPage({ modules }) {
   const t = (key, ...args) => rawT(`veneer.${key}`, ...args)
   const saved = useValue($switches)
   const [draft, setDraft] = useState(saved)
+
+  useEffect(() => {
+    setDraft(saved)
+  }, [saved])
 
   return jsxs('div', {
     className: 'flex flex-col gap-3 text-sm',

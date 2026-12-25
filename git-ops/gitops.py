@@ -2021,6 +2021,55 @@ def is_tracked(top: str, path: str) -> bool:
                 timeout=20).returncode == 0
 
 
+def _unquote_git_path(raw: str) -> str:
+    """Decode a path from unified-diff headers (git C-style quoting when needed)."""
+    text = raw.strip()
+    if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
+        inner = text[1:-1]
+        try:
+            return bytes(inner, "utf-8").decode("unicode_escape")
+        except Exception:  # noqa: BLE001 - keep the raw token if it is not a C string
+            return inner
+    return text
+
+
+def _strip_diff_prefix(path: str) -> str:
+    if path.startswith("a/") or path.startswith("b/"):
+        return path[2:]
+    return path
+
+
+def _names_from_diff(text: str) -> list[str]:
+    """File names from one unified diff, in first-seen order.
+
+    ``+++`` / ``---`` headers name every text change; a binary file has no those
+    lines, so ``Binary files a/X and b/Y differ`` fills the gap. Parsing the body
+    we already paid for saves the second ``--name-only`` process.
+    """
+    names: list[str] = []
+    seen: set[str] = set()
+    old = ""
+
+    def add(path: str) -> None:
+        if path and path not in seen:
+            seen.add(path)
+            names.append(path)
+
+    for line in text.split("\n"):
+        if line.startswith("--- "):
+            path = _unquote_git_path(line[4:])
+            old = "" if path == "/dev/null" else _strip_diff_prefix(path)
+        elif line.startswith("+++ "):
+            path = _unquote_git_path(line[4:])
+            add(old if path == "/dev/null" else _strip_diff_prefix(path))
+        elif line.startswith("Binary files ") and line.endswith(" differ"):
+            body = line[len("Binary files "):-len(" differ")]
+            left, _, right = body.partition(" and ")
+            pick = right if right and right != "/dev/null" else left
+            add(_strip_diff_prefix(_unquote_git_path(pick)))
+    return names
+
+
 def text_diff(repo: str, paths: Optional[list[str]] = None, cwd: str = ".",
               staged: bool = False) -> dict:
     """The unified diff of the selected paths (work tree, or the index when ``staged``)."""
@@ -2028,8 +2077,10 @@ def text_diff(repo: str, paths: Optional[list[str]] = None, cwd: str = ".",
     scope = ["--", *paths] if paths else []
     base = ["diff", "--cached"] if staged else ["diff"]
     text = _run(base + scope, cwd=top, timeout=60).stdout
-    names = [p for p in _run(base + ["--name-only", "-z"] + scope,
-                             cwd=top, timeout=60).stdout.split("\0") if p]
+    names = _names_from_diff(text)
+    if not names and text.strip():
+        names = [p for p in _run(base + ["--name-only", "-z"] + scope,
+                                 cwd=top, timeout=60).stdout.split("\0") if p]
     body = text[:DIFF_BUDGET]
     return {"path": top, "files": names, "diff": body,
             "truncated": len(text) > len(body), "staged": staged}
