@@ -119,10 +119,13 @@ const PREF_KEY = 'prefs'
 // (absent, or unable to start), so no choice can leave a click with no editor; 'vscode'
 // starts at VS Code and skips the other two. The backend validates the same set.
 const EDITOR_CHOICES = ['auto', 'winc', 'vscode', 'visualstudio']
+// The per-suffix mapping may name only a concrete editor: 'auto' is the global /open choice, and
+// an unmapped suffix opens in the OS default app rather than any editor.
+const OPEN_EDITOR_CHOICES = EDITOR_CHOICES.filter((id) => id !== 'auto')
 // The dropdown's label keys, in EDITOR_CHOICES order — one map, so the menu and the stored
 // record can never disagree about which choice is listed or in effect.
 const EDITOR_LABELS = { auto: 'settings.editorAuto', winc: 'settings.editorWinc', vscode: 'settings.editorVscode', visualstudio: 'settings.editorVisualstudio' }
-const PREF_DEFAULTS = { ignoreSuffixes: '.meta', editor: 'auto', browserOpen: true, browserSuffixes: '.html, .htm', pollSeconds: 5, scanDepth: 6 }
+const PREF_DEFAULTS = { ignoreSuffixes: '.meta', editor: 'auto', browserOpen: true, browserSuffixes: '.html, .htm', openWith: [], pollSeconds: 5, scanDepth: 6 }
 const POLL_MIN_S = 2
 const POLL_MAX_S = 120
 const DEPTH_MIN = 1
@@ -158,6 +161,7 @@ function readPrefs() {
     browserSuffixes: typeof raw.browserSuffixes === 'string'
       ? raw.browserSuffixes
       : PREF_DEFAULTS.browserSuffixes,
+    openWith: normalizeOpenWithRules(raw.openWith),
     pollSeconds: clampInt(raw.pollSeconds, POLL_MIN_S, POLL_MAX_S, PREF_DEFAULTS.pollSeconds),
     scanDepth: clampInt(raw.scanDepth, DEPTH_MIN, DEPTH_MAX, PREF_DEFAULTS.scanDepth)
   }
@@ -179,6 +183,7 @@ function savePrefs(next) {
     editor: EDITOR_CHOICES.includes(merged.editor) ? merged.editor : PREF_DEFAULTS.editor,
     browserOpen: typeof merged.browserOpen === 'boolean' ? merged.browserOpen : PREF_DEFAULTS.browserOpen,
     browserSuffixes: String(merged.browserSuffixes || ''),
+    openWith: normalizeOpenWithRules(merged.openWith),
     pollSeconds: clampInt(merged.pollSeconds, POLL_MIN_S, POLL_MAX_S, PREF_DEFAULTS.pollSeconds),
     scanDepth: clampInt(merged.scanDepth, DEPTH_MIN, DEPTH_MAX, PREF_DEFAULTS.scanDepth)
   }
@@ -198,6 +203,54 @@ function parseSuffixes(text) {
     .map((s) => s.trim().toLowerCase().replace(/^\*/, ''))
     .filter(Boolean)
     .map((s) => (s.startsWith('.') ? s : '.' + s))
+}
+
+/** One stored rule: a lowercased suffix (a leading '*' optional, a leading '.' required, plain
+ *  dotted name only) plus one of the concrete editors /open knows. Null for junk, which is
+ *  dropped rather than ever reaching the backend. */
+function openWithRule(suffix, editor) {
+  const raw = String(suffix || '').trim().toLowerCase().replace(/^\*/, '')
+  const ed = String(editor || '').trim().toLowerCase()
+  const dot = raw.startsWith('.') ? raw : '.' + raw
+  if (!raw || !OPEN_EDITOR_CHOICES.includes(ed) || !/^\.[a-z0-9._+-]+$/.test(dot)) return null
+  return { suffix: dot, editor: ed }
+}
+
+/** The stored record → a clean rule list for the row's right-hand open button. Accepts the
+ *  legacy string form ('.cs=vscode, .md=visualstudio') so a record saved before the list
+ *  editor migrates on read; a repeated suffix keeps its first occurrence and any junk entry or
+ *  non-list value yields an empty list. */
+function normalizeOpenWithRules(value) {
+  const rules = []
+  const seen = new Set()
+  const push = (rule) => {
+    if (!rule || seen.has(rule.suffix)) return
+    seen.add(rule.suffix)
+    rules.push(rule)
+  }
+  if (typeof value === 'string') {
+    for (const entry of value.split(/[,;\n]+/)) {
+      const at = entry.indexOf('=')
+      if (at > 0) push(openWithRule(entry.slice(0, at), entry.slice(at + 1)))
+    }
+  } else if (Array.isArray(value)) {
+    for (const entry of value) {
+      if (entry && typeof entry === 'object') push(openWithRule(entry.suffix, entry.editor))
+    }
+  }
+  return rules
+}
+
+/** The editor the setting names for this path, or null for the OS default app — the longest
+ *  configured suffix wins, and an omitted list fails closed (no rule, no editor). */
+function openEditorFor(path, rules) {
+  if (!Array.isArray(rules)) return null
+  const lower = String(path || '').toLowerCase()
+  let best = null
+  for (const rule of rules) {
+    if (rule && lower.endsWith(rule.suffix) && (!best || rule.suffix.length > best.suffix.length)) best = rule
+  }
+  return best ? best.editor : null
 }
 
 // ── files a browser should show ──────────────────────────────────────────
@@ -396,7 +449,7 @@ const MESSAGES = {
       openFile: (name) => `点击用编辑器打开（${name}）`,
       openHtml: '点击用默认浏览器打开',
       openFolder: (path) => `在文件管理器中打开 ${path}`,
-      openWith: '用系统默认软件打开',
+      openWith: '打开（按后缀设置选软件，未配置用系统默认程序）',
       openDir: '在文件管理器中打开该目录',
       copyPath: '复制工程内路径',
       copied: '已复制',
@@ -501,6 +554,14 @@ const MESSAGES = {
       browserToggle: '点击时用浏览器打开',
       browserLabel: '用浏览器打开的后缀（逗号分隔）',
       browserHint: '这些后缀的文件行点击改用系统默认浏览器打开，留空则全部走编辑器',
+      openWithLabel: '右侧打开按钮按后缀指定软件',
+      openWithHint: '命中后缀用所选编辑器打开，未命中与目录走系统默认程序（目录用文件管理器）',
+      openWithSuffix: '后缀，如 .cs',
+      openWithUnnamed: '未填后缀',
+      openWithAdd: '添加规则',
+      openWithEdit: '编辑',
+      openWithDone: '完成',
+      openWithDelete: '删除',
       pollLabel: '轮询间隔（秒）',
       pollHint: '空闲时按指数退避放大，最长 12 倍',
       depthLabel: '扫描深度',
@@ -571,7 +632,7 @@ const MESSAGES = {
       openFile: (name) => `Click to open in the editor (${name})`,
       openHtml: 'Click to open in the default browser',
       openFolder: (path) => `Open in the file manager: ${path}`,
-      openWith: 'Open with the system default app',
+      openWith: 'Open (per-suffix editor if configured, else the system default app)',
       openDir: 'Open this folder in the file manager',
       copyPath: 'Copy the repo-relative path',
       copied: 'Copied',
@@ -674,6 +735,14 @@ const MESSAGES = {
       browserToggle: 'Open in the browser on click',
       browserLabel: 'Opened in the default browser (comma separated)',
       browserHint: 'Rows with these suffixes open in the OS default browser; empty sends every row to the editor',
+      openWithLabel: 'Open-button app by suffix',
+      openWithHint: 'A matching suffix opens in the chosen editor; anything unmapped and every directory stay on the OS default app (directories in the file manager)',
+      openWithSuffix: 'Suffix, e.g. .cs',
+      openWithUnnamed: 'No suffix',
+      openWithAdd: 'Add rule',
+      openWithEdit: 'Edit',
+      openWithDone: 'Done',
+      openWithDelete: 'Delete',
       pollLabel: 'Poll interval (seconds)',
       pollHint: 'Backs off exponentially while idle, up to 12x',
       depthLabel: 'Scan depth',
@@ -962,7 +1031,7 @@ function OpenPathButton({ isDir, onOpen, path }) {
     'aria-label': label,
     onClick: (e) => {
       e.stopPropagation()
-      void onOpen(path)
+      void onOpen(path, isDir)
     },
     children: jsx(OpenIcon, {})
   })
@@ -2605,13 +2674,24 @@ function GitPane() {
     if (!await openDirectory(repo)) toast(t('toast.folderFailed', repo), 'error')
   }, [repo, t, toast])
 
-  // Row button: hand the path to the OS default handler — a file in its associated app, a
-  // directory in the file manager. Same renderer OS door as the repo "open folder" button,
-  // so a host without it (or a refused open) reports a toast instead of failing silently.
-  const openWithDefault = useCallback(async (path) => {
+  // Row button: a file whose suffix the settings map to an editor opens in that editor through
+  // the backend /open door (a directory never does — it stays the file manager); everything
+  // else, and a failed /open, falls back to the OS default handler — a file in its associated
+  // app, a directory in the file manager. Same renderer OS door as the repo "open folder"
+  // button, so a host without it (or a refused open) reports a toast instead of failing silently.
+  const openWithDefault = useCallback(async (path, isDir) => {
     if (!repo) return
+    const editor = isDir ? null : openEditorFor(path, prefs.openWith)
+    if (editor) {
+      try {
+        await api('/open', { repo, path, cwd: base || repo, editor })
+        return
+      } catch (err) {
+        console.warn('[git-ops] open with editor failed:', err.message)
+      }
+    }
     if (!await openWithSystem(repo, path)) toast(t('toast.openWithFailed', path), 'error')
-  }, [repo, t, toast])
+  }, [repo, base, prefs.openWith, t, toast])
 
   // Row click: TortoiseGit's own window → the file in the chosen editor → the in-pane
   // dialog. Any /tgit failure falls through (not installed, a path it
@@ -3190,13 +3270,63 @@ function ProjectMenu({ projects, active, onPick, onOpen, disabled, t }) {
   })
 }
 
+// The per-suffix rule's editor menu: the concrete editors only (no 'auto' — a rule always
+// names one), check mark on the current choice.
+function EditorPicker({ value, onPick }) {
+  const t = usePluginI18n(ID)
+  return jsxs(DropdownMenu, { children: [
+    jsx(DropdownMenuTrigger, {
+      asChild: true,
+      children: jsx(Button, {
+        size: 'sm',
+        variant: 'secondary',
+        className: 'min-w-0 flex-1 justify-between',
+        children: [
+          jsx('span', { className: 'truncate', children: t(EDITOR_LABELS[value] || EDITOR_LABELS.winc) }),
+          jsx(Codicon, { name: 'chevron-down', size: '0.7rem' })
+        ]
+      })
+    }),
+    jsx(DropdownMenuContent, {
+      align: 'start',
+      className: 'min-w-44',
+      children: OPEN_EDITOR_CHOICES.map((id) => jsxs(DropdownMenuItem, {
+        onSelect: () => onPick(id),
+        children: [
+          jsx('span', { className: 'flex-1 truncate', children: t(EDITOR_LABELS[id]) }),
+          id === value
+            ? jsx(Codicon, { name: 'check', size: '0.75rem', className: 'text-(--ui-text-tertiary)' })
+            : null
+        ]
+      }, id))
+    })
+  ] })
+}
+
 // Settings ▸ Plugins ▸ Git Ops. Local draft, saved on demand — a keystroke must not rewrite
 // the stored record (a half-typed suffix would drop every file from search).
 function SettingsPage() {
   const t = usePluginI18n(ID)
   const prefs = useValue($prefs)
   const [draft, setDraft] = useState(prefs)
+  // One rule row expanded at a time, like the other list settings; -1 collapses all.
+  const [editing, setEditing] = useState(-1)
   const set = (key) => (e) => setDraft((prev) => ({ ...prev, [key]: e.target.value }))
+  const setRule = (index, patch) => setDraft((prev) => ({
+    ...prev,
+    openWith: prev.openWith.map((rule, at) => (at === index ? { ...rule, ...patch } : rule))
+  }))
+  const removeRule = (index) => {
+    setDraft((prev) => ({ ...prev, openWith: prev.openWith.filter((_, at) => at !== index) }))
+    setEditing((prev) => (prev === index ? -1 : prev > index ? prev - 1 : prev))
+  }
+  const addRule = () => {
+    setDraft((prev) => ({
+      ...prev,
+      openWith: [...prev.openWith, { suffix: '', editor: 'vscode' }]
+    }))
+    setEditing(draft.openWith.length)
+  }
   return jsxs('div', {
     className: 'flex flex-col gap-3 text-sm',
     children: [
@@ -3231,6 +3361,54 @@ function SettingsPage() {
           })
         ] }),
         jsx('span', { className: 'text-xs', style: MUTED, children: t('settings.editorHint') })
+      ] }),
+      jsxs('div', { className: 'flex flex-col gap-1', children: [
+        jsx('span', { className: 'text-xs font-medium', children: t('settings.openWithLabel') }),
+        ...draft.openWith.map((rule, index) => (editing === index
+          ? jsxs('div', { className: 'flex items-center gap-1', children: [
+              jsx(Input, {
+                className: 'min-w-0 flex-1',
+                placeholder: t('settings.openWithSuffix'),
+                value: rule.suffix,
+                onChange: (e) => setRule(index, { suffix: e.target.value })
+              }),
+              jsx(EditorPicker, { value: rule.editor, onPick: (id) => setRule(index, { editor: id }) }),
+              jsx(Button, {
+                size: 'sm', variant: 'secondary',
+                onClick: () => setEditing(-1),
+                children: t('settings.openWithDone')
+              })
+            ] }, `edit:${index}`)
+          : jsxs('div', {
+              className: 'flex items-center gap-1',
+              style: index > 0 ? { borderTop: '1px solid var(--ui-stroke-tertiary)', paddingTop: 6 } : undefined,
+              children: [
+                jsx('span', {
+                  className: 'min-w-0 flex-1 truncate text-xs',
+                  children: `${rule.suffix || t('settings.openWithUnnamed')} → ${t(EDITOR_LABELS[rule.editor] || EDITOR_LABELS.winc)}`
+                }),
+                jsx('button', {
+                  type: 'button',
+                  className: 'rounded px-1 py-0.5 text-xs hover:bg-(--ui-row-hover-background)',
+                  style: MUTED,
+                  onClick: () => setEditing(index),
+                  children: t('settings.openWithEdit')
+                }),
+                jsx('button', {
+                  type: 'button',
+                  className: 'rounded px-1 py-0.5 text-xs hover:bg-(--ui-row-hover-background)',
+                  style: MUTED,
+                  onClick: () => removeRule(index),
+                  children: t('settings.openWithDelete')
+                })
+              ]
+            }, index))),
+        jsx('div', { className: 'flex', children: jsx(Button, {
+          size: 'sm', variant: 'secondary',
+          onClick: addRule,
+          children: t('settings.openWithAdd')
+        }) }),
+        jsx('span', { className: 'text-xs', style: MUTED, children: t('settings.openWithHint') })
       ] }),
       jsxs('label', { className: 'flex flex-col gap-1', children: [
         jsx('span', { className: 'text-xs font-medium', children: t('settings.ignoreLabel') }),
@@ -3275,6 +3453,7 @@ function SettingsPage() {
           onClick: () => {
             const clean = savePrefs(draft)
             setDraft(clean)
+            setEditing(-1)
             // Every cached listing was filtered by the old suffix set.
             fileCache.clear()
             fileEpoch += 1
@@ -3284,7 +3463,7 @@ function SettingsPage() {
         }),
         jsx(Button, {
           size: 'sm', variant: 'secondary',
-          onClick: () => setDraft(savePrefs(PREF_DEFAULTS)),
+          onClick: () => { setDraft(savePrefs(PREF_DEFAULTS)); setEditing(-1) },
           children: t('button.reset')
         })
       ] })
@@ -3295,7 +3474,7 @@ function SettingsPage() {
 export default {
   id: ID,
   name: 'Git Ops',
-  description: 'Right-side Git pane with ten agent tools: status, diff, log, commit, push, pull, discard, operation finish, branch switching, a remote picker and browser-open suffixes — Settings ▸ Plugins ▸ Git Ops.',
+  description: 'Right-side Git pane with ten agent tools: status, diff, log, commit, push, pull, discard, operation finish, branch switching, a remote picker and per-suffix open rules — Settings ▸ Plugins ▸ Git Ops.',
   register(ctx) {
 
     rest = ctx.rest

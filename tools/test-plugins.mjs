@@ -1340,8 +1340,9 @@ async function gitopsBrowserChecks() {
   const deleted = extract(source, ['const isDeletedCode = (code) =>', '/** Open one repo-relative path'])
   const open = extract(source, ['async function openWithSystem(repo, path) {', '\n// ── scoped timers'])
 
-  if (!prefLine || !prefsSrc || !parse || !predicate || !deleted || !open) {
-    fail('could not extract PREF_DEFAULTS / prefs / parseSuffixes / isBrowserFile / isDeletedCode / openWithSystem')
+  const openRules = extract(source, ['function openWithRule(suffix, editor) {', '\n// A rendered page is not something'])
+  if (!prefLine || !prefsSrc || !parse || !predicate || !deleted || !open || !openRules) {
+    fail('could not extract PREF_DEFAULTS / prefs / parseSuffixes / openWith rules / isBrowserFile / isDeletedCode / openWithSystem')
 
     return
   }
@@ -1473,7 +1474,8 @@ async function gitopsBrowserChecks() {
     let atomValue = {}
     const prefs = build(
       'readPrefs / savePrefs',
-      ['let store = null', prefsSrc, 'return { readPrefs, savePrefs, PREF_DEFAULTS, setStore: next => { store = next } }'].join('\n'),
+      [openRules, 'let store = null', prefsSrc,
+       'return { readPrefs, savePrefs, PREF_DEFAULTS, setStore: next => { store = next } }'].join('\n'),
       { console: { warn() {} }, atom: () => ({ get: () => atomValue, set: value => { atomValue = value } }) }
     )
 
@@ -1728,7 +1730,7 @@ function gitopsOpenPathChecks() {
 
   check('the shared handler delegates to the OS-default door',
     /async function openWithSystem\(repo, path\)/.test(code) &&
-      /const openWithDefault = useCallback\(async \(path\) => \{[\s\S]{0,160}await openWithSystem\(repo, path\)/.test(code))
+      /const openWithDefault = useCallback\(async \(path, isDir\) => \{[\s\S]{0,900}await openWithSystem\(repo, path\)/.test(code))
   check('a refused open reports a toast instead of failing silently',
     code.includes("if (!await openWithSystem(repo, path)) toast(t('toast.openWithFailed', path), 'error')"))
   check('a row click on the button never triggers the row own click',
@@ -1787,6 +1789,196 @@ function gitopsOpenPathChecks() {
   check('no right-hand button class relies on a group-hover variant',
     !/group-hover/.test(css) &&
       ![...source.matchAll(/className: '([^']*)'/g)].some((m) => m[1].includes('group-hover')))
+}
+
+// ── 2f-1b. git-ops · per-suffix editor on the open button (shipped source) ─────
+/**
+ * The row's right-hand open button reads a per-suffix editor list (`Settings ▸ Plugins`, one
+ * row = suffix + a dropdown of the concrete editors). A mapped suffix opens through the backend
+ * /open door with that editor; anything else — and a directory, whatever its name — stays the
+ * OS default app. The stored record is a list of { suffix, editor } rows; the coercing reader
+ * still accepts the legacy 'suffix=editor' string once and drops every junk entry, so what
+ * reaches /open is always one of the three editors the route validates.
+ */
+function gitopsOpenWithChecks() {
+  console.log('\n[logic] git-ops · per-suffix editor on the open button (shipped source)')
+
+  const source = fs.readFileSync(path.join(REPO, 'git-ops', 'desktop', 'plugin.js'), 'utf8')
+  const code = stripJsComments(source)
+  const line = name => {
+    const at = source.indexOf(`\nconst ${name} = `)
+
+    return at < 0 ? null : source.slice(at + 1, source.indexOf('\n', at + 1))
+  }
+  const choicesLine = line('EDITOR_CHOICES')
+  const openChoicesLine = line('OPEN_EDITOR_CHOICES')
+  const rulesSrc = extract(source, ['function openWithRule(suffix, editor) {', '\n// A rendered page is not something'])
+  const prefsSrc = extract(source, ['const PREF_KEY', "/** '.meta, *.asset'"])
+
+  if (!choicesLine || !openChoicesLine || !rulesSrc || !prefsSrc) {
+    fail('could not extract EDITOR_CHOICES / OPEN_EDITOR_CHOICES / openWithRule / normalizeOpenWithRules / openEditorFor / prefs')
+
+    return
+  }
+
+  const build = (label, body, params = {}) => {
+    try {
+      return new Function(...Object.keys(params), body)(...Object.values(params))
+    } catch (error) {
+      fail(`${label} — the sliced source did not evaluate: ${error.message}`)
+
+      return null
+    }
+  }
+
+  const api = build(
+    'openWithRule / normalizeOpenWithRules / openEditorFor',
+    [choicesLine, openChoicesLine, rulesSrc,
+     'return { normalizeOpenWithRules, openEditorFor, OPEN_EDITOR_CHOICES }'].join('\n')
+  )
+
+  if (api) {
+    const { normalizeOpenWithRules, openEditorFor, OPEN_EDITOR_CHOICES } = api
+
+    check('the mapping only names concrete editors',
+      JSON.stringify(OPEN_EDITOR_CHOICES) === '["winc","vscode","visualstudio"]', JSON.stringify(OPEN_EDITOR_CHOICES))
+    check('an absent or junk record yields no rules',
+      normalizeOpenWithRules([]).length === 0 && normalizeOpenWithRules(undefined).length === 0 &&
+        normalizeOpenWithRules(42).length === 0 && normalizeOpenWithRules({ suffix: '.cs' }).length === 0)
+
+    const list = normalizeOpenWithRules([{ suffix: '.cs', editor: 'vscode' }, { suffix: '.md', editor: 'visualstudio' }])
+    check('a stored rule list is kept',
+      list.length === 2 && list[0].suffix === '.cs' && list[0].editor === 'vscode' &&
+        list[1].suffix === '.md' && list[1].editor === 'visualstudio')
+    const tidy = normalizeOpenWithRules([{ suffix: ' *.CS ', editor: ' VSCODE ' }, { suffix: 'py', editor: 'winc' }])
+    check('suffix case, a star, spaces and a missing dot are normalised',
+      tidy.length === 2 && tidy[0].suffix === '.cs' && tidy[0].editor === 'vscode' && tidy[1].suffix === '.py')
+    check('junk rows are dropped',
+      normalizeOpenWithRules([
+        { suffix: '', editor: 'vscode' },
+        { suffix: '.cs', editor: 'vim' },
+        { suffix: '.cs', editor: 'auto' },
+        { suffix: '.a/b', editor: 'winc' },
+        null, 'x', []
+      ]).length === 0)
+    const dedupe = normalizeOpenWithRules([{ suffix: '.cs', editor: 'vscode' }, { suffix: '.CS', editor: 'winc' }])
+    check('a repeated suffix keeps its first row', dedupe.length === 1 && dedupe[0].editor === 'vscode', JSON.stringify(dedupe))
+
+    // The record used to be one string; it must still read as a list.
+    const legacy = normalizeOpenWithRules('.cs=vscode, .md=visualstudio')
+    check('the legacy string record migrates to the list form',
+      legacy.length === 2 && legacy[0].suffix === '.cs' && legacy[1].suffix === '.md' && legacy[1].editor === 'visualstudio')
+    check('legacy junk entries are dropped too',
+      normalizeOpenWithRules('vscode, .x/y=winc, .cs=vim, *.PY=WINC').length === 1 &&
+        normalizeOpenWithRules('*.PY=WINC')[0].suffix === '.py')
+
+    const map = normalizeOpenWithRules([
+      { suffix: '.cs', editor: 'vscode' },
+      { suffix: '.g.cs', editor: 'winc' },
+      { suffix: '.md', editor: 'visualstudio' }
+    ])
+    check('a mapped suffix picks its editor', openEditorFor('src/app.cs', map) === 'vscode')
+    check('the match ignores case', openEditorFor('SRC/App.CS', map) === 'vscode')
+    check('the longest configured suffix wins', openEditorFor('src/app.g.cs', map) === 'winc')
+    check('an unmapped suffix falls through', openEditorFor('src/readme.txt', map) === null)
+    check('a mapped .md opens in its editor', openEditorFor('docs/a.md', map) === 'visualstudio')
+    check('a lookalike suffix is not matched', openEditorFor('a.cs.bak', map) === null)
+    check('a non-list map fails closed',
+      openEditorFor('a.cs', undefined) === null && openEditorFor('a.cs', null) === null && openEditorFor('a.cs', 'a.cs=vscode') === null)
+    check('a missing path maps nothing', openEditorFor('', map) === null && openEditorFor(null, map) === null)
+  }
+
+  {
+    let record = {}
+    let written = null
+    let atomValue = {}
+    const prefs = build(
+      'readPrefs / savePrefs (openWith)',
+      [rulesSrc, 'let store = null', prefsSrc,
+       'return { readPrefs, savePrefs, PREF_DEFAULTS, setStore: next => { store = next } }'].join('\n'),
+      { console: { warn() {} }, atom: () => ({ get: () => atomValue, set: value => { atomValue = value } }) }
+    )
+
+    if (prefs) {
+      prefs.setStore({
+        get: (key, dflt) => ({ ...dflt, ...record }),
+        set: (key, value) => {
+          written = value
+          record = value
+        }
+      })
+      record = {}
+      check('the mapping defaults to an empty list', Array.isArray(prefs.readPrefs().openWith) && prefs.readPrefs().openWith.length === 0,
+        JSON.stringify(prefs.readPrefs().openWith))
+      record = { openWith: [{ suffix: '.cs', editor: 'vscode' }] }
+      check('a saved rule list is read back',
+        JSON.stringify(prefs.readPrefs().openWith) === '[{"suffix":".cs","editor":"vscode"}]',
+        JSON.stringify(prefs.readPrefs().openWith))
+      record = { openWith: '.cs=vscode, .md=winc' }
+      const migrated = prefs.readPrefs().openWith
+      check('a legacy string record reads as a rule list',
+        Array.isArray(migrated) && migrated.length === 2 && migrated[0].suffix === '.cs' && migrated[1].editor === 'winc',
+        JSON.stringify(migrated))
+      record = { openWith: 42 }
+      check('a non-list mapping falls back to the empty list',
+        Array.isArray(prefs.readPrefs().openWith) && prefs.readPrefs().openWith.length === 0, String(prefs.readPrefs().openWith))
+      record = {}
+      const saved = prefs.savePrefs({ openWith: [{ suffix: ' .MD ', editor: 'WINC' }, { suffix: '', editor: 'winc' }] })
+      check('savePrefs persists the normalised list',
+        written && Array.isArray(written.openWith) && written.openWith.length === 1 &&
+          written.openWith[0].suffix === '.md' && written.openWith[0].editor === 'winc', JSON.stringify(written && written.openWith))
+      check('savePrefs drops a blank row before storing', saved.openWith.length === 1)
+      const legacySave = prefs.savePrefs({ openWith: '.cs=vscode' })
+      check('a legacy string handed to savePrefs is stored as a list',
+        Array.isArray(legacySave.openWith) && legacySave.openWith.length === 1 && legacySave.openWith[0].suffix === '.cs',
+        JSON.stringify(legacySave.openWith))
+      const partial = prefs.savePrefs({ pollSeconds: 30 })
+      check('a partial save keeps the mapping',
+        Array.isArray(partial.openWith) && partial.openWith.length === 1 && partial.openWith[0].suffix === '.cs', JSON.stringify(partial.openWith))
+      const reset = prefs.savePrefs(prefs.PREF_DEFAULTS)
+      check('the reset path clears the mapping', Array.isArray(reset.openWith) && reset.openWith.length === 0, JSON.stringify(reset.openWith))
+    }
+  }
+
+  {
+    const at = code.indexOf('const openWithDefault = useCallback(')
+    const body = at < 0 ? '' : code.slice(at, code.indexOf('}, [repo, base,', at))
+
+    check('the handler is found for the wiring check', Boolean(body))
+    check('the handler takes the directory flag from the button', body.includes('async (path, isDir) =>'))
+    check('a directory never takes the editor mapping', body.includes('isDir ? null : openEditorFor(path, prefs.openWith)'))
+    check('a mapped file opens through the backend /open door',
+      body.includes("api('/open', { repo, path, cwd: base || repo, editor })"))
+    check('the handler still falls back to the OS default', body.includes('await openWithSystem(repo, path)'))
+  }
+  check('the open button hands its isDir flag to the handler', code.includes('void onOpen(path, isDir)'))
+  check('the settings page edits rows of the list, not one text field',
+    code.includes('...draft.openWith.map((rule, index) =>') && !code.includes('value: draft.openWith'))
+  check('a row edits its suffix and picks its editor from the concrete set',
+    code.includes('onChange: (e) => setRule(index, { suffix: e.target.value })') &&
+      code.includes('jsx(EditorPicker, { value: rule.editor') &&
+      /function EditorPicker\(\{ value, onPick \}\)[\s\S]{0,1400}OPEN_EDITOR_CHOICES\.map\(/.test(code))
+  check('the page offers add / edit / done / delete',
+    code.includes('onClick: addRule') && code.includes('onClick: () => setEditing(index)') &&
+      code.includes('onClick: () => setEditing(-1)') && code.includes('onClick: () => removeRule(index)'))
+  check('done, save and reset all collapse the open row',
+    (code.match(/setEditing\(-1\)/g) || []).length === 3 &&
+      /setDraft\(clean\)\s*\n\s*setEditing\(-1\)/.test(code) &&
+      code.includes('setDraft(savePrefs(PREF_DEFAULTS)); setEditing(-1)'))
+
+  {
+    const enAt = source.indexOf('\n  en: {')
+    const zh = enAt < 0 ? '' : source.slice(source.indexOf('  zh: {'), enAt)
+    const en = enAt < 0 ? '' : source.slice(enAt)
+    const has = (bundle, key) => new RegExp(`\\b${key}:`).test(bundle)
+    const keys = ['openWithLabel', 'openWithHint', 'openWithSuffix', 'openWithUnnamed',
+      'openWithAdd', 'openWithEdit', 'openWithDone', 'openWithDelete']
+
+    for (const [label, bundle] of [['zh', zh], ['en', en]]) {
+      const missing = keys.filter((key) => !has(bundle, key))
+      check(`the ${label} bundle carries every open-by-suffix label`, missing.length === 0, missing.join())
+    }
+  }
 }
 
 /** The two copy buttons (changed-file rows and the search tree) reveal from React state, so the
@@ -11864,6 +12056,7 @@ if (targets.includes('git-ops')) {
   await gitopsRemoteMenuChecks()
   gitopsCopyChecks()
   gitopsOpenPathChecks()
+  gitopsOpenWithChecks()
   gitopsSearchExpandChecks()
   await gitopsBrowserChecks()
   await gitopsOpenFolderChecks()
