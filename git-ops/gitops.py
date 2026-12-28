@@ -1524,7 +1524,15 @@ def _restore(top: str, args: list[str], paths: list[str], strict: bool = False) 
 
 
 def _staged_paths(top: str) -> list[str]:
-    return [p for p in _run(["diff", "--cached", "--name-only", "-z"],
+    """Every path the index holds a change for, including the source of a rename.
+
+    ``diff --cached --name-only`` reports a rename as its destination alone. An
+    unstaged rename (Unity / Explorer: delete the old file, write the new one)
+    is still two status entries — ``.D old`` and ``?? new`` — so the post-add
+    check would refuse ``old`` even though the index holds that deletion.
+    ``--no-renames`` keeps both sides, which is the set the selection named.
+    """
+    return [p for p in _run(["diff", "--cached", "--no-renames", "--name-only", "-z"],
                             cwd=top).stdout.split("\0") if p]
 
 
@@ -1670,8 +1678,11 @@ def _stage(top: str, paths: list[str], files: Optional[list[dict]] = None) -> li
     # No second extras check here: the guard above ran before the write, and `git add` can only
     # stage paths the selection names, so nothing out of scope can appear in between.
     # The mirror of ``extras``: every change a selected path carries (the target of a
-    # rename, never its source) must be in the index, so a selection can never be dropped
-    # from the commit without an error. Scope test, not equality: a selected directory —
+    # rename once status has paired it, and the old path while that rename is still an
+    # unstaged deletion) must be in the index, so a selection can never be dropped
+    # from the commit without an error. ``_staged_paths`` lists rename sources too
+    # (``--no-renames``), otherwise the old path looks dropped after ``git add``.
+    # Scope test, not equality: a selected directory —
     # ``dir`` or git's own ``dir/`` spelling — carries every change under it. Gitlinks are
     # out: a moved submodule commit is in ``staged`` above, its dirty work tree is refused
     # before any write by ``_submodule_plan`` — neither is a change this index lost.

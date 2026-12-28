@@ -836,6 +836,50 @@ class GitOpsTests(unittest.TestCase):
         self.assertIn("D\tdeep-dir/a.txt", landed)
         self.assertIn("D\tdeep-dir/nested/b.txt", landed)
 
+    def test_commit_an_unstaged_filesystem_rename(self):
+        """资源管理器 / Unity 改名不会 git mv：status 先报旧路径删除 + 新路径未跟踪。
+
+        ``git add`` 之后 ``diff --name-only`` 把这对收成改名、只报新路径；若按那份名单
+        核对，旧路径会被判成「索引没接住」，第一次提交失败，暂存留下后第二次才成功。
+        """
+        work = str(self.fx.work)
+        self.fx.write(self.fx.work, "fs-old.prefab", "tab\nline\n")
+        self.fx.write(self.fx.work, "fs-old.prefab.meta", "guid: 1\n")
+        gitops.commit(".", ["fs-old.prefab", "fs-old.prefab.meta"],
+                      "feat: 增加待改名预制体", work)
+        os.rename(self.fx.work / "fs-old.prefab", self.fx.work / "fs-new.prefab")
+        os.rename(self.fx.work / "fs-old.prefab.meta", self.fx.work / "fs-new.prefab.meta")
+        before = {entry["path"]: entry["code"] for entry in gitops._dirty(self.fx.work)}
+        self.assertEqual(before.get("fs-old.prefab"), ".D", before)
+        self.assertEqual(before.get("fs-new.prefab"), "??", before)
+        result = gitops.commit(
+            ".",
+            ["fs-old.prefab", "fs-old.prefab.meta", "fs-new.prefab", "fs-new.prefab.meta"],
+            "chore: 重命名预制体", work)
+        self.assertEqual(sorted(result["files"]),
+                         ["fs-new.prefab", "fs-new.prefab.meta",
+                          "fs-old.prefab", "fs-old.prefab.meta"], result)
+        landed = run("show", "--name-status", "--format=", "HEAD",
+                     cwd=self.fx.work, env=self.fx.env).stdout
+        self.assertIn("fs-old.prefab", landed)
+        self.assertIn("fs-new.prefab", landed)
+        self.assertEqual(run("status", "--porcelain", cwd=self.fx.work,
+                             env=self.fx.env).stdout.strip(), "")
+
+    def test_commit_a_staged_rename_by_its_new_path(self):
+        """面板上的改名行只带新路径：只选新路径也要能提交，旧路径不能被 extras 误拦。"""
+        work = str(self.fx.work)
+        self.fx.write(self.fx.work, "ui-old.txt", "rename me\n")
+        gitops.commit(".", ["ui-old.txt"], "feat: 增加 ui-old 文件", work)
+        run("mv", "ui-old.txt", "ui-new.txt", cwd=self.fx.work, env=self.fx.env)
+        result = gitops.commit(".", ["ui-new.txt"], "chore: 重命名 ui-old 为 ui-new", work)
+        self.assertIn("ui-new.txt", result["files"], result)
+        landed = run("show", "--name-status", "--format=", "HEAD",
+                     cwd=self.fx.work, env=self.fx.env).stdout
+        self.assertIn("ui-new.txt", landed)
+        self.assertEqual(run("status", "--porcelain", "--", "ui-old.txt", "ui-new.txt",
+                             cwd=self.fx.work, env=self.fx.env).stdout.strip(), "")
+
     def test_commit_deletion_is_not_dropped_when_batched_with_an_edit(self):
         """删除与修改同选：两条都要进这次提交，不能静默只提交一半。"""
         self.fx.write(self.fx.work, "batch-gone.txt", "g\n")
