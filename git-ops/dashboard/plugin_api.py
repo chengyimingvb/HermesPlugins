@@ -106,6 +106,13 @@ def _llm():
     return PluginLlm(plugin_id="git-ops")
 
 
+def _reading(label: str, fn, *args, **kwargs) -> dict[str, Any]:
+    """GET envelope with a budget under the pane's GET_TIMEOUT, so a long scan answers in time."""
+    core = _load_gitops()
+    with core.budget(label, getattr(core, "GET_BUDGET", 140.0)):
+        return _envelope(fn, *args, _core=core, **kwargs)
+
+
 def _envelope(fn, *args, _core=None, **kwargs) -> dict[str, Any]:
     core = _core or _load_gitops()
     try:
@@ -311,7 +318,7 @@ def _read_projects(at: str = "") -> dict[str, Any]:
 @router.get("/projects")
 def projects(path: str = Query("", description="Resolve the project owning this directory")) -> dict[str, Any]:
     """Hermes projects the sidebar shows (name + path + folders) plus the one owning ``path``."""
-    return _envelope(_read_projects, path)
+    return _reading("projects", _read_projects, path)
 
 
 @router.get("/repos")
@@ -321,19 +328,19 @@ def repos(roots: str = Query("", description="Comma-separated roots"),
           probe: bool = Query(True, description="False lists repos before reading any status"),
           cwd: str = Query("")) -> dict[str, Any]:
     root_list = [r.strip() for r in roots.split(",") if r.strip()] or [_base(cwd)]
-    return _envelope(lambda: gitops.scan(root_list, depth, submodules, fresh=fresh, probe=probe))
+    return _reading("scan", lambda: gitops.scan(root_list, depth, submodules, fresh=fresh, probe=probe))
 
 
 @router.get("/status")
 def status(repo: str = Query("."), cwd: str = Query("")) -> dict[str, Any]:
-    return _envelope(gitops.status, repo, _base(cwd))
+    return _reading("status", gitops.status, repo, _base(cwd))
 
 
 @router.get("/files")
 def files(repo: str = Query("."), include_untracked: bool = Query(True),
           cwd: str = Query("")) -> dict[str, Any]:
     """Every non-ignored file in the repo, as paths relative to its root (read-only)."""
-    return _envelope(gitops.list_files, repo, _base(cwd), include_untracked)
+    return _reading("files", gitops.list_files, repo, _base(cwd), include_untracked)
 
 
 @router.get("/diff")
@@ -348,7 +355,7 @@ def diff(repo: str = Query("."), path: str = Query(""), untracked: bool = Query(
         if not text.strip():
             raise gitops.GitOpsError(f"no diff for {path} (unchanged, or binary)")
         return {"path": path, "diff": text, "truncated": truncated}
-    return _envelope(_one)
+    return _reading("diff", _one)
 
 
 @router.post("/commit-info")
@@ -400,7 +407,7 @@ def pull(payload: dict = Body(...)) -> dict[str, Any]:
 @router.get("/branches")
 def branches(repo: str = Query("."), cwd: str = Query("")) -> dict[str, Any]:
     """Every local branch of the repo (name / upstream / ahead-behind / which is out)."""
-    return _envelope(gitops.branches, repo, _base(cwd))
+    return _reading("branches", gitops.branches, repo, _base(cwd))
 
 
 @router.post("/branch")
@@ -413,7 +420,7 @@ def switch_branch(payload: dict = Body(...)) -> dict[str, Any]:
 @router.get("/remote-branches")
 def remote_branches(repo: str = Query("."), cwd: str = Query("")) -> dict[str, Any]:
     """Every remote-tracking branch of the repo, with its local twin's drift."""
-    return _envelope(gitops.remote_branches, repo, _base(cwd))
+    return _reading("remote-branches", gitops.remote_branches, repo, _base(cwd))
 
 
 @router.post("/remote-branch")
@@ -426,7 +433,7 @@ def switch_remote_branch(payload: dict = Body(...)) -> dict[str, Any]:
 @router.get("/remotes")
 def remotes(repo: str = Query("."), cwd: str = Query("")) -> dict[str, Any]:
     """Configured remotes, and which one this branch pushes to and pulls from."""
-    return _envelope(gitops.remotes, repo, _base(cwd))
+    return _reading("remotes", gitops.remotes, repo, _base(cwd))
 
 
 @router.post("/remote")

@@ -26,7 +26,7 @@
  * Plain ESM; only react / react/jsx-runtime / @hermes/plugin-sdk resolve.
  */
 
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 import {
   atom,
@@ -260,6 +260,9 @@ function SettingsPage() {
   const t = (key, ...args) => rawT(`${I18N_NS}.${key}`, ...args)
   const saved = useValue($prefs)
   const [draft, setDraft] = useState(saved)
+  useEffect(() => {
+    setDraft(saved)
+  }, [saved])
   const set = key => event => setDraft(previous => ({ ...previous, [key]: event.target.value }))
 
   const numberField = (key, label, hint, min, max) =>
@@ -451,9 +454,9 @@ export default {
 
       started = true
 
-      if (typeof MutationObserver === 'function' && canQuery) {
+      if (canQuery) {
         if (!observer) {
-          observer = new MutationObserver(records => {
+          const onMutations = records => {
             for (const record of records) {
               if (record.attributeName !== 'data-session-switching') {
                 continue
@@ -465,14 +468,26 @@ export default {
                 watchRoute()
               }
             }
+          }
+          const fadeWatch = {
+            subtree: true,
+            attributes: true,
+            attributeFilter: ['data-session-switching']
+          }
+
+          if (typeof ctx.observeMutations === 'function') {
+            observer = { disconnect: ctx.observeMutations(onMutations, fadeWatch) }
+          } else if (typeof MutationObserver === 'function') {
+            observer = new MutationObserver(onMutations)
+            observer.observe(document.documentElement || document.body, fadeWatch)
+          }
+        } else if (typeof observer.observe === 'function') {
+          observer.observe(document.documentElement || document.body, {
+            subtree: true,
+            attributes: true,
+            attributeFilter: ['data-session-switching']
           })
         }
-
-        observer.observe(document.documentElement || document.body, {
-          subtree: true,
-          attributes: true,
-          attributeFilter: ['data-session-switching']
-        })
       }
 
       watching = true
@@ -489,6 +504,11 @@ export default {
     const stopWatching = () => {
       watching = false
       observer?.disconnect()
+
+      // A native observer can be observed again; a hub handle cannot, so drop it.
+      if (!observer || typeof observer.observe !== 'function') {
+        observer = null
+      }
 
       if (frame && canFrame) {
         cancelAnimationFrame(frame)

@@ -1250,7 +1250,7 @@ async function gitopsRemoteMenuChecks() {
   {
     const live = source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')
     check('the pane mounts RemoteMenu with the repo, cwd, busy gate and refresh hook',
-      /jsx\(RemoteMenu, \{[\s\S]{0,160}repo: repoReady \? repo : '',[\s\S]{0,80}cwd: base,[\s\S]{0,120}disabled: Boolean\(busy\) \|\| Boolean\(pending\),[\s\S]{0,420}onChanged: \(\) => \{/
+      /jsx\(RemoteMenu, \{[\s\S]{0,160}repo: repoReady \? repo : '',[\s\S]{0,80}cwd: base,[\s\S]{0,120}disabled: Boolean\(busy\) \|\| Boolean\(pending\),[\s\S]{0,640}onChanged: \(\) => \{/
         .test(live) && live.includes('}, `${repo}:remote-pick`)'))
   }
 }
@@ -3136,10 +3136,10 @@ function bubbleLayoutChecks() {
     )
     dyn.savePrefs({ enterMs: 260 })
     check(
-      're-enabling the entry animation observes and snaps the newest stamp',
+      're-enabling the entry animation observes without stamping the already-visible newest bubble',
       observerStats.created === 1 &&
         observerStats.observed === 1 &&
-        g2.hasAttribute('data-bubble-layout-newest') &&
+        !g2.hasAttribute('data-bubble-layout-newest') &&
         !g1.hasAttribute('data-bubble-layout-newest')
     )
     dyn.savePrefs({ enterMs: 0 })
@@ -3150,7 +3150,10 @@ function bubbleLayoutChecks() {
         !g2.hasAttribute('data-bubble-layout-newest')
     )
     dyn.savePrefs({ enterMs: 260 })
-    check('turning it back on observes again and restamps the newest', observerStats.observed === 2 && g2.hasAttribute('data-bubble-layout-newest'))
+    check(
+      'turning it back on observes again without replaying the animation on the current newest',
+      observerStats.observed === 2 && !g2.hasAttribute('data-bubble-layout-newest')
+    )
 
     let lastOlder = null
 
@@ -4514,7 +4517,7 @@ return { paint }`
     }
     const box = { line: null, timers: [], cancels: 0 }
     const api = new Function(
-      'document', 'makeLine', 'paneStates', 'lineBox', 'disposed', 'LEAVING_ATTR', 'LINE_LEAVE_MS', 'scheduleTimeout',
+      'document', 'makeLine', 'paneStates', 'lineBox', 'disposed', 'LEAVING_ATTR', 'LINE_LEAVE_MS', 'scheduleTimeout', 'host',
       `${resetLineBlock}
 ${ensureLineBlock}
 ${isAttachedBlock}
@@ -4552,7 +4555,8 @@ return {
       (fn, ms) => {
         box.timers.push({ fn, ms })
         return () => { box.cancels += 1 }
-      }
+      },
+      { state: {} }
     )
     return api
   }
@@ -4625,7 +4629,7 @@ return {
     )
   }
 
-  const observerBlock = extract(source, ['    const observer =', '    observer?.observe(document.body'])
+  const observerBlock = extract(source, ['    const onMutations =', '    if (observer && typeof observer.observe'])
   if (!chatHelperBlock || !observerBlock) {
     fail('could not extract the bubble-process observer')
   } else {
@@ -4650,7 +4654,7 @@ return {
       }
       const api = new Function(
         'document', 'MutationObserver', 'disposed', 'isOwnLineTarget', 'anyLineDetached', 'paint',
-        'scheduleRepaint', 'paneStates', '$turn', 'line',
+        'scheduleRepaint', 'paneStates', '$turn', 'line', 'ctx',
         `${chatHelperBlock}\n${observerBlock}\nreturn { observer }`
       )(
         document,
@@ -4666,7 +4670,8 @@ return {
         },
         new Map(),
         { get: () => turn },
-        line
+        line,
+        {}
       )
       return { api, calls, callback: observers[0] }
     }
@@ -8248,7 +8253,7 @@ async function quickCommandsChecks() {
   check(
     'a fresh draft writes through the "new" address, keeping the trailing space after the token',
     calls.setDraft.length === 2 &&
-      calls.getDraft[1] === 'new' &&
+      calls.getDraft[2] === 'new' &&
       calls.setDraft[1][0] === 'new' &&
       calls.setDraft[1][1] === '@tool:运行它 ' &&
       panelNode() === null
@@ -9130,6 +9135,20 @@ function tabsChecks() {
       `idle=${idleTab?.closeBtn?.closed} busy=${busyTab?.closeBtn?.closed} active=${activeTab?.closeBtn?.closed}`
     )
 
+    const otherStrip = makeStrip(
+      makeTab({ paneId: 'session-tile:other-active', active: true }),
+      makeTab({ paneId: 'session-tile:other-idle', active: false })
+    )
+    bodyEl.appendChild(otherStrip)
+    api.paint()
+    btn?.click()
+    const otherIdle = otherStrip.querySelectorAll('[data-tree-tab]').find(tab => tab.getAttribute('data-tree-tab') === 'session-tile:other-idle')
+    check(
+      'click closes only the strip that owns the button',
+      otherIdle?.closeBtn?.closed === 0,
+      `other=${otherIdle?.closeBtn?.closed}`
+    )
+
     // React inserting a sibling after ours must not strand the button mid-strip
     const sibling = new FakeNode('span')
 
@@ -9553,6 +9572,46 @@ function newchatChecks() {
 
     return { btn, label, strip, list, ws, plus, plusBtn }
   }
+  /** One chat column: a tree-group zone owning its own strip (+) and chat surface. */
+  const makeColumn = (bodyEl, { id, anchor, pane, unfocused = false }) => {
+    const zone = new FakeNode('div')
+
+    zone.setAttribute('data-tree-group', id)
+    zone.setAttribute('data-zone-pane', pane)
+    const strip = new FakeNode('div')
+
+    strip.setAttribute('data-zone-tabstrip', id)
+    const list = new FakeNode('div')
+
+    list.setAttribute('role', 'tablist')
+    const tab = new FakeNode('div')
+
+    tab.setAttribute('data-tree-tab', pane)
+    tab.setAttribute('data-active', 'true')
+    list.appendChild(tab)
+    const wrap = new FakeNode('span')
+    const plusBtn = new FakeNode('button')
+
+    wrap.appendChild(plusBtn)
+    list.appendChild(wrap)
+    strip.appendChild(list)
+    zone.appendChild(strip)
+    const host = new FakeNode('div')
+    const surface = new FakeNode('div')
+
+    surface.setAttribute('data-chat-surface', '')
+    surface.setAttribute('data-session-anchor', anchor)
+
+    if (unfocused) {
+      surface.setAttribute('data-chat-unfocused', '')
+    }
+
+    host.appendChild(surface)
+    zone.appendChild(host)
+    bodyEl.appendChild(zone)
+
+    return { zone, strip, list, tab, plusBtn, surface, host }
+  }
   const makeCtx = () => {
     const listeners = []
     const timers = new Map()
@@ -9648,9 +9707,9 @@ function newchatChecks() {
         api.CSS.includes(`[${api.GHOST_ATTR}]`) &&
         api.CSS.includes(`[${api.WAIT_ATTR}]`) &&
         api.CSS.includes(`[data-active='true']:not([data-veneer-nc-front])`) &&
-        api.CSS.includes(`.portal-session-row[aria-current='page']`) &&
-        api.CSS.includes(`[data-chat-surface]::before`) &&
-        api.CSS.includes(`[data-chat-surface]::after`) &&
+        api.CSS.includes(`.portal-session-row[data-veneer-nc-row][aria-current='page']`) &&
+        api.CSS.includes(`[data-chat-surface][data-veneer-nc-cover]::before`) &&
+        api.CSS.includes(`[data-chat-surface][data-veneer-nc-cover]::after`) &&
         api.CSS.includes(`[${api.PILL_ATTR}]`) &&
         api.CSS.includes('@keyframes veneer-nc-spin') &&
         api.CSS.includes('@keyframes veneer-nc-veil') &&
@@ -9724,7 +9783,7 @@ function newchatChecks() {
         ui.list.querySelectorAll(`[${api.PILL_ATTR}]`).length === 0
     )
     check(
-      'the ghost copy in every bundled core locale equals core Portal draft placeholder; waiting stays zh/en',
+      'the ghost copy in every bundled core locale equals core Portal draft placeholder; waiting is carried in every locale',
       Object.entries({
         zh: '无标题对话',
         en: 'Untitled chat',
@@ -9737,7 +9796,8 @@ function newchatChecks() {
         es: 'Chat sin título'
       }).every(([locale, copy]) => api.MESSAGES[locale]?.ghost === copy) &&
         api.MESSAGES.zh.waiting === '正在打开新对话…' &&
-        api.MESSAGES.en.waiting === 'Opening new chat…'
+        api.MESSAGES.en.waiting === 'Opening new chat…' &&
+        api.MESSAGES['zh-hant'].waiting === '正在開啟新對話…'
     )
 
     const realTab = new FakeNode('div')
@@ -10036,6 +10096,7 @@ function newchatChecks() {
     const alert = new FakeNode('div')
 
     alert.setAttribute('role', 'alert')
+    alert.setAttribute('data-sonner-toast', '')
     bodyEl.appendChild(alert)
     list[0]?.cb()
     check(
@@ -10382,6 +10443,7 @@ function newchatChecks() {
     const oldAlert = new FakeNode('div')
 
     oldAlert.setAttribute('role', 'alert')
+    oldAlert.setAttribute('data-sonner-toast', '')
     bodyEl.appendChild(oldAlert)
     const h = makeCtx()
 
@@ -10403,6 +10465,7 @@ function newchatChecks() {
     const freshAlert = new FakeNode('div')
 
     freshAlert.setAttribute('role', 'alert')
+    freshAlert.setAttribute('data-sonner-toast', '')
     bodyEl.appendChild(freshAlert)
     list[0]?.cb()
     check(
@@ -10505,9 +10568,9 @@ function newchatChecks() {
     }
 
     const coverRule = waitRules.find(rule => rule.selector.includes('::before')) || null
-    const spinRule = waitRules.find(rule => rule.selector.includes('[data-chat-surface]::after')) || null
-    const canonicalCoverSelector = `:root[data-shell='portal'][${api.WAIT_ATTR}] [data-chat-surface]::before {`
-    const canonicalSpinSelector = `:root[data-shell='portal'][${api.WAIT_ATTR}] [data-chat-surface]::after {`
+    const spinRule = waitRules.find(rule => rule.selector.includes('[data-chat-surface][data-veneer-nc-cover]::after')) || null
+    const canonicalCoverSelector = `:root[data-shell='portal'][${api.WAIT_ATTR}] [data-chat-surface][data-veneer-nc-cover]::before {`
+    const canonicalSpinSelector = `:root[data-shell='portal'][${api.WAIT_ATTR}] [data-chat-surface][data-veneer-nc-cover]::after {`
     const expectedCoverDecls = {
       content: '""',
       position: 'absolute',
@@ -10523,7 +10586,7 @@ function newchatChecks() {
       Boolean(coverRule) &&
         coverRule.selector === canonicalCoverSelector &&
         !coverRule.parseError &&
-        normalizedCss.split('[data-chat-surface]::before').length - 1 === 1 &&
+        normalizedCss.split('[data-chat-surface][data-veneer-nc-cover]::before').length - 1 === 1 &&
         JSON.stringify(Object.keys(coverRule.decls).sort()) === JSON.stringify(expectedCoverKeys) &&
         expectedCoverKeys.every(key => coverRule.decls[key] === expectedCoverDecls[key])
     )
@@ -11060,6 +11123,82 @@ function newchatChecks() {
     check(
       'a route-tile active tab labelled with the placeholder text is not treated as an untitled draft tab: ghost and cover still show',
       Boolean(ui.list.querySelector(`[${api.GHOST_ATTR}]`)) && doc.documentElement.hasAttribute(api.WAIT_ATTR)
+    )
+    h.runTimer(api.LIMIT_MS)
+  }
+
+  // ── split view: cover, inert, ghost and strip wait follow the clicked column ──
+  {
+    const { doc, bodyEl } = makeDoc()
+    const win = { location: { hash: '#/sess-1', pathname: '' } }
+    const { FakeObserver, list } = makeObserverClass()
+    const api = makeModule(doc, FakeObserver, win)
+    const btn = new FakeNode('button')
+
+    btn.className = 'portal-new-session-main'
+    bodyEl.appendChild(btn)
+    const left = makeColumn(bodyEl, { id: 'grp-left', anchor: 'workspace', pane: 'workspace', unfocused: true })
+    const right = makeColumn(bodyEl, { id: 'grp-right', anchor: 'session-tile:s1', pane: 'session-tile:s1' })
+    const h = makeCtx()
+
+    api.plugin.register(h.ctx)
+    h.fire('pointerdown', { target: btn, button: 0 })
+    h.fire('click', eventFor(btn))
+    check(
+      'split view: a sidebar click veils and inerts only the focused column, leaving the other column interactive',
+      right.surface.hasAttribute('data-veneer-nc-cover') &&
+        right.surface.hasAttribute('inert') &&
+        !left.surface.hasAttribute('data-veneer-nc-cover') &&
+        !left.surface.hasAttribute('inert') &&
+        Boolean(right.list.querySelector(`[${api.GHOST_ATTR}]`)) &&
+        right.strip.hasAttribute('data-veneer-nc-strip') &&
+        left.list.querySelector(`[${api.GHOST_ATTR}]`) === null &&
+        !left.strip.hasAttribute('data-veneer-nc-strip')
+    )
+
+    // The other column showing another unseen session is not arrival.
+    left.surface.setAttribute('data-session-anchor', 'session-tile:intruder')
+    list[0]?.cb()
+    check(
+      'split view: the new pane appearing in the other column is not arrival',
+      doc.documentElement.hasAttribute(api.WAIT_ATTR) && btn.hasAttribute(api.PENDING_ATTR)
+    )
+
+    right.surface.setAttribute('data-session-anchor', 'session-tile:new-b')
+    list[0]?.cb()
+    check(
+      'split view: arrival in the click\'s own column lifts the cover and clears its inert',
+      !doc.documentElement.hasAttribute(api.WAIT_ATTR) &&
+        !right.surface.hasAttribute('inert') &&
+        !left.surface.hasAttribute('inert') &&
+        !btn.hasAttribute(api.PENDING_ATTR) &&
+        h.timers.size === 0
+    )
+  }
+
+  // ── split view: the strip "+" targets the column it sits in, even unfocused ──
+  {
+    const { doc, bodyEl } = makeDoc()
+    const win = { location: { hash: '#/sess-1', pathname: '' } }
+    const { FakeObserver } = makeObserverClass()
+    const api = makeModule(doc, FakeObserver, win)
+    const left = makeColumn(bodyEl, { id: 'grp-left', anchor: 'workspace', pane: 'workspace', unfocused: true })
+    const right = makeColumn(bodyEl, { id: 'grp-right', anchor: 'session-tile:s1', pane: 'session-tile:s1' })
+    const h = makeCtx()
+
+    api.plugin.register(h.ctx)
+    h.fire('pointerdown', { target: left.plusBtn, button: 0 })
+    h.fire('click', eventFor(left.plusBtn))
+    check(
+      'split view: the strip "+" veils and inerts its own column and puts the ghost in its own strip only',
+      left.surface.hasAttribute('data-veneer-nc-cover') &&
+        left.surface.hasAttribute('inert') &&
+        Boolean(left.list.querySelector(`[${api.GHOST_ATTR}]`)) &&
+        left.strip.hasAttribute('data-veneer-nc-strip') &&
+        !right.surface.hasAttribute('data-veneer-nc-cover') &&
+        !right.surface.hasAttribute('inert') &&
+        right.list.querySelector(`[${api.GHOST_ATTR}]`) === null &&
+        !right.strip.hasAttribute('data-veneer-nc-strip')
     )
     h.runTimer(api.LIMIT_MS)
   }

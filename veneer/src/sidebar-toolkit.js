@@ -95,7 +95,7 @@
  * `react` and `react/jsx-runtime`.
  */
 
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 import { atom, Button, Checkbox, host, Input, usePluginI18n, useValue } from '@hermes/plugin-sdk'
 
@@ -1606,6 +1606,12 @@ function sweep() {
     }
   }
 
+  for (const key of [...expandedProjects]) {
+    if (!seenProjects.has(key)) {
+      expandedProjects.delete(key)
+    }
+  }
+
   armIdleRecheck()
 }
 
@@ -1678,6 +1684,9 @@ function SettingsPage() {
   const t = (key, ...args) => rawT(`${I18N_NS}.${key}`, ...args)
   const saved = useValue($prefs)
   const [draft, setDraft] = useState(saved)
+  useEffect(() => {
+    setDraft(saved)
+  }, [saved])
   const set = key => event => setDraft(previous => ({ ...previous, [key]: event.target.value }))
   const numberField = (key, label, hint, min, max, step) =>
     jsxs('label', {
@@ -1804,7 +1813,7 @@ export default {
 
     const unsubscribe = $prefs.subscribe(() => sweep())
 
-    const observer = new MutationObserver(records => {
+    const onMutations = records => {
       // touchesSidebar first: a transcript mutation (streaming writes tens a second) is
       // rejected by one ancestor check + a leaf guard, never reaching isForeignRecord's
       // own closest walks and node-array spread. Both tests are pure, so the order is free.
@@ -1824,18 +1833,26 @@ export default {
       }
 
       schedule()
-    })
+    }
 
     // One observer on <body>: the sidebar may mount late or be replaced when
     // the shell switches, so a root swap would have to be re-discovered. The
     // record filter drops every mutation outside `.portal-sidebar`, so the
     // transcript streaming in the main pane never schedules a sweep.
-    observer.observe(document.body, {
+    const sidebarWatch = {
       subtree: true,
       childList: true,
       attributes: true,
       attributeFilter: ['aria-current', 'data-state', 'data-working', 'data-provisional', 'data-open']
-    })
+    }
+    const observer =
+      typeof ctx.observeMutations === 'function'
+        ? { disconnect: ctx.observeMutations(onMutations, sidebarWatch) }
+        : new MutationObserver(onMutations)
+
+    if (typeof observer.observe === 'function') {
+      observer.observe(document.body, sidebarWatch)
+    }
 
     const onClick = event => {
       const origin = event.target instanceof Element ? event.target : null

@@ -25,7 +25,18 @@ logger = logging.getLogger(__name__)
 # calling the module it imported at start-up — until the host restarts. One stat per call;
 # the file is compiled before it is swapped in, so a half-saved buffer keeps working.
 _GITOPS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gitops.py")
-_gitops_mtime = [os.stat(_GITOPS_PATH).st_mtime if os.path.isfile(_GITOPS_PATH) else 0.0]
+
+
+def _gitops_stamp():
+    """``(mtime_ns, size)`` of gitops.py — same grain the dashboard reload uses."""
+    try:
+        st = os.stat(_GITOPS_PATH)
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (0, 0)
+
+
+_gitops_mtime = [_gitops_stamp()]
 # Module state a reload must not throw away: live repo locks, both caches, and the sandbox
 # hook tests and embedders use. They are aliases of gitops_state.py now — shared by every
 # loaded copy of gitops.py — so this restore is a no-op for a current module and keeps a
@@ -36,13 +47,10 @@ _GITOPS_STATE = ("_REPO_LOCKS", "_LOCKS_GUARD", "_TOPLEVEL_CACHE", "_SCAN_CACHE"
 
 def _gitops_hot():
     """``gitops``, re-imported when gitops.py changed on disk."""
-    try:
-        mtime = os.stat(_GITOPS_PATH).st_mtime
-    except OSError:
+    stamp = _gitops_stamp()
+    if stamp == _gitops_mtime[0]:
         return gitops
-    if mtime == _gitops_mtime[0]:
-        return gitops
-    _gitops_mtime[0] = mtime
+    _gitops_mtime[0] = stamp
     try:
         with open(_GITOPS_PATH, encoding="utf-8") as handle:
             compile(handle.read(), _GITOPS_PATH, "exec")
@@ -279,7 +287,8 @@ def register(ctx) -> None:
     def h_repos(args, **_kw):
         core = _gitops_hot()
         roots = args.get("roots") or [cwd()]
-        return core.envelope(core.scan, roots, int(args.get("depth") or 6),
+        depth = 6 if args.get("depth") is None else int(args.get("depth"))
+        return core.envelope(core.scan, roots, depth,
                              bool(args.get("submodules", True)))
 
     def h_status(args, **_kw):
@@ -293,7 +302,8 @@ def register(ctx) -> None:
 
     def h_log(args, **_kw):
         core = _gitops_hot()
-        return core.envelope(core.log, args.get("repo") or ".", int(args.get("limit") or 20), cwd())
+        limit = 20 if args.get("limit") is None else int(args.get("limit"))
+        return core.envelope(core.log, args.get("repo") or ".", limit, cwd())
 
     def h_info(args, **_kw):
         core = _gitops_hot()
@@ -316,7 +326,7 @@ def register(ctx) -> None:
         submodules = bool(args.get("submodules", True))
         if args.get("roots"):
             return _notifying(ctx, "pull", core.pull_many, args["roots"], cwd(), mode,
-                              submodules, int(args.get("depth") or 6))
+                              submodules, 6 if args.get("depth") is None else int(args.get("depth")))
         return _notifying(ctx, "pull", core.pull, args.get("repo") or ".", cwd(), mode, submodules,
                           args.get("remote") or "")
 

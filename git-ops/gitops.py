@@ -40,6 +40,9 @@ GIT_TIMEOUT = {"status": 30, "commit": 120, "push": 300, "pull": 300, "scan": 12
 # left, so the answer always arrives before the client stops listening. Only that door is
 # budgeted: an agent tool call has no HTTP client waiting on it.
 REST_BUDGET = 300.0
+# GET routes share the pane's GET_TIMEOUT (150s). Stay under that so a long scan answers
+# before the client gives up, the same way REST_BUDGET stays under POST_TIMEOUT.
+GET_BUDGET = 140.0
 MAX_SCAN_DEPTH = 8
 SCAN_WORKERS = 16
 PULL_WORKERS = 8
@@ -569,12 +572,42 @@ def _work_tree_root(path: str) -> str:
     return _canon(path)
 
 
+def _has_git_marker(top: str) -> bool:
+    return os.path.isdir(os.path.join(top, ".git")) or os.path.isfile(os.path.join(top, ".git"))
+
+
+def _toplevel_cache_ok(path: str, cached: str) -> bool:
+    """True when ``cached`` is still the work tree that owns ``path``.
+
+    A hit used to check only that the cached root still had a ``.git``. After ``git init``
+    inside a subdirectory, that root is still a repo, so status kept acting on the parent
+    and listed the new work tree as an untracked folder. Walk from ``path`` up to the
+    cached root: a closer ``.git`` means the cache is stale.
+    """
+    if not cached or not _has_git_marker(cached):
+        return False
+    own = _work_tree_root(path)
+    if own:
+        return os.path.normcase(os.path.normpath(own)) == os.path.normcase(os.path.normpath(cached))
+    current = os.path.abspath(path)
+    cached_key = os.path.normcase(os.path.normpath(cached))
+    while True:
+        here = os.path.normcase(os.path.normpath(current))
+        if here == cached_key:
+            return True
+        if _work_tree_root(current):
+            return False
+        parent = os.path.dirname(current)
+        if parent == current:
+            return False
+        current = parent
+
+
 def toplevel(path: str) -> str:
     key = os.path.normcase(os.path.normpath(path))
     with _TOPLEVEL_GUARD:
         cached = _TOPLEVEL_CACHE.get(key)
-    if cached and (os.path.isdir(os.path.join(cached, ".git"))
-                   or os.path.isfile(os.path.join(cached, ".git"))):
+    if cached and _toplevel_cache_ok(path, cached):
         return cached
     # A root needs no process: the probe above answers the one question `rev-parse
     # --show-toplevel` is asked here, and costs one stat instead of one git spawn (~34ms).
@@ -1165,9 +1198,7 @@ def _remote_branch_list(top: str) -> dict:
                 cwd=top, timeout=GIT_TIMEOUT["status"])
     if proc.returncode != 0:
         raise GitOpsError(_failure(proc, "git for-each-ref failed"))
-    remotes = sorted(
-        (r for r in _run(["remote"], cwd=top, timeout=GIT_TIMEOUT["status"]).stdout.split() if r),
-        key=len, reverse=True)
+    remotes = sorted(_remote_names(top), key=len, reverse=True)
     local_listing = _branch_list(top)
     by_upstream = {row["upstream"]: row for row in local_listing["branches"] if row["upstream"]}
     local_names = {row["name"] for row in local_listing["branches"]}
@@ -1239,12 +1270,18 @@ def set_remote(repo: str, remote: str, cwd: str) -> dict:
         branch = state["branch"]
         if branch == "DETACHED":
             raise GitOpsError("detached HEAD: check out a branch before picking its remote")
-        target = f"{name}/{branch}"
+        # Same rule as _push: only the upstream's own remote names the merge branch
+        # (master tracking origin/main picked on origin still tracks origin/main).
+        # Any OTHER remote gets a same-named branch: master tracked onto backup is
+        # backup/master, not backup/main.
+        upstream_remote, merge = _upstream_target(top, branch, state["upstream"])
+        track_branch = (merge or branch) if upstream_remote == name else branch
+        target = f"{name}/{track_branch}"
         found = _run(["rev-parse", "--verify", "--quiet", f"refs/remotes/{target}"],
                      cwd=top, timeout=GIT_TIMEOUT["status"])
         if found.returncode != 0:
-            raise GitOpsError(f"remote {name!r} has no branch {branch!r} to track ({target}); "
-                              f"push it there first: git push -u {name} {branch}")
+            raise GitOpsError(f"remote {name!r} has no branch {track_branch!r} to track ({target}); "
+                              f"push it there first: git push -u {name} {track_branch}")
         proc = _run(["branch", f"--set-upstream-to={target}", branch], cwd=top,
                     timeout=GIT_TIMEOUT["status"])
         if proc.returncode != 0:
@@ -1281,9 +1318,25 @@ def switch_remote_branch(repo: str, remote_branch: str, cwd: str) -> dict:
         local = entry["branch"]
         local_listing = _branch_list(top)
         exists = local in {row["name"] for row in local_listing["branches"]}
-        args = (["switch", "--", local] if exists
-                else ["switch", "-c", local, "--track", name])
-        proc = _run(args, cwd=top, timeout=GIT_TIMEOUT["pull"])
+        if exists:
+            proc = _run(["switch", "--", local], cwd=top, timeout=GIT_TIMEOUT["pull"])
+        elif local.startswith("-"):
+            # `git switch -c` / `git branch` refuse a name that looks like an option.
+            # Plumbing can still create refs/heads/-f; then switch and set upstream.
+            sha = _ok(top, "rev-parse", "--verify", f"refs/remotes/{name}").strip()
+            created_ref = _run(["update-ref", f"refs/heads/{local}", sha], cwd=top,
+                               timeout=GIT_TIMEOUT["status"])
+            if created_ref.returncode != 0:
+                raise GitOpsError(_failure(created_ref, f"git update-ref refs/heads/{local} failed"))
+            proc = _run(["switch", "--", local], cwd=top, timeout=GIT_TIMEOUT["pull"])
+            if proc.returncode == 0:
+                track = _run(["branch", f"--set-upstream-to={name}"], cwd=top,
+                             timeout=GIT_TIMEOUT["status"])
+                if track.returncode != 0:
+                    raise GitOpsError(_failure(track, f"git branch --set-upstream-to {name} failed"))
+        else:
+            proc = _run(["switch", "-c", local, "--track", "--", name],
+                        cwd=top, timeout=GIT_TIMEOUT["pull"])
         if proc.returncode != 0:
             raise GitOpsError(_failure(proc, f"git switch {name} failed"))
         after = _porcelain(top, untracked=False)
@@ -1449,6 +1502,12 @@ def _known_covers(index: tuple[list[str], set[str]], path: str) -> bool:
     return at < len(values) and values[at].startswith(base + "/")
 
 
+def _add_paths(top: str, paths: list[str]) -> None:
+    """``git add -- <paths>`` in the same batches restore uses, for the Windows command-line cap."""
+    for start in range(0, len(paths), RESTORE_BATCH):
+        _ok(top, "add", "--", *paths[start:start + RESTORE_BATCH])
+
+
 def _restore(top: str, args: list[str], paths: list[str], strict: bool = False) -> None:
     """Run ``git restore <args> -- <paths>`` in bounded batches.
 
@@ -1485,7 +1544,11 @@ def _stage_gaps(top: str, paths: list[str], files: list[dict]) -> tuple[list[str
         return [], set()
     # `ls-files` matches a path and everything under it, so it answers both "an unstaged
     # deletion" (the blob is still indexed) and "a deleted directory" (its files are).
-    indexed = {p for p in _run(["ls-files", "-z", "--", *missing], cwd=top).stdout.split("\0") if p}
+    indexed: set[str] = set()
+    for start in range(0, len(missing), RESTORE_BATCH):
+        indexed.update(p for p in _run(
+            ["ls-files", "-z", "--", *missing[start:start + RESTORE_BATCH]],
+            cwd=top).stdout.split("\0") if p)
     indexed_index = _known_index(indexed)
     gone = {p for p in missing if _known_covers(indexed_index, p)}
     known = {p for entry in files for p in (entry["path"], entry.get("from", "")) if p}
@@ -1585,7 +1648,7 @@ def _stage(top: str, paths: list[str], files: Optional[list[dict]] = None) -> li
     addable = _addable(paths, missing, gone)
     if addable:
         try:
-            _ok(top, "add", "--", *addable)
+            _add_paths(top, addable)
         except GitOpsError as err:
             _rollback_failed_add(top, files)
             refusal = _add_refusal(top, addable, err)
@@ -1666,9 +1729,11 @@ def _preflight(top: str, paths: list[str], files: list[dict]) -> None:
     addable = _addable(paths, missing, gone)
     if not addable:
         return
-    proc = _run(["add", "--dry-run", "--", *addable], cwd=top, timeout=GIT_TIMEOUT["commit"])
-    if proc.returncode != 0:
-        raise _add_refusal(top, addable, GitOpsError(_failure(proc, "git add failed")))
+    for start in range(0, len(addable), RESTORE_BATCH):
+        proc = _run(["add", "--dry-run", "--", *addable[start:start + RESTORE_BATCH]],
+                    cwd=top, timeout=GIT_TIMEOUT["commit"])
+        if proc.returncode != 0:
+            raise _add_refusal(top, addable, GitOpsError(_failure(proc, "git add failed")))
 
 
 def _gitlink_header(paths: list[str]) -> str:
@@ -2022,12 +2087,18 @@ def is_tracked(top: str, path: str) -> bool:
 
 
 def _unquote_git_path(raw: str) -> str:
-    """Decode a path from unified-diff headers (git C-style quoting when needed)."""
+    """Decode a path from unified-diff headers (git C-style quoting when needed).
+
+    Git quotes non-ASCII bytes as octal (`\\346\\226\\207`). ``unicode_escape`` turns those
+    into Latin-1 code points, so the bytes have to be recovered before UTF-8 decoding —
+    otherwise ``文件.txt`` becomes mojibake and ``_names_from_diff`` never falls back.
+    """
     text = raw.strip()
     if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
         inner = text[1:-1]
         try:
-            return bytes(inner, "utf-8").decode("unicode_escape")
+            decoded = bytes(inner, "utf-8").decode("unicode_escape")
+            return decoded.encode("latin-1").decode("utf-8")
         except Exception:  # noqa: BLE001 - keep the raw token if it is not a C string
             return inner
     return text
@@ -2218,7 +2289,34 @@ def _config_entries(top: str) -> dict[str, str]:
 
 def _remote_names(top: str) -> list[str]:
     """The configured remote names (git's own list, one call)."""
-    return [r for r in _run(["remote"], cwd=top, timeout=20).stdout.split() if r]
+    return [r for r in _run(["remote"], cwd=top, timeout=20).stdout.splitlines() if r.strip()]
+
+
+def _looks_like_remote_url(remote: str) -> bool:
+    """True when ``remote`` is a URL or filesystem path, not a configured remote name."""
+    text = (remote or "").strip()
+    if not text:
+        return False
+    if "://" in text or text.startswith("git@") or text.startswith("\\\\"):
+        return True
+    return os.path.isabs(text)
+
+
+def _remote_from_upstream(top: str, upstream: str, branch: str = "") -> str:
+    """The remote an upstream ref belongs to.
+
+    ``branch.<name>.remote`` is authoritative. Otherwise the configured remote names are
+    matched longest-first, so ``foo/bar/main`` resolves to ``foo/bar`` rather than ``foo``.
+    """
+    if branch:
+        configured = _config_entries(top).get(f"branch.{branch}.remote", "")
+        if configured:
+            return configured
+    names = sorted(_remote_names(top), key=len, reverse=True)
+    for name in names:
+        if upstream == name or upstream.startswith(name + "/"):
+            return name
+    return upstream.split("/", 1)[0] if upstream else ""
 
 
 def _head_branch(top: str) -> str:
@@ -2334,7 +2432,11 @@ def _push_submodules(top: str, remote: str = "") -> list[dict]:
         try:
             # The same `git remote` answer decides both the skip and the explicit-name match.
             use = remote if (remote and remote in names) else ""
-            pushed = _push(sub, use)
+            # Hold the submodule's own lock: a concurrent commit in that work tree would
+            # otherwise race this push on index.lock. Parent is already locked; children
+            # never take the parent lock, so the order cannot deadlock.
+            with _repo_lock(toplevel(sub)):
+                pushed = _push(sub, use)
         except GitOpsError as err:
             out.append({**entry, "error": str(err)})
             continue
@@ -2354,7 +2456,7 @@ def _upstream_target(top: str, branch: str, upstream: str) -> tuple[str, str]:
     if not upstream:
         return "", branch
     seen = _config_entries(top)
-    remote = seen.get(f"branch.{branch}.remote", "") or upstream.split("/", 1)[0]
+    remote = seen.get(f"branch.{branch}.remote", "") or _remote_from_upstream(top, upstream)
     merge = seen.get(f"branch.{branch}.merge", "")
     if merge.startswith("refs/heads/"):
         merge = merge[len("refs/heads/"):]
@@ -2402,10 +2504,23 @@ def _push(top: str, remote: str = "") -> dict:
     # differ from the local name). An URL-shaped remote has no refs/remotes entry; @{u} is a
     # fallback only when that destination IS the upstream — with pushRemote/pushDefault
     # contradicting the upstream it points at another remote and proved nothing.
-    pushed = _run(["rev-parse", "--verify", "--quiet", f"refs/remotes/{remote}/{dest}"],
-                  cwd=top).stdout.strip()
+    pushed = ""
+    if not _looks_like_remote_url(remote):
+        pushed = _run(["rev-parse", "--verify", "--quiet", f"refs/remotes/{remote}/{dest}"],
+                      cwd=top).stdout.strip()
     if not pushed and state["upstream"] and upstream_remote == remote and dest == upstream_branch:
         pushed = _run(["rev-parse", "@{u}"], cwd=top).stdout.strip()
+    if not pushed:
+        # A URL-valued pushRemote never updates refs/remotes/<name>/…; ask the remote itself.
+        listed = _run(["ls-remote", "--heads", "--", remote, dest],
+                      cwd=top, timeout=GIT_TIMEOUT["push"])
+        if listed.returncode == 0:
+            for line in listed.stdout.splitlines():
+                sha, _, ref = line.partition("\t")
+                if sha.strip() and (not ref.strip()
+                                    or ref.strip() in (f"refs/heads/{dest}", dest)):
+                    pushed = sha.strip()
+                    break
     verified = bool(head) and head == pushed
     # How many local commits are NOT on the pushed destination: measured against that ref,
     # not against @{u}, which is another branch when the destination is not the upstream.
@@ -2516,8 +2631,10 @@ def _fetch(top: str, remote: Optional[str]) -> str:
                         "git fetch --tags failed")
             return f"tags were not updated: {line}"
         failure = retry
-    if remote:
-        # Widening is for a bad remote guess; it keeps no --tags so a tag can never sink it.
+    if remote and remote not in _remote_names(top) and not _looks_like_remote_url(remote):
+        # Widening is only for a bad remote guess. A configured remote that failed (auth,
+        # network, a sibling remote that is down) must not be retried as fetch --all: that
+        # doubles the wait, and one dead remote then sinks a pull whose real remote landed.
         wide = _run(["fetch", "--prune", "--all"], cwd=top, timeout=GIT_TIMEOUT["pull"])
         if wide.returncode == 0:
             return ""
@@ -2567,8 +2684,13 @@ def _pull(top: str, mode: str, submodules: bool, remote: str = "") -> dict:
     if not remote and not state["upstream"]:
         raise GitOpsError("no upstream for this branch; set one with 'git branch -u <remote>/<branch>'")
     branch = state["branch"]
-    base = f"{remote}/{branch}" if remote else "@{u}"
-    fetch_remote = remote or state["upstream"].split("/", 1)[0]
+    upstream_remote, merge_branch = _upstream_target(top, branch, state["upstream"])
+    # Same rule as _push: only the upstream's own remote names the merge branch; any
+    # OTHER remote gets a same-named branch (master tracking origin/main pulled from
+    # backup is backup/master, not backup/main). Without an explicit remote base is @{u}.
+    pull_branch = (merge_branch or branch) if (remote and upstream_remote == remote) else branch
+    base = f"{remote}/{pull_branch}" if remote else "@{u}"
+    fetch_remote = remote or _remote_from_upstream(top, state["upstream"], branch)
     warning = _fetch(top, fetch_remote)
     counts = _porcelain(top, untracked=False)  # ahead/behind/oid only: skip the untracked walk
     # An explicit remote that is not this branch's upstream: every ahead/behind quoted below
@@ -2576,7 +2698,7 @@ def _pull(top: str, mode: str, submodules: bool, remote: str = "") -> dict:
     # moved, and the upstream config stays untouched.
     explicit_base = bool(remote) and counts["upstream"] != base
     if explicit_base:
-        ahead, behind = _remote_counts(top, remote, branch)
+        ahead, behind = _remote_counts(top, remote, pull_branch)
     else:
         if counts["behind"] is None:
             # A fresh fetch left no branch.ab: @{u} is gone, i.e. the remote branch was deleted.
@@ -2612,7 +2734,7 @@ def _pull(top: str, mode: str, submodules: bool, remote: str = "") -> dict:
     if explicit_base:
         # Same base as the counts reported above: pulling an explicit remote must not
         # answer ahead/behind against the branch's (untouched) upstream.
-        ahead_after, behind_after = _remote_counts(top, remote, branch)
+        ahead_after, behind_after = _remote_counts(top, remote, pull_branch)
     else:
         ahead_after, behind_after = final["ahead"] or 0, final["behind"] or 0
     result = {"path": top, "branch": branch, "pulled": behind, "old": old, "new": new,

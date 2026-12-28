@@ -35,7 +35,7 @@ import {
  *   fade    — transcript fades in when switching chats (chat-switch-fade)
  *   newchat — instant feedback for the sidebar New chat click (newchat)
  *   tabs    — close-other-chat-tabs button at the end of the tab strip (tabs)
- *   commands — configurable quick commands in the composer "+" menu (quick-commands)
+ *   commands — configurable quick commands beside the composer "+" (quick-commands)
  *
  * Each module keeps its own lexical scope (a factory function) and its own
  * teardown. One Settings page (Settings ▸ Plugins ▸ Veneer) carries the seven
@@ -154,7 +154,7 @@ const VENEER_MESSAGES = {
       },
       commands: {
         label: 'Quick commands (bolt button beside composer +)',
-        hint: 'Adds a bolt button right of the composer + that opens a panel of the configured commands; picking one drops its /name chip into the input, and the prompt replaces it on send. Edit label / command name / colour / prompt below.'
+        hint: 'Adds a bolt button right of the composer + that opens a panel of the configured commands; picking one drops a chip showing its own name into the input, and the prompt replaces it on send. Edit label / colour / prompt / bound skill below.'
       }
     },
     enable: 'Enable this feature',
@@ -256,7 +256,11 @@ function VeneerSettingsPage({ modules }) {
                     children: [
                       jsx(Checkbox, {
                         checked: Boolean(draft[ns]),
-                        onCheckedChange: value => setDraft(previous => ({ ...previous, [ns]: value === true }))
+                        onCheckedChange: value => {
+                          const next = { ...draft, [ns]: value === true }
+                          setDraft(next)
+                          saveSwitches(next)
+                        }
                       }),
                       jsx('span', { className: 'text-xs font-medium', children: t('enable') })
                     ]
@@ -320,7 +324,84 @@ function readLegacyPrefs(pluginId, key) {
   }
 }
 
-function createModuleScope(ctx, ns, legacyId, offs) {
+function createMutationHub() {
+  const subscribers = new Set()
+  let observer = null
+
+  const dispatch = records => {
+    for (const sub of [...subscribers]) {
+      try {
+        sub.callback(records)
+      } catch (error) {
+        console.warn('[veneer] mutation listener', error instanceof Error ? error.message : error)
+      }
+    }
+  }
+
+  const observe = () => {
+    if (typeof MutationObserver !== 'function' || typeof document === 'undefined') {
+      return
+    }
+
+    if (!observer) {
+      observer = new MutationObserver(dispatch)
+    } else {
+      observer.disconnect()
+    }
+
+    if (!subscribers.size) {
+      return
+    }
+
+    const wantsChildList = [...subscribers].some(sub => sub.options.childList !== false)
+    const wantsAttributes = [...subscribers].some(sub => sub.options.attributes)
+    const filters = new Set()
+    let filterAll = false
+
+    for (const sub of subscribers) {
+      if (!sub.options.attributes) {
+        continue
+      }
+
+      if (!Array.isArray(sub.options.attributeFilter)) {
+        filterAll = true
+        break
+      }
+
+      for (const name of sub.options.attributeFilter) {
+        filters.add(name)
+      }
+    }
+
+    const options = { subtree: true, childList: wantsChildList, attributes: wantsAttributes }
+
+    if (wantsAttributes && !filterAll) {
+      options.attributeFilter = [...filters]
+    }
+
+    observer.observe(document.documentElement || document.body, options)
+  }
+
+  return {
+    subscribe(callback, options) {
+      const sub = { callback, options: options && typeof options === 'object' ? options : { childList: true, subtree: true } }
+      subscribers.add(sub)
+      observe()
+
+      return () => {
+        subscribers.delete(sub)
+        observe()
+      }
+    },
+    dispose() {
+      subscribers.clear()
+      observer?.disconnect()
+      observer = null
+    }
+  }
+}
+
+function createModuleScope(ctx, ns, legacyId, offs, mutations) {
   // Every cleanup is tracked so disabling one module disposes exactly its own resources.
   // The returned canceller un-registers itself too, and a one-shot timer drops its cleanup
   // the moment it fires: streaming arms ~6 timers a second (1s tick + 200ms repaints), and
@@ -427,6 +508,10 @@ function createModuleScope(ctx, ns, legacyId, offs) {
         return (element, type, listener, options) => remember(target.addEventListener(element, type, listener, options))
       }
 
+      if (prop === 'observeMutations' && mutations) {
+        return (callback, options) => remember(mutations.subscribe(callback, options))
+      }
+
       const value = Reflect.get(target, prop, target)
 
       return typeof value === 'function' ? value.bind(target) : value
@@ -486,6 +571,7 @@ export default {
       })
     }
 
+    const mutations = createMutationHub()
     const active = new Map()
 
     const stopModule = ns => {
@@ -516,7 +602,7 @@ export default {
       }
 
       const offs = []
-      const scope = createModuleScope(ctx, ns, LEGACY_PLUGIN[ns], offs)
+      const scope = createModuleScope(ctx, ns, LEGACY_PLUGIN[ns], offs, mutations)
 
       try {
         modules[ns].register(scope)
@@ -555,6 +641,8 @@ export default {
         for (const ns of [...active.keys()]) {
           stopModule(ns)
         }
+
+        mutations.dispose()
       })
     }
   }
@@ -1170,6 +1258,9 @@ function SettingsPage() {
   const t = (key, ...args) => rawT(`${I18N_NS}.${key}`, ...args)
   const saved = useValue($prefs)
   const [draft, setDraft] = useState(saved)
+  useEffect(() => {
+    setDraft(saved)
+  }, [saved])
   const set = key => event => setDraft(previous => ({ ...previous, [key]: event.target.value }))
   const swatch = color => {
     const valid = normalizeColor(color)
@@ -1289,6 +1380,29 @@ function SettingsPage() {
   })
 }
 
+function bindObserver(ctx, callback, target, options) {
+  if (ctx && typeof ctx.observeMutations === 'function') {
+    const off = ctx.observeMutations(callback, options)
+
+    return {
+      disconnect() {
+        if (typeof off === 'function') {
+          off()
+        }
+      }
+    }
+  }
+
+  if (typeof MutationObserver !== 'function') {
+    return null
+  }
+
+  const observer = new MutationObserver(callback)
+  observer.observe(target, options)
+
+  return observer
+}
+
 return {
   id: ID,
   name: 'Bubble layout',
@@ -1365,6 +1479,10 @@ return {
       observing = false
       observer?.disconnect()
 
+      if (!observer || typeof observer.observe !== 'function') {
+        observer = null
+      }
+
       for (const el of document.querySelectorAll(`[${NEWEST_ATTR}]`)) {
         el.removeAttribute(NEWEST_ATTR)
       }
@@ -1373,46 +1491,60 @@ return {
     }
 
     const startStamping = () => {
-      if (observing || typeof MutationObserver !== 'function') {
+      if (observing) {
         return
       }
 
       if (!observer) {
-        observer = new MutationObserver(records => {
-          const { touched, added } = groupBatchEffect(records)
+        observer = bindObserver(
+          ctx,
+          records => {
+            const { touched, added } = groupBatchEffect(records)
 
-          if (!touched) {
-            return
-          }
-
-          for (const root of contentRootsOf(records)) {
-            const previous = stamped.get(root) || null
-
-            if (added) {
-              const candidate = addedNewestIn(root, records)
-
-              // An added group answers the newest directly (no full-transcript
-              // scan); a swapped/new root falls back to one scan of that root.
-              restamp(root, true, candidate || undefined)
-              continue
+            if (!touched) {
+              return
             }
 
-            // Removal-only: never query removed subtrees. Keep the tracked
-            // newest while it is still inside the root; else scan the live root.
-            if (previous && isElementIn(previous, root)) {
-              restamp(root, false, previous)
-            } else {
-              restamp(root, false)
+            for (const root of contentRootsOf(records)) {
+              const previous = stamped.get(root) || null
+
+              if (added) {
+                const candidate = addedNewestIn(root, records)
+
+                // An added group answers the newest directly (no full-transcript
+                // scan); a swapped/new root falls back to one scan of that root.
+                restamp(root, true, candidate || undefined)
+                continue
+              }
+
+              // Removal-only: never query removed subtrees. Keep the tracked
+              // newest while it is still inside the root; else scan the live root.
+              if (previous && isElementIn(previous, root)) {
+                restamp(root, false, previous)
+              } else {
+                restamp(root, false)
+              }
             }
-          }
-        })
+          },
+          document.documentElement || document.body,
+          { childList: true, subtree: true }
+        )
+      } else if (typeof observer.observe === 'function') {
+        observer.observe(document.documentElement || document.body, { childList: true, subtree: true })
       }
 
-      observer.observe(document.documentElement || document.body, { childList: true, subtree: true })
+      if (!observer) {
+        return
+      }
+
       observing = true
 
+      // Track the current newest group without stamping it: a stamp on an
+      // already-mounted bubble would replay the entry animation on plugin
+      // load or when the duration is turned back on. Only a later added
+      // group is stamped (and animated).
       for (const root of document.querySelectorAll(CONTENT_SLOT)) {
-        restamp(root, true)
+        restamp(root, false)
       }
     }
 
@@ -1427,7 +1559,8 @@ return {
     // The subscription fires IMMEDIATELY (nanostores), so it writes the first
     // paint too and every save lands in the live stylesheet without a reload.
     // enterMs = 0 means no entry animation rules: the observer and stamping
-    // stop (and existing stamps clear); re-enabling re-snaps them.
+    // stop (and existing stamps clear); re-enabling tracks the newest group
+    // again without replaying the animation on the already-visible bubble.
     const unsubscribe = $prefs.subscribe(() => {
       style.textContent = buildCss(prefs())
       syncStamping(prefs())
@@ -1486,8 +1619,8 @@ function createBubbleProcessModule() {
  *
  * Data: host.state atoms + gateway events, same latch (the
  * gateway's `busy` drops between two tool calls; the turn is held by its own
- * live signals and closed after `settleMs` of silence). Only the FOCUSED chat
- * narrates.
+ * live signals and closed after `settleMs` of silence). The focused chat
+ * narrates from gateway events; other visible panes get a DOM-derived line.
  *
  * Cost: one deadline timer per close window while a turn is open, one 1s tick
  * while the line is mounted, and a debounced repaint on transcript mutations.
@@ -2002,6 +2135,9 @@ function SettingsPage() {
   const t = (key, ...args) => rawT(`${I18N_NS}.${key}`, ...args)
   const settings = useValue($prefs)
   const [draft, setDraft] = useState(settings)
+  useEffect(() => {
+    setDraft(settings)
+  }, [settings])
   const set = key => event => setDraft(previous => ({ ...previous, [key]: event.target.value }))
   const toggle = key => event => setDraft(previous => ({ ...previous, [key]: event.target.checked }))
   const checkbox = (key, text) =>
@@ -2250,13 +2386,36 @@ return {
       return { surfaces, threads }
     }
 
+    const readFocusAtom = name => {
+      const atom = host.state && host.state[name]
+
+      return atom && typeof atom.get === 'function' ? atom.get() : null
+    }
+
+    let lastFocused = readFocusAtom('focusedSessionId')
+    let lastSettledStored = readFocusAtom('focusedStoredSessionId')
+
+    /** Stored id used to pick the focused surface. Core moves
+     *  focusedStoredSessionId before focusedSessionId while a resume is in
+     *  flight; until the runtime catches up, keep painting the last settled
+     *  chat so the status line does not jump onto the newly selected tile. */
+    const settledStoredId = () => {
+      const runtime = readFocusAtom('focusedSessionId')
+
+      if (runtime === lastFocused) {
+        return lastSettledStored
+      }
+
+      return readFocusAtom('focusedStoredSessionId') ?? lastSettledStored
+    }
+
     /** The focused chat surface chosen from layout attributes only (no getClientRects). */
     const focusedSurface = surfaces => {
       if (typeof document === 'undefined') {
         return null
       }
 
-      const stored = host.state.focusedStoredSessionId?.get?.() ?? null
+      const stored = settledStoredId()
       const tileAnchor = stored ? `session-tile:${stored}` : null
       const list = surfaces || [...document.querySelectorAll('[data-chat-surface]')]
 
@@ -2905,6 +3064,8 @@ return {
         if (target) {
           ensureLine(target.anchor)
           paintText()
+        } else if (line) {
+          resetLine()
         }
       } else if (line) {
         resetLine()
@@ -2972,49 +3133,57 @@ return {
     // same frame, before paint — so React re-rendering the bubble never leaves
     // a visible gap. It runs even when the focused chat is idle: another pane
     // may be running.
+    const onMutations = records => {
+      if (disposed) {
+        return
+      }
+
+      if (records.every(record => isOwnLineTarget(record.target))) {
+        return
+      }
+
+      // A removed ancestor (a route unmounting mid-turn) takes the line's
+      // parent with it: the record target sits outside any chat selector,
+      // so the chat-mutation filter below would drop the batch and skip
+      // the promised same-microtask repair. The detached check is pure
+      // isConnected/parentNode reads — no selector queries — so it runs
+      // first and unrelated panels still pay nothing.
+      if (anyLineDetached()) {
+        paint()
+
+        return
+      }
+
+      if (!isChatMutationBatch(records)) {
+        return
+      }
+
+      const activeWatch =
+        $turn.get() || paneStates.size > 0 || Boolean(line && line.el && line.el.parentNode)
+
+      if (activeWatch && addsAnchor(records)) {
+        paint()
+
+        return
+      }
+
+      if (structuresChanged(records)) {
+        scheduleRepaint()
+      }
+    }
+
     const observer =
-      typeof document !== 'undefined' && typeof MutationObserver !== 'undefined'
-        ? new MutationObserver(records => {
-            if (disposed) {
-              return
-            }
+      typeof document === 'undefined'
+        ? null
+        : typeof ctx.observeMutations === 'function'
+          ? { disconnect: ctx.observeMutations(onMutations, { childList: true, subtree: true }) }
+          : typeof MutationObserver !== 'undefined'
+            ? new MutationObserver(onMutations)
+            : null
 
-            if (records.every(record => isOwnLineTarget(record.target))) {
-              return
-            }
-
-            // A removed ancestor (a route unmounting mid-turn) takes the line's
-            // parent with it: the record target sits outside any chat selector,
-            // so the chat-mutation filter below would drop the batch and skip
-            // the promised same-microtask repair. The detached check is pure
-            // isConnected/parentNode reads — no selector queries — so it runs
-            // first and unrelated panels still pay nothing.
-            if (anyLineDetached()) {
-              paint()
-
-              return
-            }
-
-            if (!isChatMutationBatch(records)) {
-              return
-            }
-
-            const activeWatch =
-              $turn.get() || paneStates.size > 0 || Boolean(line && line.el && line.el.parentNode)
-
-            if (activeWatch && addsAnchor(records)) {
-              paint()
-
-              return
-            }
-
-            if (structuresChanged(records)) {
-              scheduleRepaint()
-            }
-          })
-        : null
-
-    observer?.observe(document.body, { childList: true, subtree: true })
+    if (observer && typeof observer.observe === 'function') {
+      observer.observe(document.body, { childList: true, subtree: true })
+    }
 
     if (typeof document !== 'undefined') {
       document.addEventListener('click', blockWorkFoldToggle, true)
@@ -3031,7 +3200,10 @@ return {
     const isMine = event => {
       const eventSession = event?.session_id
       const focused = host.state.focusedSessionId.get()
-      return !focused || !eventSession || focused === eventSession
+      // Unscoped frames follow the focused chat (core's pin). A scoped frame
+      // is ours only when a focused runtime exists and matches: with no
+      // focused session, background chats must not drive the status line.
+      return !eventSession || Boolean(focused && focused === eventSession)
     }
 
     /** In-flight tool counts per session (not focus-scoped: the count follows the call). */
@@ -3190,13 +3362,13 @@ return {
     }
 
     let wasFocusedBusy = focusedBusy()
-    let lastFocused = host.state.focusedSessionId.get()
 
     const syncBusy = () => {
       const focused = host.state.focusedSessionId.get()
 
       if (focused !== lastFocused) {
         lastFocused = focused
+        lastSettledStored = readFocusAtom('focusedStoredSessionId')
         setActivity('')
 
         // The line lives in ONE chat's transcript: a focus switch must not carry
@@ -3400,8 +3572,11 @@ return {
       host.state.busy,
       host.state.busyBySession,
       host.state.focusedSessionId,
+      host.state.focusedStoredSessionId,
       host.state.awaitingResponse
-    ].map(state => state.subscribe(syncBusy))
+    ]
+      .filter(state => state && typeof state.subscribe === 'function')
+      .map(state => state.subscribe(syncBusy))
 
     if (typeof ctx.onDispose === 'function') {
       ctx.onDispose(() => {
@@ -5056,6 +5231,12 @@ function sweep() {
     }
   }
 
+  for (const key of [...expandedProjects]) {
+    if (!seenProjects.has(key)) {
+      expandedProjects.delete(key)
+    }
+  }
+
   armIdleRecheck()
 }
 
@@ -5128,6 +5309,9 @@ function SettingsPage() {
   const t = (key, ...args) => rawT(`${I18N_NS}.${key}`, ...args)
   const saved = useValue($prefs)
   const [draft, setDraft] = useState(saved)
+  useEffect(() => {
+    setDraft(saved)
+  }, [saved])
   const set = key => event => setDraft(previous => ({ ...previous, [key]: event.target.value }))
   const numberField = (key, label, hint, min, max, step) =>
     jsxs('label', {
@@ -5254,7 +5438,7 @@ return {
 
     const unsubscribe = $prefs.subscribe(() => sweep())
 
-    const observer = new MutationObserver(records => {
+    const onMutations = records => {
       // touchesSidebar first: a transcript mutation (streaming writes tens a second) is
       // rejected by one ancestor check + a leaf guard, never reaching isForeignRecord's
       // own closest walks and node-array spread. Both tests are pure, so the order is free.
@@ -5274,18 +5458,26 @@ return {
       }
 
       schedule()
-    })
+    }
 
     // One observer on <body>: the sidebar may mount late or be replaced when
     // the shell switches, so a root swap would have to be re-discovered. The
     // record filter drops every mutation outside `.portal-sidebar`, so the
     // transcript streaming in the main pane never schedules a sweep.
-    observer.observe(document.body, {
+    const sidebarWatch = {
       subtree: true,
       childList: true,
       attributes: true,
       attributeFilter: ['aria-current', 'data-state', 'data-working', 'data-provisional', 'data-open']
-    })
+    }
+    const observer =
+      typeof ctx.observeMutations === 'function'
+        ? { disconnect: ctx.observeMutations(onMutations, sidebarWatch) }
+        : new MutationObserver(onMutations)
+
+    if (typeof observer.observe === 'function') {
+      observer.observe(document.body, sidebarWatch)
+    }
 
     const onClick = event => {
       const origin = event.target instanceof Element ? event.target : null
@@ -5853,6 +6045,9 @@ function SettingsPage() {
   const t = (key, ...args) => rawT(`${I18N_NS}.${key}`, ...args)
   const saved = useValue($prefs)
   const [draft, setDraft] = useState(saved)
+  useEffect(() => {
+    setDraft(saved)
+  }, [saved])
   const set = key => event => setDraft(previous => ({ ...previous, [key]: event.target.value }))
 
   const numberField = (key, label, hint, min, max) =>
@@ -6044,9 +6239,9 @@ return {
 
       started = true
 
-      if (typeof MutationObserver === 'function' && canQuery) {
+      if (canQuery) {
         if (!observer) {
-          observer = new MutationObserver(records => {
+          const onMutations = records => {
             for (const record of records) {
               if (record.attributeName !== 'data-session-switching') {
                 continue
@@ -6058,14 +6253,26 @@ return {
                 watchRoute()
               }
             }
+          }
+          const fadeWatch = {
+            subtree: true,
+            attributes: true,
+            attributeFilter: ['data-session-switching']
+          }
+
+          if (typeof ctx.observeMutations === 'function') {
+            observer = { disconnect: ctx.observeMutations(onMutations, fadeWatch) }
+          } else if (typeof MutationObserver === 'function') {
+            observer = new MutationObserver(onMutations)
+            observer.observe(document.documentElement || document.body, fadeWatch)
+          }
+        } else if (typeof observer.observe === 'function') {
+          observer.observe(document.documentElement || document.body, {
+            subtree: true,
+            attributes: true,
+            attributeFilter: ['data-session-switching']
           })
         }
-
-        observer.observe(document.documentElement || document.body, {
-          subtree: true,
-          attributes: true,
-          attributeFilter: ['data-session-switching']
-        })
       }
 
       watching = true
@@ -6082,6 +6289,11 @@ return {
     const stopWatching = () => {
       watching = false
       observer?.disconnect()
+
+      // A native observer can be observed again; a hub handle cannot, so drop it.
+      if (!observer || typeof observer.observe !== 'function') {
+        observer = null
+      }
 
       if (frame && canFrame) {
         cancelAnimationFrame(frame)
@@ -6150,12 +6362,17 @@ function createNewChatModule() {
  *  - pointerdown on a New-chat entry (sidebar row, a project row's "+", an
  *    empty project's New chat row, an agent card's "+", the tab-strip "+")
  *    shows a spinner on it (data-veneer-nc-pending);
- *  - the click immediately covers the current chat with an opaque
- *    surface-coloured veil and a centred spinner (the old transcript is NOT
- *    shown), places a ghost tab (spinner + the draft placeholder name) at the
- *    end of the chat strip, and puts a small "Opening new chat…" pill at the
- *    top centre of the window — the click reads as an instant switch onto a
- *    loading new chat, even while `session.create` is still in flight;
+ *  - the click immediately covers the chat column it came from (a second
+ *    visible column stays interactive) with an opaque surface-coloured veil and
+ *    a centred spinner (the old transcript is NOT shown), places a ghost tab
+ *    (spinner + the draft placeholder name) at the end of that column's chat
+ *    strip, and puts a small "Opening new chat…" pill at the top centre of the
+ *    window — the click reads as an instant switch onto a loading new chat,
+ *    even while `session.create` is still in flight;
+ *  - the column is the strip "+"'s own tree group, or the focused chat
+ *    surface's column for a sidebar entry (core leaves `data-chat-unfocused`
+ *    off the focused/hovered column): cover, inert, ghost tab and strip wait
+ *    never touch the other column in a split view;
  *  - the selected conversation moves at the same moment: while waiting, the
  *    previously active tab and the sidebar's current row lose their selected
  *    look, and the ghost (then the silently adopted real tab) wears the
@@ -6219,8 +6436,14 @@ const GHOST_ATTR = 'data-veneer-nc-ghost'
 const FRONT_ATTR = 'data-veneer-nc-front'
 const SPIN_ATTR = 'data-veneer-nc-spin'
 const LABEL_ATTR = 'data-veneer-nc-label'
-/** Set on the document root while waiting: veils every chat surface. */
+/** Set on the document root while waiting: veils the originating chat surface. */
 const WAIT_ATTR = 'data-veneer-nc-waiting'
+/** Stamped on the chat surface being covered, so a second visible pane stays live. */
+const COVER_ATTR = 'data-veneer-nc-cover'
+/** Stamped on the tab strip that owns the pending new chat. */
+const STRIP_WAIT_ATTR = 'data-veneer-nc-strip'
+/** Stamped on the sidebar row that was current at the click. */
+const ROW_WAIT_ATTR = 'data-veneer-nc-row'
 /** The floating "Opening new chat…" pill, appended to <body>. */
 const PILL_ATTR = 'data-veneer-nc-pill'
 const STRIP_SEL = '[data-zone-tabstrip]'
@@ -6232,6 +6455,7 @@ const LABEL_SEL = '[data-slot="pane-tab-label"]'
 const WORKSPACE_TAB_SEL = '[data-tree-tab="workspace"]'
 const HIDDEN_PANE_SEL = '[data-pane-hidden]'
 const ANCHOR_ATTR = 'data-session-anchor'
+const UNFOCUSED_ATTR = 'data-chat-unfocused'
 const SWITCHING_ATTR = 'data-session-switching'
 const SESSION_PREFIX = 'session-tile:'
 const PREVIEW_PREFIX = 'preview-tile:'
@@ -6285,7 +6509,7 @@ const CSS = [
   /* Core leaves data-active / aria-current on the chat being left until it
      fronts the new pane. While waiting, paint those as idle and let the ghost
      or the silently adopted tab wear the selected fill. */
-  `:root[data-shell='portal'][${WAIT_ATTR}] [data-zone-tabstrip] [role='tab'][data-active='true']:not([${FRONT_ATTR}]) {`,
+  `:root[data-shell='portal'][${WAIT_ATTR}] [${STRIP_WAIT_ATTR}] [role='tab'][data-active='true']:not([${FRONT_ATTR}]) {`,
   '  background-color: transparent;',
   '  box-shadow: none;',
   '  color: var(--portal-nav-ink, var(--ui-text-tertiary));',
@@ -6297,11 +6521,11 @@ const CSS = [
   '  color: var(--portal-nav-ink-active, var(--ui-text-primary));',
   '  font-weight: var(--portal-weight-medium, 500);',
   '}',
-  `:root[data-shell='portal'][${WAIT_ATTR}] .portal-session-row[aria-current='page']::after {`,
+  `:root[data-shell='portal'][${WAIT_ATTR}] .portal-session-row[${ROW_WAIT_ATTR}][aria-current='page']::after {`,
   '  opacity: 0;',
   '  box-shadow: none;',
   '}',
-  `:root[data-shell='portal'][${WAIT_ATTR}] .portal-session-row[aria-current='page'] .portal-session-title {`,
+  `:root[data-shell='portal'][${WAIT_ATTR}] .portal-session-row[${ROW_WAIT_ATTR}][aria-current='page'] .portal-session-title {`,
   '  font-weight: var(--portal-weight-medium, 500);',
   '}',
   `:root[data-shell='portal'] [${GHOST_ATTR}] > [${SPIN_ATTR}] {`,
@@ -6325,7 +6549,7 @@ const CSS = [
      is not shown while the new chat waits on session.create; pointer-events auto
      blocks clicks, and ensureWaiting sets `inert` on each covered surface so
      keyboard focus / typing cannot reach the hidden composer either. */
-  `:root[data-shell='portal'][${WAIT_ATTR}] ${SURFACE_SEL}::before {`,
+  `:root[data-shell='portal'][${WAIT_ATTR}] ${SURFACE_SEL}[${COVER_ATTR}]::before {`,
   '  content: "";',
   '  position: absolute;',
   '  inset: 0;',
@@ -6333,7 +6557,7 @@ const CSS = [
   '  pointer-events: auto;',
   '  background-color: var(--portal-surface-stage, var(--ui-chat-surface-background));',
   '}',
-  `:root[data-shell='portal'][${WAIT_ATTR}] ${SURFACE_SEL}::after {`,
+  `:root[data-shell='portal'][${WAIT_ATTR}] ${SURFACE_SEL}[${COVER_ATTR}]::after {`,
   '  content: "";',
   '  position: absolute;',
   '  left: 50%;',
@@ -6386,7 +6610,7 @@ const CSS = [
   '@media (prefers-reduced-motion: reduce) {',
   `  :root[data-shell='portal'] [${PENDING_ATTR}]::after,`,
   `  :root[data-shell='portal'] [${GHOST_ATTR}] > [${SPIN_ATTR}],`,
-  `  :root[data-shell='portal'][${WAIT_ATTR}] ${SURFACE_SEL}::after,`,
+  `  :root[data-shell='portal'][${WAIT_ATTR}] ${SURFACE_SEL}[${COVER_ATTR}]::after,`,
   `  :root[data-shell='portal'] [${PILL_ATTR}]::before,`,
   `  :root[data-shell='portal'] [${PILL_ATTR}] {`,
   '    animation: none;',
@@ -6394,7 +6618,7 @@ const CSS = [
   '}',
   `:root[data-renderer-animations-paused] [${PENDING_ATTR}]::after,`,
   `:root[data-renderer-animations-paused][data-shell='portal'] [${GHOST_ATTR}] > [${SPIN_ATTR}],`,
-  `:root[data-renderer-animations-paused][data-shell='portal'][${WAIT_ATTR}] ${SURFACE_SEL}::after,`,
+  `:root[data-renderer-animations-paused][data-shell='portal'][${WAIT_ATTR}] ${SURFACE_SEL}[${COVER_ATTR}]::after,`,
   `:root[data-renderer-animations-paused][data-shell='portal'] [${PILL_ATTR}]::before,`,
   `:root[data-renderer-animations-paused][data-shell='portal'] [${PILL_ATTR}] {`,
   '  animation: none;',
@@ -6406,18 +6630,18 @@ const CSS = [
 // locale (`i18n/redesign/*.ts` `sidebar.row.untitledPlaceholder`), because
 // draftTabActive compares the active tab's label against it. The veneer shell
 // registers every locale a module declares, so all bundled locales are carried
-// here. The waiting pill stays zh/en (other locales fall back to en).
+// here. The waiting pill is carried in every bundled locale too.
 
 const MESSAGES = {
   zh: { ghost: '无标题对话', waiting: '正在打开新对话…' },
   en: { ghost: 'Untitled chat', waiting: 'Opening new chat…' },
-  'zh-hant': { ghost: '未命名對話' },
-  ja: { ghost: '無題のチャット' },
-  ar: { ghost: 'محادثة بلا عنوان' },
-  ru: { ghost: 'Чат без названия' },
-  fr: { ghost: 'Discussion sans titre' },
-  de: { ghost: 'Unbenannter Chat' },
-  es: { ghost: 'Chat sin título' }
+  'zh-hant': { ghost: '未命名對話', waiting: '正在開啟新對話…' },
+  ja: { ghost: '無題のチャット', waiting: '新しいチャットを開いています…' },
+  ar: { ghost: 'محادثة بلا عنوان', waiting: 'جارٍ فتح محادثة جديدة…' },
+  ru: { ghost: 'Чат без названия', waiting: 'Открываем новый чат…' },
+  fr: { ghost: 'Discussion sans titre', waiting: 'Ouverture d’une nouvelle discussion…' },
+  de: { ghost: 'Unbenannter Chat', waiting: 'Neuer Chat wird geöffnet…' },
+  es: { ghost: 'Chat sin título', waiting: 'Abriendo un chat nuevo…' }
 }
 
 const FALLBACK_STRINGS = { ghost: '无标题对话', waiting: '正在打开新对话…' }
@@ -6446,9 +6670,18 @@ function translate(key) {
     typeof document !== 'undefined' && document.documentElement && typeof document.documentElement.getAttribute === 'function'
       ? String(document.documentElement.getAttribute('lang') || '')
       : ''
-  const bundle = lang && !/^zh/i.test(lang) ? MESSAGES.en : FALLBACK_STRINGS
+  const locale = lang.toLowerCase()
+  const bundle =
+    (locale && MESSAGES[locale]) ||
+    (locale.startsWith('zh-hant') || locale.startsWith('zh-tw') || locale.startsWith('zh-hk')
+      ? MESSAGES['zh-hant']
+      : locale.startsWith('zh')
+        ? MESSAGES.zh
+        : locale
+          ? MESSAGES.en
+          : FALLBACK_STRINGS)
 
-  return bundle[key] || FALLBACK_STRINGS[key] || key
+  return (bundle && bundle[key]) || FALLBACK_STRINGS[key] || key
 }
 
 return {
@@ -6554,9 +6787,9 @@ return {
       return `${aria}|${name ? String(name.textContent || '').trim() : ''}`
     }
 
-    /** The strip's own "+" inside the tablist the new chat lands in. */
+    /** The strip's own "+" inside the column tablist the new chat lands in. */
     const findStripPlus = () => {
-      const list = targetTablist()
+      const list = columnTablist()
 
       if (!list || !list.children || typeof list.children.length !== 'number') {
         return null
@@ -6584,11 +6817,39 @@ return {
       return null
     }
 
-    const alertNodes = () =>
-      typeof document.querySelectorAll === 'function' ? document.querySelectorAll('[role="alert"]') : []
+    const isFailureToast = node => {
+      if (!node || typeof node.getAttribute !== 'function' || node.getAttribute('role') !== 'alert') {
+        return false
+      }
+
+      if (
+        typeof node.hasAttribute === 'function' &&
+        (node.hasAttribute('data-sonner-toast') || node.hasAttribute('data-toast'))
+      ) {
+        return true
+      }
+
+      if (
+        typeof node.closest === 'function' &&
+        node.closest('[data-sonner-toaster], [data-toast-viewport], [data-hot-toast]')
+      ) {
+        return true
+      }
+
+      return /\btoast\b/i.test(String(node.getAttribute('class') || ''))
+    }
+
+    const alertNodes = () => {
+      if (typeof document.querySelectorAll !== 'function') {
+        return []
+      }
+
+      return [...document.querySelectorAll('[role="alert"]')].filter(isFailureToast)
+    }
 
     /** Core answers a failed create with an error toast (role=alert): only a toast
-     *  node that was NOT up at the click is new (a dismissed old toast must not mask it). */
+     *  node that was NOT up at the click is new (a dismissed old toast must not mask it).
+     *  Unrelated role=alert nodes (form errors, live regions) do not clear the wait. */
     const hasNewAlert = () => {
       if (!session || !session.alerts) {
         return false
@@ -6717,7 +6978,8 @@ return {
       return text === placeholder
     }
 
-    /** The tablist a new chat tab lands in: the strip hosting the workspace stack. */
+    /** Fallback when the click's column cannot be read from its zone: the strip
+     *  hosting the workspace stack (compact chrome / older portals). */
     const targetTablist = () => {
       if (typeof document.querySelectorAll !== 'function') {
         return null
@@ -6766,12 +7028,14 @@ return {
       return null
     }
 
-    /** The chat surface the user can actually see. Keep-alive tabs stay mounted
+    /** Visible chat surfaces in document order. Keep-alive tabs stay mounted
      *  under `data-pane-hidden`, so a document-wide query would otherwise pick
      *  a background conversation. */
-    const visibleChatSurface = () => {
+    const visibleChatSurfaces = () => {
+      const out = []
+
       if (typeof document.querySelectorAll !== 'function') {
-        return null
+        return out
       }
 
       for (const el of document.querySelectorAll(SURFACE_SEL)) {
@@ -6783,10 +7047,127 @@ return {
           continue
         }
 
-        return el
+        out.push(el)
+      }
+
+      return out
+    }
+
+    /** Core leaves `data-chat-unfocused` off the focused (or hovered) chat
+     *  column: that column is where a sidebar click's new tab docks. */
+    const focusedChatSurface = () => {
+      const surfaces = visibleChatSurfaces()
+
+      for (const el of surfaces) {
+        if (typeof el.hasAttribute !== 'function' || !el.hasAttribute(UNFOCUSED_ATTR)) {
+          return el
+        }
+      }
+
+      return surfaces[0] || null
+    }
+
+    /** A keep-alive pane host also carries `data-tree-group`: step out of it to
+     *  the enclosing chat column. */
+    const zoneOf = node => {
+      if (!node || typeof node.closest !== 'function') {
+        return null
+      }
+
+      let zone = node.closest(ZONE_SEL)
+
+      for (let i = 0; i < 8 && zone; i += 1) {
+        if (typeof zone.hasAttribute !== 'function' || !zone.hasAttribute('data-pane-host')) {
+          return zone
+        }
+
+        const up = zone.parentNode
+
+        zone = up && typeof up.closest === 'function' ? up.closest(ZONE_SEL) : null
       }
 
       return null
+    }
+
+    /** The column a click started from: the strip "+"'s own column, or the
+     *  focused chat surface's column for a sidebar entry. */
+    const originZone = (btn, sel) => {
+      if (sel === null) {
+        return zoneOf(btn)
+      }
+
+      return zoneOf(focusedChatSurface())
+    }
+
+    /** The visible chat surface of the click's own column (null while that
+     *  column's old pane is hidden and the new one has not mounted yet). */
+    const columnSurface = () => {
+      const zone = session && session.zone
+
+      if (!zone || zone.isConnected === false) {
+        return focusedChatSurface()
+      }
+
+      if (typeof zone.querySelectorAll !== 'function') {
+        return null
+      }
+
+      for (const el of zone.querySelectorAll(SURFACE_SEL)) {
+        if (!el || (typeof el.closest === 'function' && el.closest(HIDDEN_PANE_SEL))) {
+          continue
+        }
+
+        if (zoneOf(el) === zone) {
+          return el
+        }
+      }
+
+      return null
+    }
+
+    /** The tablist the click's new chat lands in: its own column's strip, or the
+     *  workspace strip when the click has no readable column (compact chrome). */
+    const columnTablist = () => {
+      const zone = session && session.zone
+
+      if (zone && zone.isConnected !== false) {
+        if (typeof zone.querySelectorAll !== 'function') {
+          return null
+        }
+
+        for (const strip of zone.querySelectorAll(STRIP_SEL)) {
+          if (!strip || typeof strip.querySelector !== 'function' || zoneOf(strip) !== zone) {
+            continue
+          }
+
+          const list = strip.querySelector(TABLIST_SEL)
+
+          if (list) {
+            return list
+          }
+        }
+
+        return null
+      }
+
+      return targetTablist()
+    }
+
+    /** The tabs of the click's own column strip (document-wide without a column). */
+    const columnTabNodes = () => {
+      const zone = session && session.zone
+
+      if (!zone || zone.isConnected === false) {
+        return typeof document.querySelectorAll === 'function' ? document.querySelectorAll(TAB_SEL) : []
+      }
+
+      const list = columnTablist()
+
+      if (list && typeof list.querySelectorAll === 'function') {
+        return list.querySelectorAll(TAB_SEL)
+      }
+
+      return typeof zone.querySelectorAll === 'function' ? zone.querySelectorAll(TAB_SEL) : []
     }
 
     const surfaceAnchor = surface =>
@@ -6795,9 +7176,9 @@ return {
     const surfaceLoading = surface =>
       Boolean(surface && typeof surface.hasAttribute === 'function' && surface.hasAttribute(SWITCHING_ATTR))
 
-    /** The chat column's active pane id (`workspace` or `session-tile:<id>`). */
-    const visibleChatPane = () => {
-      const list = targetTablist()
+    /** The click column's active pane id (`workspace` or `session-tile:<id>`). */
+    const columnPane = () => {
+      const list = columnTablist()
       const tab = activeTab(list)
       const tabId = tab && typeof tab.getAttribute === 'function' ? String(tab.getAttribute('data-tree-tab') || '') : ''
 
@@ -6805,20 +7186,28 @@ return {
         return tabId
       }
 
+      const zone = session && session.zone
+
+      if (zone && typeof zone.getAttribute === 'function') {
+        const pane = String(zone.getAttribute('data-zone-pane') || '')
+
+        return pane === 'workspace' || pane.indexOf(SESSION_PREFIX) === 0 ? pane : ''
+      }
+
       if (typeof document.querySelectorAll !== 'function') {
         return ''
       }
 
-      for (const zone of document.querySelectorAll(ZONE_SEL)) {
-        if (!zone || typeof zone.getAttribute !== 'function' || typeof zone.hasAttribute !== 'function') {
+      for (const el of document.querySelectorAll(ZONE_SEL)) {
+        if (!el || typeof el.getAttribute !== 'function' || typeof el.hasAttribute !== 'function') {
           continue
         }
 
-        if (zone.hasAttribute('data-pane-host')) {
+        if (el.hasAttribute('data-pane-host')) {
           continue
         }
 
-        const pane = String(zone.getAttribute('data-zone-pane') || '')
+        const pane = String(el.getAttribute('data-zone-pane') || '')
 
         if (pane === 'workspace' || pane.indexOf(SESSION_PREFIX) === 0) {
           return pane
@@ -6854,7 +7243,7 @@ return {
         return
       }
 
-      const list = targetTablist()
+      const list = columnTablist()
 
       if (!list) {
         return
@@ -6873,7 +7262,7 @@ return {
         return null
       }
 
-      for (const tab of document.querySelectorAll(TAB_SEL)) {
+      for (const tab of columnTabNodes()) {
         const id = String(tab.getAttribute('data-tree-tab') || '')
 
         if (id.indexOf(SESSION_PREFIX) === 0 && !session.seen.has(id)) {
@@ -6929,29 +7318,59 @@ return {
         root.setAttribute(WAIT_ATTR, '')
       }
 
-      // The cover only blocks pointers (CSS); take each covered chat out of the
-      // tab order too, so keystrokes cannot reach its hidden composer. Record
-      // only nodes WE made inert: a core-owned inert is never removed on reset.
-      if (!Array.isArray(session.inerted)) {
-        session.inerted = []
+      // Cover only the chat column the click started from (or its remount).
+      // A second visible pane stays interactive.
+      const surface = columnSurface()
+
+      if (session.covered && session.covered !== surface && typeof session.covered.removeAttribute === 'function') {
+        session.covered.removeAttribute(COVER_ATTR)
       }
 
-      if (typeof document.querySelectorAll === 'function') {
-        for (const el of document.querySelectorAll(SURFACE_SEL)) {
-          if (!el || session.inerted.includes(el)) {
-            continue
-          }
+      if (surface && typeof surface.setAttribute === 'function') {
+        surface.setAttribute(COVER_ATTR, '')
+        session.covered = surface
+      }
 
-          if (typeof el.hasAttribute !== 'function' || typeof el.setAttribute !== 'function') {
-            continue
-          }
+      const list = columnTablist()
+      const strip =
+        list && typeof list.closest === 'function' ? list.closest(STRIP_SEL) : list && list.parentNode
 
-          if (el.hasAttribute('inert')) {
-            continue
-          }
+      if (session.strip && session.strip !== strip && typeof session.strip.removeAttribute === 'function') {
+        session.strip.removeAttribute(STRIP_WAIT_ATTR)
+      }
 
-          el.setAttribute('inert', '')
-          session.inerted.push(el)
+      if (strip && typeof strip.setAttribute === 'function') {
+        strip.setAttribute(STRIP_WAIT_ATTR, '')
+        session.strip = strip
+      }
+
+      const row =
+        typeof document.querySelector === 'function'
+          ? document.querySelector('.portal-session-row[aria-current="page"]')
+          : null
+
+      if (session.row && session.row !== row && typeof session.row.removeAttribute === 'function') {
+        session.row.removeAttribute(ROW_WAIT_ATTR)
+      }
+
+      if (row && typeof row.setAttribute === 'function') {
+        row.setAttribute(ROW_WAIT_ATTR, '')
+        session.row = row
+      }
+
+      // The cover only blocks pointers (CSS); take the covered chat out of the
+      // tab order too, so keystrokes cannot reach its hidden composer. Record
+      // only nodes WE made inert: a core-owned inert is never removed on reset.
+      if (!(session.inerted instanceof Set)) {
+        session.inerted = new Set(Array.isArray(session.inerted) ? session.inerted : [])
+      }
+
+      if (surface && !session.inerted.has(surface)) {
+        if (typeof surface.hasAttribute === 'function' && typeof surface.setAttribute === 'function') {
+          if (!surface.hasAttribute('inert')) {
+            surface.setAttribute('inert', '')
+            session.inerted.add(surface)
+          }
         }
       }
 
@@ -7007,7 +7426,7 @@ return {
         current.pill.remove()
       }
 
-      if (Array.isArray(current.inerted)) {
+      if (current.inerted) {
         for (const el of current.inerted) {
           try {
             if (el && typeof el.removeAttribute === 'function') {
@@ -7016,6 +7435,20 @@ return {
           } catch (error) {
             // best-effort teardown
           }
+        }
+      }
+
+      for (const [node, attr] of [
+        [current.covered, COVER_ATTR],
+        [current.strip, STRIP_WAIT_ATTR],
+        [current.row, ROW_WAIT_ATTR]
+      ]) {
+        try {
+          if (node && typeof node.removeAttribute === 'function') {
+            node.removeAttribute(attr)
+          }
+        } catch (error) {
+          // best-effort teardown
         }
       }
 
@@ -7078,7 +7511,7 @@ return {
         return
       }
 
-      session = { btn, sel: sel === undefined ? BTN_SEL : sel, ident: entryKey(btn), alerts: null, anchor: '', clicked: false, draftFront: false, ghost: null, inerted: [], leash: null, pane: '', panes: '', pill: null, route: '', seen: null, surface: null, timers: [], wasDraft: false }
+      session = { btn, sel: sel === undefined ? BTN_SEL : sel, ident: entryKey(btn), alerts: null, anchor: '', clicked: false, covered: null, draftFront: false, ghost: null, inerted: new Set(), leash: null, pane: '', panes: '', pill: null, route: '', row: null, seen: null, strip: null, surface: null, timers: [], wasDraft: false, zone: null }
 
       if (btn && typeof btn.setAttribute === 'function') {
         btn.setAttribute(PENDING_ATTR, '')
@@ -7102,8 +7535,10 @@ return {
         return false
       }
 
-      for (const id of sessionTabIds()) {
-        if (!session.seen.has(id)) {
+      for (const tab of columnTabNodes()) {
+        const id = String(tab.getAttribute('data-tree-tab') || '')
+
+        if (id.indexOf(SESSION_PREFIX) === 0 && !session.seen.has(id)) {
           return true
         }
       }
@@ -7130,7 +7565,7 @@ return {
         return false
       }
 
-      const surface = visibleChatSurface()
+      const surface = columnSurface()
 
       if (surface) {
         if (surfaceLoading(surface)) {
@@ -7144,7 +7579,7 @@ return {
         }
 
         const anchor = surfaceAnchor(surface)
-        const pane = visibleChatPane()
+        const pane = columnPane()
 
         if (isNewSessionPane(anchor) || isNewSessionPane(pane)) {
           return true
@@ -7215,9 +7650,10 @@ return {
       session.panes = zonePaneSig().join('\n')
       session.alerts = new Set(alertNodes())
       session.draftFront = session.sel === null && draftTabActive(btn)
-      session.surface = visibleChatSurface()
+      session.zone = originZone(btn, sel)
+      session.surface = columnSurface()
       session.anchor = surfaceAnchor(session.surface)
-      session.pane = visibleChatPane()
+      session.pane = columnPane()
 
       // An unmodified click on the SIDEBAR New chat row while the route already
       // names a draft cannot stack a tab (core's newChatOpensNewTab needs
@@ -7455,14 +7891,18 @@ return {
       ensureWaiting()
     }
 
-    if (typeof MutationObserver === 'function') {
+    const newchatWatch = {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      attributeFilter: ['data-shell', 'data-zone-pane', 'data-pane-hidden', 'data-session-anchor', 'data-session-switching', 'data-active', 'aria-selected']
+    }
+
+    if (typeof ctx.observeMutations === 'function') {
+      observer = { disconnect: ctx.observeMutations(watch, newchatWatch) }
+    } else if (typeof MutationObserver === 'function') {
       observer = new MutationObserver(watch)
-      observer.observe(document.documentElement || document.body, {
-        subtree: true,
-        childList: true,
-        attributes: true,
-        attributeFilter: ['data-shell', 'data-zone-pane', 'data-pane-hidden', 'data-session-anchor', 'data-session-switching', 'data-active', 'aria-selected']
-      })
+      observer.observe(document.documentElement || document.body, newchatWatch)
     }
 
     ctx.addEventListener(document, 'pointerdown', onDown, true)
@@ -7809,7 +8249,9 @@ function createButton() {
   btn.addEventListener('click', event => {
     event.preventDefault()
     event.stopPropagation()
-    closeTargets(document)
+    const strip =
+      typeof btn.closest === 'function' ? btn.closest(STRIP_SEL) : btn.parentNode && btn.parentNode.closest?.(STRIP_SEL)
+    closeTargets(strip || btn.parentNode || document)
   })
 
   return btn
@@ -7966,19 +8408,23 @@ return {
 
     let observer = null
 
-    if (typeof MutationObserver === 'function') {
-      observer = new MutationObserver(records => {
-        if (isRelevant(records)) {
-          paint()
-        }
-      })
+    const tabsWatch = {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      attributeFilter: ['data-active', 'data-state', 'role', 'class', 'aria-hidden']
+    }
+    const onMutations = records => {
+      if (isRelevant(records)) {
+        paint()
+      }
+    }
 
-      observer.observe(document.documentElement || document.body, {
-        subtree: true,
-        childList: true,
-        attributes: true,
-        attributeFilter: ['data-active', 'data-state', 'role', 'class', 'aria-hidden']
-      })
+    if (typeof ctx.observeMutations === 'function') {
+      observer = { disconnect: ctx.observeMutations(onMutations, tabsWatch) }
+    } else if (typeof MutationObserver === 'function') {
+      observer = new MutationObserver(onMutations)
+      observer.observe(document.documentElement || document.body, tabsWatch)
     }
 
     paint()
@@ -8316,7 +8762,7 @@ const MESSAGES = {
       intro:
         '配置输入框旁「快捷指令」按钮打开的面板中的指令。名称不能为空；提示词和关联技能至少填一个，两者都空的条目不会保存。点一条指令把同名标签（如 执行）插进输入框，发送时展开成提示词；关联了技能时再把 / 技能名 放到消息最前面。',
       labelPlaceholder: '名称，例如：执行',
-      promptPlaceholder: '点击后追加到输入框的提示词',
+      promptPlaceholder: '发送时展开的提示词',
       noSkill: '不使用技能 / 命令',
       skillHint: '关联技能或内置命令（如 /plan）：发送时把 /名称 放到消息最前面，提示词就是给它的指令；消息本身以 / 开头时不加。',
       add: '添加指令',
@@ -8793,6 +9239,7 @@ const ICON =
 let observer = null
 let scanQueued = false
 let moduleDisposed = false
+let ctxRef = null
 /** The one open panel: { panel, dock, button, target } or null. */
 let activePanel = null
 
@@ -8885,7 +9332,17 @@ function notifyInsertError() {
   }
 }
 
-function pickCommand(command, target) {
+function draftWithToken(current, token) {
+  const base = typeof current === 'string' ? current : ''
+  const sep = base && !base.endsWith('\n') ? '\n\n' : ''
+
+  return `${base}${sep}${token} `
+}
+
+function pickCommand(command, fallbackTarget) {
+  const live = livePanel()
+  const target = focusedSession() || (live && live.target) || fallbackTarget || 'new'
+
   closePanel()
 
   const token = chipToken(command && command.label)
@@ -8910,12 +9367,15 @@ function pickCommand(command, target) {
     // insertText). `insertText` trims its input, so it cannot carry the
     // trailing space we need: the ref value is `\S+`, and typing right after
     // the chip without a separator would fuse into another label.
-    applied = Promise.resolve(composer.getDraft(target)).then(current => {
-      const base = typeof current === 'string' ? current : ''
-      const sep = base && !base.endsWith('\n') ? '\n\n' : ''
+    // A second read right before the write picks up keystrokes that landed
+    // while the first getDraft was in flight.
+    applied = Promise.resolve(composer.getDraft(target)).then(first =>
+      Promise.resolve(composer.getDraft(target)).then(second => {
+        const latest = typeof second === 'string' ? second : first
 
-      return composer.setDraft(target, `${base}${sep}${token} `)
-    })
+        return composer.setDraft(target, draftWithToken(latest, token))
+      })
+    )
   } catch {
     notifyInsertError()
 
@@ -9004,7 +9464,78 @@ function buildPanel(target) {
   return panel
 }
 
+let dismissOffs = []
+
+function stopDismissWatch() {
+  for (const off of dismissOffs) {
+    try {
+      if (typeof off === 'function') {
+        off()
+      }
+    } catch {
+      // best-effort
+    }
+  }
+
+  dismissOffs = []
+}
+
+function startDismissWatch() {
+  stopDismissWatch()
+
+  if (typeof document === 'undefined') {
+    return
+  }
+
+  const onKey = event => {
+    if (event && event.key === 'Escape') {
+      closePanel()
+    }
+  }
+
+  const onPointer = event => {
+    const live = livePanel()
+
+    if (!live) {
+      return
+    }
+
+    const target = event && event.target
+
+    if (target && typeof target.closest === 'function') {
+      if (target.closest(`[${PANEL_ATTR}]`) || target.closest(`[${BUTTON_ATTR}]`)) {
+        return
+      }
+    }
+
+    closePanel()
+  }
+
+  const listen = (type, listener) => {
+    if (ctxRef && typeof ctxRef.addEventListener === 'function') {
+      dismissOffs.push(ctxRef.addEventListener(document, type, listener, true))
+      return
+    }
+
+    if (typeof document.addEventListener !== 'function') {
+      return
+    }
+
+    document.addEventListener(type, listener, true)
+    dismissOffs.push(() => {
+      if (typeof document.removeEventListener === 'function') {
+        document.removeEventListener(type, listener, true)
+      }
+    })
+  }
+
+  listen('keydown', onKey)
+  listen('pointerdown', onPointer)
+}
+
 function closePanel() {
+  stopDismissWatch()
+
   if (activePanel && activePanel.panel && typeof activePanel.panel.remove === 'function') {
     activePanel.panel.remove()
   }
@@ -9049,6 +9580,7 @@ function openPanelFor(button, dock) {
 
   activePanel = { panel, dock, button, target }
   openButton(button)
+  startDismissWatch()
 
   return true
 }
@@ -9227,8 +9759,18 @@ function batchTouchesComposer(records) {
 
     if (removed) {
       for (const node of removed) {
-        if (node && node.nodeType === 1) {
+        if (nodeTouchesComposer(node)) {
           return true
+        }
+
+        if (node && node.nodeType === 1 && typeof node.matches === 'function') {
+          try {
+            if (node.matches(`[${BUTTON_ATTR}], [${PANEL_ATTR}]`)) {
+              return true
+            }
+          } catch {
+            return true
+          }
         }
       }
     }
@@ -9238,18 +9780,29 @@ function batchTouchesComposer(records) {
 }
 
 function startObserver() {
-  if (typeof document === 'undefined' || !document.body || typeof MutationObserver !== 'function') {
+  if (typeof document === 'undefined' || !document.body) {
     return
   }
 
-  try {
-    observer = new MutationObserver(records => {
-      if (!batchTouchesComposer(records)) {
-        return
-      }
+  const onMutations = records => {
+    if (!batchTouchesComposer(records)) {
+      return
+    }
 
-      queueScan()
-    })
+    queueScan()
+  }
+
+  try {
+    if (ctxRef && typeof ctxRef.observeMutations === 'function') {
+      observer = { disconnect: ctxRef.observeMutations(onMutations, { childList: true, subtree: true }) }
+      return
+    }
+
+    if (typeof MutationObserver !== 'function') {
+      return
+    }
+
+    observer = new MutationObserver(onMutations)
     observer.observe(document.body, { childList: true, subtree: true })
   } catch {
     observer = null
@@ -9286,6 +9839,10 @@ function SettingsPage() {
   const [draft, setDraft] = useState(() => readPrefsFrom(saved))
   // One row expanded at a time; every row starts collapsed to a single line.
   const [editing, setEditing] = useState(null)
+
+  useEffect(() => {
+    setDraft(readPrefsFrom(saved))
+  }, [saved])
 
   // The picker lists exactly the slash skills the backend offers right now.
   useEffect(() => {
@@ -9516,6 +10073,7 @@ return {
   settings: SettingsPage,
   register(ctx) {
     store = ctx.storage
+    ctxRef = ctx
     $prefs.set(readPrefs())
     moduleDisposed = false
     activePanel = null
@@ -9631,6 +10189,7 @@ return {
 
         closePanel()
         removeButtons()
+        ctxRef = null
 
         if (style && typeof style.remove === 'function') {
           style.remove()

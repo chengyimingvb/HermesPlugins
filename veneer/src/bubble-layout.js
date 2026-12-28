@@ -38,7 +38,7 @@
  * @hermes/plugin-sdk resolve as bare specifiers.
  */
 
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 import {
   atom,
@@ -621,6 +621,9 @@ function SettingsPage() {
   const t = (key, ...args) => rawT(`${I18N_NS}.${key}`, ...args)
   const saved = useValue($prefs)
   const [draft, setDraft] = useState(saved)
+  useEffect(() => {
+    setDraft(saved)
+  }, [saved])
   const set = key => event => setDraft(previous => ({ ...previous, [key]: event.target.value }))
   const swatch = color => {
     const valid = normalizeColor(color)
@@ -740,6 +743,29 @@ function SettingsPage() {
   })
 }
 
+function bindObserver(ctx, callback, target, options) {
+  if (ctx && typeof ctx.observeMutations === 'function') {
+    const off = ctx.observeMutations(callback, options)
+
+    return {
+      disconnect() {
+        if (typeof off === 'function') {
+          off()
+        }
+      }
+    }
+  }
+
+  if (typeof MutationObserver !== 'function') {
+    return null
+  }
+
+  const observer = new MutationObserver(callback)
+  observer.observe(target, options)
+
+  return observer
+}
+
 export default {
   id: ID,
   name: 'Bubble layout',
@@ -816,6 +842,10 @@ export default {
       observing = false
       observer?.disconnect()
 
+      if (!observer || typeof observer.observe !== 'function') {
+        observer = null
+      }
+
       for (const el of document.querySelectorAll(`[${NEWEST_ATTR}]`)) {
         el.removeAttribute(NEWEST_ATTR)
       }
@@ -824,46 +854,60 @@ export default {
     }
 
     const startStamping = () => {
-      if (observing || typeof MutationObserver !== 'function') {
+      if (observing) {
         return
       }
 
       if (!observer) {
-        observer = new MutationObserver(records => {
-          const { touched, added } = groupBatchEffect(records)
+        observer = bindObserver(
+          ctx,
+          records => {
+            const { touched, added } = groupBatchEffect(records)
 
-          if (!touched) {
-            return
-          }
-
-          for (const root of contentRootsOf(records)) {
-            const previous = stamped.get(root) || null
-
-            if (added) {
-              const candidate = addedNewestIn(root, records)
-
-              // An added group answers the newest directly (no full-transcript
-              // scan); a swapped/new root falls back to one scan of that root.
-              restamp(root, true, candidate || undefined)
-              continue
+            if (!touched) {
+              return
             }
 
-            // Removal-only: never query removed subtrees. Keep the tracked
-            // newest while it is still inside the root; else scan the live root.
-            if (previous && isElementIn(previous, root)) {
-              restamp(root, false, previous)
-            } else {
-              restamp(root, false)
+            for (const root of contentRootsOf(records)) {
+              const previous = stamped.get(root) || null
+
+              if (added) {
+                const candidate = addedNewestIn(root, records)
+
+                // An added group answers the newest directly (no full-transcript
+                // scan); a swapped/new root falls back to one scan of that root.
+                restamp(root, true, candidate || undefined)
+                continue
+              }
+
+              // Removal-only: never query removed subtrees. Keep the tracked
+              // newest while it is still inside the root; else scan the live root.
+              if (previous && isElementIn(previous, root)) {
+                restamp(root, false, previous)
+              } else {
+                restamp(root, false)
+              }
             }
-          }
-        })
+          },
+          document.documentElement || document.body,
+          { childList: true, subtree: true }
+        )
+      } else if (typeof observer.observe === 'function') {
+        observer.observe(document.documentElement || document.body, { childList: true, subtree: true })
       }
 
-      observer.observe(document.documentElement || document.body, { childList: true, subtree: true })
+      if (!observer) {
+        return
+      }
+
       observing = true
 
+      // Track the current newest group without stamping it: a stamp on an
+      // already-mounted bubble would replay the entry animation on plugin
+      // load or when the duration is turned back on. Only a later added
+      // group is stamped (and animated).
       for (const root of document.querySelectorAll(CONTENT_SLOT)) {
-        restamp(root, true)
+        restamp(root, false)
       }
     }
 
@@ -878,7 +922,8 @@ export default {
     // The subscription fires IMMEDIATELY (nanostores), so it writes the first
     // paint too and every save lands in the live stylesheet without a reload.
     // enterMs = 0 means no entry animation rules: the observer and stamping
-    // stop (and existing stamps clear); re-enabling re-snaps them.
+    // stop (and existing stamps clear); re-enabling tracks the newest group
+    // again without replaying the animation on the already-visible bubble.
     const unsubscribe = $prefs.subscribe(() => {
       style.textContent = buildCss(prefs())
       syncStamping(prefs())

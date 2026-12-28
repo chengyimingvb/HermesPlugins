@@ -66,7 +66,11 @@ const pokeCodingBar = () => {
   }
 }
 
-const normPath = (p) => String(p || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+const normPath = (p) => {
+  const s = String(p || '').replace(/\\/g, '/').replace(/\/+$/, '')
+  // Drive-letter and UNC paths are case-insensitive; POSIX paths are not.
+  return /^[a-zA-Z]:\//.test(s) || s.startsWith('//') ? s.toLowerCase() : s
+}
 // The longest entry of `paths` that equals or is an ancestor of `at` (normPath-compared), '' if none.
 const longestPath = (paths, at) => {
   const target = normPath(at)
@@ -421,6 +425,7 @@ const MESSAGES = {
       confirmDiscard: '确认放弃',
       opContinue: '继续',
       opAbort: '中止',
+      opSkip: '跳过',
       reset: '恢复默认',
       save: '保存'
     },
@@ -434,7 +439,7 @@ const MESSAGES = {
     // until it is finished, so the pane says which one and offers the two ways out.
     operation: {
       inProgress: (what) => `${what}未完成，其他操作已暂停`,
-      hint: '解决冲突并暂存后点「继续」，或直接「中止」回到操作前',
+      hint: '解决冲突并暂存后点「继续」，或「跳过」当前提交，或「中止」回到操作前',
       rebase: '变基',
       merge: '合并',
       'cherry-pick': '拣选',
@@ -461,6 +466,7 @@ const MESSAGES = {
       openWithFailed: (path) => `无法打开: ${path}`,
       opContinued: (what) => `${what}已收尾`,
       opAborted: (what) => `已中止${what}`,
+      opSkipped: (what) => `${what}已跳过当前提交`,
       prefsSaved: '设置已保存'
     },
     // 操作日志：后端回报的 git 调用轨迹。结果说明发生了什么，日志说明到底跑了什么。
@@ -594,6 +600,7 @@ const MESSAGES = {
       confirmDiscard: 'Discard',
       opContinue: 'Continue',
       opAbort: 'Abort',
+      opSkip: 'Skip',
       reset: 'Defaults',
       save: 'Save'
     },
@@ -605,7 +612,7 @@ const MESSAGES = {
     },
     operation: {
       inProgress: (what) => `${what} in progress — other actions are paused`,
-      hint: 'Resolve and stage the conflicts, then continue — or abort',
+      hint: 'Resolve and stage the conflicts, then continue — or skip this commit, or abort',
       rebase: 'Rebase',
       merge: 'Merge',
       'cherry-pick': 'Cherry-pick',
@@ -632,6 +639,7 @@ const MESSAGES = {
       openWithFailed: (path) => `Cannot open it: ${path}`,
       opContinued: (what) => `${what} finished`,
       opAborted: (what) => `${what} aborted`,
+      opSkipped: (what) => `${what} skipped this commit`,
       prefsSaved: 'Settings saved'
     },
     // Operation log: the git trace the backend reports — what a verdict cannot say.
@@ -1544,7 +1552,7 @@ function GitStatusChip() {
 // pane's own status poll already keeps the label honest), and a pick posts `git switch`
 // through the backend, which applies git's own work-tree policy: uncommitted work comes
 // along, and git's refusal names the path the switch would overwrite.
-function BranchMenu({ repo, cwd, branch, disabled, onSwitched }) {
+function BranchMenu({ repo, cwd, branch, disabled, onSwitched, onBusy }) {
   const t = usePluginI18n(ID)
   const [open, setOpen] = useState(false)
   const [listing, setListing] = useState(null)
@@ -1589,6 +1597,7 @@ function BranchMenu({ repo, cwd, branch, disabled, onSwitched }) {
     // `busy` is re-read here, not just at render: a mutation can start while the menu is open.
     if (!repo || !name || busy) return
     setSwitching(true)
+    if (onBusy) onBusy(true)
     try {
       const data = await api('/branch', { repo, branch: name, cwd: cwd || repo })
       if (!alive.current) return
@@ -1600,8 +1609,9 @@ function BranchMenu({ repo, cwd, branch, disabled, onSwitched }) {
       host.notify({ kind: 'error', message: t('branch.switchFailed', err.message) })
     } finally {
       if (alive.current) setSwitching(false)
+      if (onBusy) onBusy(false)
     }
-  }, [repo, cwd, busy, t, onSwitched])
+  }, [repo, cwd, busy, t, onSwitched, onBusy])
 
   const rows = listing ? listing.branches : []
   const current = listing && listing.current
@@ -1690,7 +1700,7 @@ function BranchMenu({ repo, cwd, branch, disabled, onSwitched }) {
 // through the backend: a local branch of the same name is switched to AS IT IS, otherwise a
 // local tracking branch is created from the remote ref — the reply's `created` says which.
 // Same lifecycle as BranchMenu: one switch in flight, newest open wins, a dead pane stays mute.
-function RemoteBranchMenu({ repo, cwd, upstream, disabled, onSwitched }) {
+function RemoteBranchMenu({ repo, cwd, upstream, disabled, onSwitched, onBusy }) {
   const t = usePluginI18n(ID)
   const [open, setOpen] = useState(false)
   const [listing, setListing] = useState(null)
@@ -1728,6 +1738,7 @@ function RemoteBranchMenu({ repo, cwd, upstream, disabled, onSwitched }) {
     // `busy` is re-read here, not just at render: a mutation can start while the menu is open.
     if (!repo || !name || busy) return
     setSwitching(true)
+    if (onBusy) onBusy(true)
     try {
       const data = await api('/remote-branch', { repo, remote_branch: name, cwd: cwd || repo })
       if (!alive.current) return
@@ -1744,8 +1755,9 @@ function RemoteBranchMenu({ repo, cwd, upstream, disabled, onSwitched }) {
       host.notify({ kind: 'error', message: t('branch.remote.switchFailed', err.message) })
     } finally {
       if (alive.current) setSwitching(false)
+      if (onBusy) onBusy(false)
     }
-  }, [repo, cwd, busy, t, onSwitched])
+  }, [repo, cwd, busy, t, onSwitched, onBusy])
 
   const rows = listing ? listing.branches : []
   const current = listing && listing.current
@@ -1835,7 +1847,7 @@ function RemoteBranchMenu({ repo, cwd, upstream, disabled, onSwitched }) {
 // tag when push and pull disagree — the pushDefault-vs-upstream shape that made a push land
 // somewhere the pane never named. Read on repo change and again on open, never by a timer:
 // one switch in flight, newest load wins, a dead pane stays mute.
-function RemoteMenu({ repo, cwd, disabled, onChanged }) {
+function RemoteMenu({ repo, cwd, disabled, onChanged, onBusy }) {
   const t = usePluginI18n(ID)
   const [open, setOpen] = useState(false)
   const [listing, setListing] = useState(null)
@@ -1887,6 +1899,7 @@ function RemoteMenu({ repo, cwd, disabled, onChanged }) {
   const pick = useCallback(async (name) => {
     if (!repo || !name || busy) return
     setSwitching(true)
+    if (onBusy) onBusy(true)
     try {
       const data = await api('/remote', { repo, remote: name, cwd: cwd || repo })
       if (!alive.current) return
@@ -1899,8 +1912,9 @@ function RemoteMenu({ repo, cwd, disabled, onChanged }) {
       host.notify({ kind: 'error', message: t('remote.switchFailed', err.message) })
     } finally {
       if (alive.current) setSwitching(false)
+      if (onBusy) onBusy(false)
     }
-  }, [repo, cwd, busy, t, onChanged])
+  }, [repo, cwd, busy, t, onChanged, onBusy])
 
   const active = (listing && listing.active) || { push: '', pull: '' }
   const rows = listing ? listing.remotes : []
@@ -2702,17 +2716,7 @@ function GitPane() {
   const commitAndPush = useCallback(async () => {
     const committed = await doCommit(false)
     if (!committed) return
-    // The submodule's commit goes to its own remote first: the parent's gitlink only means
-    // something once the commit it records can be fetched by whoever clones the parent.
-    for (const sub of committed.submodules || []) {
-      const pushed = await run('push', '/push', { repo: sub.repo, cwd: base },
-        (d) => (d.verified ? t('toast.pushed', d.short) : t('toast.pushUnverified', d.short, d.ahead_after)), true)
-      if (!pushed) {
-        await refresh(repo, base)
-        toast(t('toast.submoduleNotPushed', sub.path), 'warning')
-        return
-      }
-    }
+    // Parent push already ships unpublished submodule commits first, then the gitlink.
     const pushed = await doPush()
     // The push's poke never ran: the commit still needs its probe reported.
     if (!pushed) { pokeCodingBar(); toast(t('toast.committedNotPushed'), 'warning') }
@@ -2740,7 +2744,8 @@ function GitPane() {
   const finishOperation = useCallback(async (action) => {
     if (!repo) return
     const data = await run('operation', '/operation', { repo, action, cwd: base },
-      (d) => t(action === 'abort' ? 'toast.opAborted' : 'toast.opContinued',
+      (d) => t(action === 'abort' ? 'toast.opAborted'
+        : action === 'skip' ? 'toast.opSkipped' : 'toast.opContinued',
         t(`operation.${d.operation}`)), true)
     if (data) await refresh(repo, base)
   }, [repo, base, run, t, refresh])
@@ -2938,6 +2943,10 @@ function GitPane() {
         cwd: base,
         branch: status ? status.branch : '',
         disabled: Boolean(busy) || Boolean(pending),
+        onBusy: (on) => {
+          blockedRef.current = on
+          setBusy(on ? 'branch' : '')
+        },
         onSwitched: () => {
           if (!repo) return
           invalidateFiles(repo)
@@ -2954,6 +2963,10 @@ function GitPane() {
         repo: repoReady ? repo : '',
         cwd: base,
         disabled: Boolean(busy) || Boolean(pending),
+        onBusy: (on) => {
+          blockedRef.current = on
+          setBusy(on ? 'branch' : '')
+        },
         onChanged: () => {
           if (!repo) return
           invalidateFiles(repo)
@@ -2971,6 +2984,10 @@ function GitPane() {
         cwd: base,
         upstream: status ? status.upstream : '',
         disabled: Boolean(busy) || Boolean(pending),
+        onBusy: (on) => {
+          blockedRef.current = on
+          setBusy(on ? 'branch' : '')
+        },
         onSwitched: () => {
           if (!repo) return
           invalidateFiles(repo)
@@ -2994,6 +3011,11 @@ function GitPane() {
               jsx(Button, { size: 'sm', disabled: Boolean(busy),
                 onClick: () => void finishOperation('continue'),
                 children: t('button.opContinue') }),
+              pending !== 'merge'
+                ? jsx(Button, { size: 'sm', variant: 'secondary', disabled: Boolean(busy),
+                    onClick: () => void finishOperation('skip'),
+                    children: t('button.opSkip') })
+                : null,
               jsx(Button, { size: 'sm', variant: 'secondary', disabled: Boolean(busy),
                 onClick: () => void finishOperation('abort'),
                 children: t('button.opAbort') })

@@ -2468,7 +2468,7 @@ class GitOpsTests(unittest.TestCase):
         broken.write_text("def broken(:\n", encoding="utf-8")
         try:
             setattr(plugin, "_GITOPS_PATH", str(broken))
-            plugin._gitops_mtime[0] = 0.0
+            plugin._gitops_mtime[0] = (0, 0)
             core = plugin._gitops_hot()
             self.assertTrue(hasattr(core, "scan"), "工具仍指向已加载的核心模块")
             self.assertTrue(hasattr(core, "status"))
@@ -2485,7 +2485,7 @@ class GitOpsTests(unittest.TestCase):
         scan_cache_before = plugin.gitops._SCAN_CACHE
         try:
             setattr(plugin, "_GITOPS_PATH", str(Path(PLUGIN_DIR) / "gitops.py"))
-            plugin._gitops_mtime[0] = 0.0
+            plugin._gitops_mtime[0] = (0, 0)
             core = plugin._gitops_hot()
             self.assertIs(core, plugin.gitops)
             self.assertIs(core._REPO_LOCKS, locks_before, "锁表必须跨 reload 延续")
@@ -2728,6 +2728,10 @@ class GitOpsTests(unittest.TestCase):
         self.assertGreater(post_ms, gitops.REST_BUDGET * 1000)
         self.assertGreaterEqual(post_ms - gitops.REST_BUDGET * 1000, 10_000,
                                 "留出回程与 JSON 的余量")
+        get_ms = int(re.findall(r"^const GET_TIMEOUT = (\d+)$", js, re.M)[0])
+        self.assertGreater(get_ms, gitops.GET_BUDGET * 1000)
+        self.assertGreaterEqual(get_ms - gitops.GET_BUDGET * 1000, 5_000,
+                                "GET 也要留出回程余量")
 
     def test_hot_reload_does_not_log_success_when_reload_fails(self):
         """reload 抛错时只保留 warning，不能再声称 reloaded。"""
@@ -2736,7 +2740,7 @@ class GitOpsTests(unittest.TestCase):
         real_path, real_mtime = plugin._GITOPS_PATH, plugin._gitops_mtime[0]
         try:
             setattr(plugin, "_GITOPS_PATH", str(PLUGIN_DIR / "gitops.py"))
-            plugin._gitops_mtime[0] = 0.0
+            plugin._gitops_mtime[0] = (0, 0)
             with mock.patch.object(plugin.importlib, "reload",
                                    side_effect=ImportError("boom")) as reload_mock:
                 with mock.patch.object(plugin.logger, "info") as info:
@@ -2948,6 +2952,149 @@ class GitOpsTests(unittest.TestCase):
         finally:
             gitops._run = real
         self.assertEqual(branches, {path: "main"}, branches)
+
+    def test_toplevel_cache_notices_a_nested_init(self):
+        """子目录先被缓存成父仓库后，在那里 git init 必须立刻解析到新根。"""
+        root = Path(tempfile.mkdtemp(prefix="gitops-nested-cache-"))
+        try:
+            parent = root / "parent"
+            parent.mkdir()
+            run("init", "-b", "main", str(parent), env=self.fx.env)
+            nested = parent / "nested"
+            nested.mkdir()
+            (nested / "b.txt").write_text("b\n", encoding="utf-8")
+            gitops._TOPLEVEL_CACHE.pop(os.path.normcase(os.path.normpath(str(nested))), None)
+            self.assertEqual(os.path.normcase(gitops.toplevel(str(nested))),
+                             os.path.normcase(gitops._canon(str(parent))))
+            run("init", "-b", "main", str(nested), env=self.fx.env)
+            self.assertEqual(os.path.normcase(gitops.toplevel(str(nested))),
+                             os.path.normcase(gitops._canon(str(nested))))
+            status = gitops.status(str(nested), str(root))
+            self.assertEqual(os.path.normcase(status["path"]),
+                             os.path.normcase(gitops._canon(str(nested))))
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_quoted_diff_paths_decode_utf8_octal(self):
+        """git 把非 ASCII 路径 quote 成八进制：files 列表必须还原成 UTF-8，不能留下乱码。"""
+        quoted = (
+            'diff --git "a/\\346\\226\\207\\344\\273\\266.txt" "b/\\346\\226\\207\\344\\273\\266.txt"\n'
+            '--- "a/\\346\\226\\207\\344\\273\\266.txt"\n'
+            '+++ "b/\\346\\226\\207\\344\\273\\266.txt"\n'
+        )
+        self.assertEqual(gitops._names_from_diff(quoted), ["文件.txt"])
+        self.assertEqual(gitops._unquote_git_path('"b/\\346\\226\\207\\344\\273\\266.txt"'),
+                         "b/文件.txt")
+
+    def test_pull_resolves_a_remote_name_that_contains_a_slash(self):
+        """upstream 为 foo/bar/main 时必须 fetch foo/bar，不能猜成 foo；旁边一个坏远端也不能拖死 pull。"""
+        origin = self.fx._bare("slash-remote-origin.git")
+        seed = self.fx._clone(self.fx.origin, "slash-remote-seed")
+        run("remote", "set-url", "origin", str(origin), cwd=seed, env=self.fx.env)
+        run("push", "-u", "origin", "main", cwd=seed, env=self.fx.env)
+        repo = self.fx._clone(origin, "slash-remote-work")
+        run("remote", "rename", "origin", "foo/bar", cwd=repo, env=self.fx.env)
+        run("remote", "add", "dead", str(self.fx.root / "missing-slash.git"),
+            cwd=repo, env=self.fx.env)
+        self.fx.write(seed, "slash.txt", "2\n")
+        run("add", "slash.txt", cwd=seed, env=self.fx.env)
+        run("commit", "-m", "feat: slash remote", cwd=seed, env=self.fx.env)
+        run("push", "origin", "HEAD", cwd=seed, env=self.fx.env)
+        pulled = gitops.pull(".", str(repo), "ff", False)
+        self.assertEqual(pulled["remote"], "foo/bar", pulled)
+        self.assertGreaterEqual(pulled["pulled"], 1, pulled)
+        self.assertEqual((repo / "slash.txt").read_text(encoding="utf-8"), "2\n")
+
+    def test_push_verifies_a_url_valued_push_remote(self):
+        """pushRemote 填 URL 时没有 refs/remotes 项，必须向该 URL ls-remote 校验。"""
+        origin = self.fx._bare("url-push-origin.git")
+        repo = self.fx._clone(self.fx.origin, "url-pushremote")
+        run("remote", "set-url", "origin", str(origin), cwd=repo, env=self.fx.env)
+        run("push", "-u", "origin", "main", cwd=repo, env=self.fx.env)
+        self.fx.write(repo, "url-push.txt", "u\n")
+        gitops.commit(".", ["url-push.txt"], "feat: url push", str(repo))
+        url = str(origin).replace("\\", "/")
+        run("config", "branch.main.pushRemote", url, cwd=repo, env=self.fx.env)
+        pushed = gitops.push(".", str(repo))
+        self.assertTrue(pushed["verified"], pushed)
+        self.assertEqual(pushed["ahead_after"], 0, pushed)
+
+    def test_explicit_pull_and_set_remote_follow_the_upstream_branch_name(self):
+        """本地 master 跟踪 origin/main：显式 pull / set_remote 必须对着 main，不能找 master。"""
+        repo = self.fx._clone(self.fx.origin, "rename-track")
+        run("branch", "-m", "master", cwd=repo, env=self.fx.env)
+        run("branch", "-u", "origin/main", cwd=repo, env=self.fx.env)
+        pulled = gitops.pull(".", str(repo), "ff", False, "origin")
+        self.assertEqual(pulled["remote"], "origin", pulled)
+        switched = gitops.set_remote(".", "origin", str(repo))
+        self.assertEqual(switched["upstream"], "origin/main", switched)
+
+    def test_pull_and_set_remote_on_another_remote_use_the_local_branch_name(self):
+        """本地 master 跟踪 origin/main：pull / set_remote 另一个远端 backup 用同名 master（同 _push 规则）。"""
+        repo = self.fx._clone(self.fx.origin, "other-remote-name")
+        run("branch", "-m", "master", cwd=repo, env=self.fx.env)
+        run("branch", "-u", "origin/main", cwd=repo, env=self.fx.env)
+        backup = self.fx._bare("other-remote-name-backup.git")
+        run("remote", "add", "backup", str(backup), cwd=repo, env=self.fx.env)
+        run("push", "backup", "master", cwd=repo, env=self.fx.env)
+        other = self.fx.root / "other-remote-name-other"
+        run("clone", "-b", "master", str(backup), str(other), env=self.fx.env)
+        (other / "b.txt").write_text("b\n", encoding="utf-8")
+        run("add", "b.txt", cwd=other, env=self.fx.env)
+        run("commit", "-m", "feat: backup 上的新提交", cwd=other, env=self.fx.env)
+        run("push", "origin", "master", cwd=other, env=self.fx.env)
+        pulled = gitops.pull(".", str(repo), "ff", False, "backup")
+        self.assertEqual(pulled["pulled"], 1, pulled)
+        self.assertEqual(run("rev-parse", "--abbrev-ref", "@{u}", cwd=repo,
+                             env=self.fx.env).stdout.strip(), "origin/main")
+        switched = gitops.set_remote(".", "backup", str(repo))
+        self.assertEqual(switched["upstream"], "backup/master", switched)
+        self.assertEqual(switched["push_remote"], "backup", switched)
+
+    def test_switch_remote_branch_creates_a_local_name_that_starts_with_a_dash(self):
+        """远程分支 origin/-f 必须能建成同名本地分支，-f 不能被当成 git 选项。"""
+        repo = self.fx._clone(self.fx.origin, "dash-remote-create")
+        sha = run("rev-parse", "HEAD", cwd=repo, env=self.fx.env).stdout.strip()
+        run("update-ref", "refs/remotes/origin/-f", sha, cwd=repo, env=self.fx.env)
+        try:
+            out = gitops.switch_remote_branch(".", "origin/-f", str(repo))
+            self.assertEqual(out["branch"], "-f", out)
+            self.assertTrue(out["created"], out)
+        finally:
+            run("switch", "--", "main", cwd=repo, env=self.fx.env, check=False)
+            run("update-ref", "-d", "refs/heads/-f", cwd=repo, env=self.fx.env, check=False)
+
+    def test_tool_depth_zero_is_not_rewritten_to_the_default(self):
+        """depth=0 是合法扫描深度，不能被 `or 6` 改成默认值。"""
+        plugin = load_plugin()
+        seen = []
+        real = plugin.gitops.scan
+
+        def spy(roots, depth=6, submodules=True, **kwargs):
+            seen.append(depth)
+            return {"roots": roots, "count": 0, "repos": []}
+
+        plugin.gitops.scan = spy
+        try:
+            plugin.register(_RegisterCtx())
+            handler = _RegisterCtx.last["git_repos"]
+            handler({"roots": [str(self.fx.work)], "depth": 0})
+        finally:
+            plugin.gitops.scan = real
+        self.assertEqual(seen, [0], seen)
+
+
+class _RegisterCtx:
+    last = {}
+
+    def session_cwd(self):
+        return "."
+
+    def register_tool(self, name, **kwargs):
+        _RegisterCtx.last[name] = kwargs["handler"]
+
+    def emit_to_session(self, *args, **kwargs):
+        return False
 
 
 if __name__ == "__main__":

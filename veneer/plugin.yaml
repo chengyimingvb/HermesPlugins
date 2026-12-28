@@ -27,8 +27,9 @@ description: >-
   newchat makes a New chat click look like an instant switch: the sidebar
   row, a project +, an empty project's row, an agent-card + or the tab-strip +
   immediately selects a loading new chat (ghost tab takes the selected fill,
-  the old tab and sidebar row drop theirs) and covers the current chat
-  (opaque cover with a centred spinner, "Opening new chat…" pill). The cover
+  the old tab and sidebar row drop theirs) and covers the chat column the click
+  came from (opaque cover with a centred spinner, "Opening new chat…" pill;
+  another visible column stays interactive). The cover
   stays while session.create or the new surface is still switching, and lifts
   only when the new chat is actually on screen — a silently adopted tab is
   not enough, so the previous conversation never flashes back. A strip + on

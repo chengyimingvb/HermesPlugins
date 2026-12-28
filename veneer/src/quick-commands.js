@@ -323,7 +323,7 @@ const MESSAGES = {
       intro:
         '配置输入框旁「快捷指令」按钮打开的面板中的指令。名称不能为空；提示词和关联技能至少填一个，两者都空的条目不会保存。点一条指令把同名标签（如 执行）插进输入框，发送时展开成提示词；关联了技能时再把 / 技能名 放到消息最前面。',
       labelPlaceholder: '名称，例如：执行',
-      promptPlaceholder: '点击后追加到输入框的提示词',
+      promptPlaceholder: '发送时展开的提示词',
       noSkill: '不使用技能 / 命令',
       skillHint: '关联技能或内置命令（如 /plan）：发送时把 /名称 放到消息最前面，提示词就是给它的指令；消息本身以 / 开头时不加。',
       add: '添加指令',
@@ -800,6 +800,7 @@ const ICON =
 let observer = null
 let scanQueued = false
 let moduleDisposed = false
+let ctxRef = null
 /** The one open panel: { panel, dock, button, target } or null. */
 let activePanel = null
 
@@ -892,7 +893,17 @@ function notifyInsertError() {
   }
 }
 
-function pickCommand(command, target) {
+function draftWithToken(current, token) {
+  const base = typeof current === 'string' ? current : ''
+  const sep = base && !base.endsWith('\n') ? '\n\n' : ''
+
+  return `${base}${sep}${token} `
+}
+
+function pickCommand(command, fallbackTarget) {
+  const live = livePanel()
+  const target = focusedSession() || (live && live.target) || fallbackTarget || 'new'
+
   closePanel()
 
   const token = chipToken(command && command.label)
@@ -917,12 +928,15 @@ function pickCommand(command, target) {
     // insertText). `insertText` trims its input, so it cannot carry the
     // trailing space we need: the ref value is `\S+`, and typing right after
     // the chip without a separator would fuse into another label.
-    applied = Promise.resolve(composer.getDraft(target)).then(current => {
-      const base = typeof current === 'string' ? current : ''
-      const sep = base && !base.endsWith('\n') ? '\n\n' : ''
+    // A second read right before the write picks up keystrokes that landed
+    // while the first getDraft was in flight.
+    applied = Promise.resolve(composer.getDraft(target)).then(first =>
+      Promise.resolve(composer.getDraft(target)).then(second => {
+        const latest = typeof second === 'string' ? second : first
 
-      return composer.setDraft(target, `${base}${sep}${token} `)
-    })
+        return composer.setDraft(target, draftWithToken(latest, token))
+      })
+    )
   } catch {
     notifyInsertError()
 
@@ -1011,7 +1025,78 @@ function buildPanel(target) {
   return panel
 }
 
+let dismissOffs = []
+
+function stopDismissWatch() {
+  for (const off of dismissOffs) {
+    try {
+      if (typeof off === 'function') {
+        off()
+      }
+    } catch {
+      // best-effort
+    }
+  }
+
+  dismissOffs = []
+}
+
+function startDismissWatch() {
+  stopDismissWatch()
+
+  if (typeof document === 'undefined') {
+    return
+  }
+
+  const onKey = event => {
+    if (event && event.key === 'Escape') {
+      closePanel()
+    }
+  }
+
+  const onPointer = event => {
+    const live = livePanel()
+
+    if (!live) {
+      return
+    }
+
+    const target = event && event.target
+
+    if (target && typeof target.closest === 'function') {
+      if (target.closest(`[${PANEL_ATTR}]`) || target.closest(`[${BUTTON_ATTR}]`)) {
+        return
+      }
+    }
+
+    closePanel()
+  }
+
+  const listen = (type, listener) => {
+    if (ctxRef && typeof ctxRef.addEventListener === 'function') {
+      dismissOffs.push(ctxRef.addEventListener(document, type, listener, true))
+      return
+    }
+
+    if (typeof document.addEventListener !== 'function') {
+      return
+    }
+
+    document.addEventListener(type, listener, true)
+    dismissOffs.push(() => {
+      if (typeof document.removeEventListener === 'function') {
+        document.removeEventListener(type, listener, true)
+      }
+    })
+  }
+
+  listen('keydown', onKey)
+  listen('pointerdown', onPointer)
+}
+
 function closePanel() {
+  stopDismissWatch()
+
   if (activePanel && activePanel.panel && typeof activePanel.panel.remove === 'function') {
     activePanel.panel.remove()
   }
@@ -1056,6 +1141,7 @@ function openPanelFor(button, dock) {
 
   activePanel = { panel, dock, button, target }
   openButton(button)
+  startDismissWatch()
 
   return true
 }
@@ -1234,8 +1320,18 @@ function batchTouchesComposer(records) {
 
     if (removed) {
       for (const node of removed) {
-        if (node && node.nodeType === 1) {
+        if (nodeTouchesComposer(node)) {
           return true
+        }
+
+        if (node && node.nodeType === 1 && typeof node.matches === 'function') {
+          try {
+            if (node.matches(`[${BUTTON_ATTR}], [${PANEL_ATTR}]`)) {
+              return true
+            }
+          } catch {
+            return true
+          }
         }
       }
     }
@@ -1245,18 +1341,29 @@ function batchTouchesComposer(records) {
 }
 
 function startObserver() {
-  if (typeof document === 'undefined' || !document.body || typeof MutationObserver !== 'function') {
+  if (typeof document === 'undefined' || !document.body) {
     return
   }
 
-  try {
-    observer = new MutationObserver(records => {
-      if (!batchTouchesComposer(records)) {
-        return
-      }
+  const onMutations = records => {
+    if (!batchTouchesComposer(records)) {
+      return
+    }
 
-      queueScan()
-    })
+    queueScan()
+  }
+
+  try {
+    if (ctxRef && typeof ctxRef.observeMutations === 'function') {
+      observer = { disconnect: ctxRef.observeMutations(onMutations, { childList: true, subtree: true }) }
+      return
+    }
+
+    if (typeof MutationObserver !== 'function') {
+      return
+    }
+
+    observer = new MutationObserver(onMutations)
     observer.observe(document.body, { childList: true, subtree: true })
   } catch {
     observer = null
@@ -1293,6 +1400,10 @@ function SettingsPage() {
   const [draft, setDraft] = useState(() => readPrefsFrom(saved))
   // One row expanded at a time; every row starts collapsed to a single line.
   const [editing, setEditing] = useState(null)
+
+  useEffect(() => {
+    setDraft(readPrefsFrom(saved))
+  }, [saved])
 
   // The picker lists exactly the slash skills the backend offers right now.
   useEffect(() => {
@@ -1523,6 +1634,7 @@ export default {
   settings: SettingsPage,
   register(ctx) {
     store = ctx.storage
+    ctxRef = ctx
     $prefs.set(readPrefs())
     moduleDisposed = false
     activePanel = null
@@ -1638,6 +1750,7 @@ export default {
 
         closePanel()
         removeButtons()
+        ctxRef = null
 
         if (style && typeof style.remove === 'function') {
           style.remove()

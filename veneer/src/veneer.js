@@ -10,7 +10,7 @@
  *   fade    — transcript fades in when switching chats (chat-switch-fade)
  *   newchat — instant feedback for the sidebar New chat click (newchat)
  *   tabs    — close-other-chat-tabs button at the end of the tab strip (tabs)
- *   commands — configurable quick commands in the composer "+" menu (quick-commands)
+ *   commands — configurable quick commands beside the composer "+" (quick-commands)
  *
  * Each module keeps its own lexical scope (a factory function) and its own
  * teardown. One Settings page (Settings ▸ Plugins ▸ Veneer) carries the seven
@@ -132,7 +132,7 @@ const VENEER_MESSAGES = {
       },
       commands: {
         label: 'Quick commands (bolt button beside composer +)',
-        hint: 'Adds a bolt button right of the composer + that opens a panel of the configured commands; picking one drops its /name chip into the input, and the prompt replaces it on send. Edit label / command name / colour / prompt below.'
+        hint: 'Adds a bolt button right of the composer + that opens a panel of the configured commands; picking one drops a chip showing its own name into the input, and the prompt replaces it on send. Edit label / colour / prompt / bound skill below.'
       }
     },
     enable: 'Enable this feature',
@@ -234,7 +234,11 @@ function VeneerSettingsPage({ modules }) {
                     children: [
                       jsx(Checkbox, {
                         checked: Boolean(draft[ns]),
-                        onCheckedChange: value => setDraft(previous => ({ ...previous, [ns]: value === true }))
+                        onCheckedChange: value => {
+                          const next = { ...draft, [ns]: value === true }
+                          setDraft(next)
+                          saveSwitches(next)
+                        }
                       }),
                       jsx('span', { className: 'text-xs font-medium', children: t('enable') })
                     ]
@@ -298,7 +302,84 @@ function readLegacyPrefs(pluginId, key) {
   }
 }
 
-function createModuleScope(ctx, ns, legacyId, offs) {
+function createMutationHub() {
+  const subscribers = new Set()
+  let observer = null
+
+  const dispatch = records => {
+    for (const sub of [...subscribers]) {
+      try {
+        sub.callback(records)
+      } catch (error) {
+        console.warn('[veneer] mutation listener', error instanceof Error ? error.message : error)
+      }
+    }
+  }
+
+  const observe = () => {
+    if (typeof MutationObserver !== 'function' || typeof document === 'undefined') {
+      return
+    }
+
+    if (!observer) {
+      observer = new MutationObserver(dispatch)
+    } else {
+      observer.disconnect()
+    }
+
+    if (!subscribers.size) {
+      return
+    }
+
+    const wantsChildList = [...subscribers].some(sub => sub.options.childList !== false)
+    const wantsAttributes = [...subscribers].some(sub => sub.options.attributes)
+    const filters = new Set()
+    let filterAll = false
+
+    for (const sub of subscribers) {
+      if (!sub.options.attributes) {
+        continue
+      }
+
+      if (!Array.isArray(sub.options.attributeFilter)) {
+        filterAll = true
+        break
+      }
+
+      for (const name of sub.options.attributeFilter) {
+        filters.add(name)
+      }
+    }
+
+    const options = { subtree: true, childList: wantsChildList, attributes: wantsAttributes }
+
+    if (wantsAttributes && !filterAll) {
+      options.attributeFilter = [...filters]
+    }
+
+    observer.observe(document.documentElement || document.body, options)
+  }
+
+  return {
+    subscribe(callback, options) {
+      const sub = { callback, options: options && typeof options === 'object' ? options : { childList: true, subtree: true } }
+      subscribers.add(sub)
+      observe()
+
+      return () => {
+        subscribers.delete(sub)
+        observe()
+      }
+    },
+    dispose() {
+      subscribers.clear()
+      observer?.disconnect()
+      observer = null
+    }
+  }
+}
+
+function createModuleScope(ctx, ns, legacyId, offs, mutations) {
   // Every cleanup is tracked so disabling one module disposes exactly its own resources.
   // The returned canceller un-registers itself too, and a one-shot timer drops its cleanup
   // the moment it fires: streaming arms ~6 timers a second (1s tick + 200ms repaints), and
@@ -405,6 +486,10 @@ function createModuleScope(ctx, ns, legacyId, offs) {
         return (element, type, listener, options) => remember(target.addEventListener(element, type, listener, options))
       }
 
+      if (prop === 'observeMutations' && mutations) {
+        return (callback, options) => remember(mutations.subscribe(callback, options))
+      }
+
       const value = Reflect.get(target, prop, target)
 
       return typeof value === 'function' ? value.bind(target) : value
@@ -464,6 +549,7 @@ export default {
       })
     }
 
+    const mutations = createMutationHub()
     const active = new Map()
 
     const stopModule = ns => {
@@ -494,7 +580,7 @@ export default {
       }
 
       const offs = []
-      const scope = createModuleScope(ctx, ns, LEGACY_PLUGIN[ns], offs)
+      const scope = createModuleScope(ctx, ns, LEGACY_PLUGIN[ns], offs, mutations)
 
       try {
         modules[ns].register(scope)
@@ -533,6 +619,8 @@ export default {
         for (const ns of [...active.keys()]) {
           stopModule(ns)
         }
+
+        mutations.dispose()
       })
     }
   }

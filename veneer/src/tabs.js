@@ -307,7 +307,9 @@ function createButton() {
   btn.addEventListener('click', event => {
     event.preventDefault()
     event.stopPropagation()
-    closeTargets(document)
+    const strip =
+      typeof btn.closest === 'function' ? btn.closest(STRIP_SEL) : btn.parentNode && btn.parentNode.closest?.(STRIP_SEL)
+    closeTargets(strip || btn.parentNode || document)
   })
 
   return btn
@@ -464,19 +466,23 @@ export default {
 
     let observer = null
 
-    if (typeof MutationObserver === 'function') {
-      observer = new MutationObserver(records => {
-        if (isRelevant(records)) {
-          paint()
-        }
-      })
+    const tabsWatch = {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      attributeFilter: ['data-active', 'data-state', 'role', 'class', 'aria-hidden']
+    }
+    const onMutations = records => {
+      if (isRelevant(records)) {
+        paint()
+      }
+    }
 
-      observer.observe(document.documentElement || document.body, {
-        subtree: true,
-        childList: true,
-        attributes: true,
-        attributeFilter: ['data-active', 'data-state', 'role', 'class', 'aria-hidden']
-      })
+    if (typeof ctx.observeMutations === 'function') {
+      observer = { disconnect: ctx.observeMutations(onMutations, tabsWatch) }
+    } else if (typeof MutationObserver === 'function') {
+      observer = new MutationObserver(onMutations)
+      observer.observe(document.documentElement || document.body, tabsWatch)
     }
 
     paint()

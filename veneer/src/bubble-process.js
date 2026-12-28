@@ -29,8 +29,8 @@
  *
  * Data: host.state atoms + gateway events, same latch (the
  * gateway's `busy` drops between two tool calls; the turn is held by its own
- * live signals and closed after `settleMs` of silence). Only the FOCUSED chat
- * narrates.
+ * live signals and closed after `settleMs` of silence). The focused chat
+ * narrates from gateway events; other visible panes get a DOM-derived line.
  *
  * Cost: one deadline timer per close window while a turn is open, one 1s tick
  * while the line is mounted, and a debounced repaint on transcript mutations.
@@ -38,7 +38,7 @@
  * react/jsx-runtime resolve.
  */
 
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 import { atom, host, usePluginI18n, useValue, Button, Input } from '@hermes/plugin-sdk'
 
@@ -548,6 +548,9 @@ function SettingsPage() {
   const t = (key, ...args) => rawT(`${I18N_NS}.${key}`, ...args)
   const settings = useValue($prefs)
   const [draft, setDraft] = useState(settings)
+  useEffect(() => {
+    setDraft(settings)
+  }, [settings])
   const set = key => event => setDraft(previous => ({ ...previous, [key]: event.target.value }))
   const toggle = key => event => setDraft(previous => ({ ...previous, [key]: event.target.checked }))
   const checkbox = (key, text) =>
@@ -796,13 +799,36 @@ export default {
       return { surfaces, threads }
     }
 
+    const readFocusAtom = name => {
+      const atom = host.state && host.state[name]
+
+      return atom && typeof atom.get === 'function' ? atom.get() : null
+    }
+
+    let lastFocused = readFocusAtom('focusedSessionId')
+    let lastSettledStored = readFocusAtom('focusedStoredSessionId')
+
+    /** Stored id used to pick the focused surface. Core moves
+     *  focusedStoredSessionId before focusedSessionId while a resume is in
+     *  flight; until the runtime catches up, keep painting the last settled
+     *  chat so the status line does not jump onto the newly selected tile. */
+    const settledStoredId = () => {
+      const runtime = readFocusAtom('focusedSessionId')
+
+      if (runtime === lastFocused) {
+        return lastSettledStored
+      }
+
+      return readFocusAtom('focusedStoredSessionId') ?? lastSettledStored
+    }
+
     /** The focused chat surface chosen from layout attributes only (no getClientRects). */
     const focusedSurface = surfaces => {
       if (typeof document === 'undefined') {
         return null
       }
 
-      const stored = host.state.focusedStoredSessionId?.get?.() ?? null
+      const stored = settledStoredId()
       const tileAnchor = stored ? `session-tile:${stored}` : null
       const list = surfaces || [...document.querySelectorAll('[data-chat-surface]')]
 
@@ -1451,6 +1477,8 @@ export default {
         if (target) {
           ensureLine(target.anchor)
           paintText()
+        } else if (line) {
+          resetLine()
         }
       } else if (line) {
         resetLine()
@@ -1518,49 +1546,57 @@ export default {
     // same frame, before paint — so React re-rendering the bubble never leaves
     // a visible gap. It runs even when the focused chat is idle: another pane
     // may be running.
+    const onMutations = records => {
+      if (disposed) {
+        return
+      }
+
+      if (records.every(record => isOwnLineTarget(record.target))) {
+        return
+      }
+
+      // A removed ancestor (a route unmounting mid-turn) takes the line's
+      // parent with it: the record target sits outside any chat selector,
+      // so the chat-mutation filter below would drop the batch and skip
+      // the promised same-microtask repair. The detached check is pure
+      // isConnected/parentNode reads — no selector queries — so it runs
+      // first and unrelated panels still pay nothing.
+      if (anyLineDetached()) {
+        paint()
+
+        return
+      }
+
+      if (!isChatMutationBatch(records)) {
+        return
+      }
+
+      const activeWatch =
+        $turn.get() || paneStates.size > 0 || Boolean(line && line.el && line.el.parentNode)
+
+      if (activeWatch && addsAnchor(records)) {
+        paint()
+
+        return
+      }
+
+      if (structuresChanged(records)) {
+        scheduleRepaint()
+      }
+    }
+
     const observer =
-      typeof document !== 'undefined' && typeof MutationObserver !== 'undefined'
-        ? new MutationObserver(records => {
-            if (disposed) {
-              return
-            }
+      typeof document === 'undefined'
+        ? null
+        : typeof ctx.observeMutations === 'function'
+          ? { disconnect: ctx.observeMutations(onMutations, { childList: true, subtree: true }) }
+          : typeof MutationObserver !== 'undefined'
+            ? new MutationObserver(onMutations)
+            : null
 
-            if (records.every(record => isOwnLineTarget(record.target))) {
-              return
-            }
-
-            // A removed ancestor (a route unmounting mid-turn) takes the line's
-            // parent with it: the record target sits outside any chat selector,
-            // so the chat-mutation filter below would drop the batch and skip
-            // the promised same-microtask repair. The detached check is pure
-            // isConnected/parentNode reads — no selector queries — so it runs
-            // first and unrelated panels still pay nothing.
-            if (anyLineDetached()) {
-              paint()
-
-              return
-            }
-
-            if (!isChatMutationBatch(records)) {
-              return
-            }
-
-            const activeWatch =
-              $turn.get() || paneStates.size > 0 || Boolean(line && line.el && line.el.parentNode)
-
-            if (activeWatch && addsAnchor(records)) {
-              paint()
-
-              return
-            }
-
-            if (structuresChanged(records)) {
-              scheduleRepaint()
-            }
-          })
-        : null
-
-    observer?.observe(document.body, { childList: true, subtree: true })
+    if (observer && typeof observer.observe === 'function') {
+      observer.observe(document.body, { childList: true, subtree: true })
+    }
 
     if (typeof document !== 'undefined') {
       document.addEventListener('click', blockWorkFoldToggle, true)
@@ -1577,7 +1613,10 @@ export default {
     const isMine = event => {
       const eventSession = event?.session_id
       const focused = host.state.focusedSessionId.get()
-      return !focused || !eventSession || focused === eventSession
+      // Unscoped frames follow the focused chat (core's pin). A scoped frame
+      // is ours only when a focused runtime exists and matches: with no
+      // focused session, background chats must not drive the status line.
+      return !eventSession || Boolean(focused && focused === eventSession)
     }
 
     /** In-flight tool counts per session (not focus-scoped: the count follows the call). */
@@ -1736,13 +1775,13 @@ export default {
     }
 
     let wasFocusedBusy = focusedBusy()
-    let lastFocused = host.state.focusedSessionId.get()
 
     const syncBusy = () => {
       const focused = host.state.focusedSessionId.get()
 
       if (focused !== lastFocused) {
         lastFocused = focused
+        lastSettledStored = readFocusAtom('focusedStoredSessionId')
         setActivity('')
 
         // The line lives in ONE chat's transcript: a focus switch must not carry
@@ -1946,8 +1985,11 @@ export default {
       host.state.busy,
       host.state.busyBySession,
       host.state.focusedSessionId,
+      host.state.focusedStoredSessionId,
       host.state.awaitingResponse
-    ].map(state => state.subscribe(syncBusy))
+    ]
+      .filter(state => state && typeof state.subscribe === 'function')
+      .map(state => state.subscribe(syncBusy))
 
     if (typeof ctx.onDispose === 'function') {
       ctx.onDispose(() => {
