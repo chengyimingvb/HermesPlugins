@@ -452,7 +452,8 @@ def operation(payload: dict = Body(...)) -> dict[str, Any]:
 
 @router.post("/discard")
 def discard(payload: dict = Body(...)) -> dict[str, Any]:
-    """Throw away work-tree changes for the selected tracked paths (UI asks first)."""
+    """Throw away work-tree changes for the selected paths — tracked ones restore, new ones
+    are deleted (UI asks first)."""
     return _mutating("discard", "discard", payload.get("repo") or ".",
                      payload.get("paths") or [], _base(payload.get("cwd")))
 

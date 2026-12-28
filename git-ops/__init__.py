@@ -262,12 +262,13 @@ _TOOLS = [
     }, "🩹"),
     ("git_discard", {
         "name": "git_discard",
-        "description": "Throw away work-tree changes for explicit tracked paths (index and work tree "
-                       "back to HEAD). Irreversible. A selected directory restores every tracked "
-                       "change under it. A new file (untracked, or staged and never "
-                       "committed) is never deleted — it is only unstaged and reported in 'skipped'; "
-                       "a selected rename restores both sides, and 'still_dirty' lists whatever "
-                       "stayed dirty.",
+        "description": "Throw away work-tree changes for explicit paths (index and work tree back "
+                       "to HEAD), and delete uncommitted new files picked with them (untracked, or "
+                       "staged and never committed — unstaged first, then removed; files "
+                       ".gitignore hides are not listed and never touched). Irreversible. A "
+                       "selected directory discards every change under it, and directories the "
+                       "deletion empties go too. A selected rename restores both sides, and "
+                       "'still_dirty' lists whatever stayed dirty.",
         "parameters": {"type": "object", "properties": {
             "repo": _REPO,
             "paths": _PATHS,

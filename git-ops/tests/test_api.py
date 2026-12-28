@@ -361,8 +361,7 @@ def main() -> int:
         r = client.get(f"{BASE}/commit", params={"repo": ".", "cwd": work})
         check("POST-only routes reject GET", r.status_code == 405, r.status_code)
 
-        # discard: tracked paths restore, untracked paths are skipped (never deleted,
-        # never fatal) — one new file must not block the edits picked next to it.
+        # discard: tracked paths restore, and a new file picked beside them is deleted too.
         (fx.work / "readme.txt").write_text("dirty\n", encoding="utf-8")
         r = client.post(f"{BASE}/discard", json={"repo": ".", "paths": ["readme.txt"],
                                                  "cwd": work}).json()
@@ -373,21 +372,21 @@ def main() -> int:
         r = client.post(f"{BASE}/discard",
                         json={"repo": ".", "paths": ["readme.txt", "api-untracked.txt"],
                               "cwd": work}).json()
-        check("POST /discard skips untracked and still restores the tracked path",
-              r.get("ok") and r["data"]["discarded"] == ["readme.txt"]
-              and r["data"]["skipped"] == ["api-untracked.txt"]
+        check("POST /discard deletes the untracked path and restores the tracked one",
+              r.get("ok") and sorted(r["data"]["discarded"]) == ["api-untracked.txt", "readme.txt"]
+              and r["data"]["skipped"] == []
               and r["data"]["still_dirty"] == []
-              and (fx.work / "api-untracked.txt").exists(), r)
+              and not (fx.work / "api-untracked.txt").exists(), r)
+        fx.write(fx.work, "api-untracked.txt", "u\n")
         r = client.post(f"{BASE}/discard", json={"repo": ".", "paths": ["api-untracked.txt"],
                                                  "cwd": work}).json()
-        check("POST /discard on untracked only is a no-op, not an error",
-              r.get("ok") and r["data"]["discarded"] == []
-              and r["data"]["skipped"] == ["api-untracked.txt"]
-              and (fx.work / "api-untracked.txt").exists(), r)
-        (fx.work / "api-untracked.txt").unlink()
+        check("POST /discard on untracked only deletes it",
+              r.get("ok") and r["data"]["discarded"] == ["api-untracked.txt"]
+              and r["data"]["skipped"] == []
+              and not (fx.work / "api-untracked.txt").exists(), r)
 
-        # A selected directory expands to the files under it: the tracked changes restore,
-        # the new files stay on disk and are reported one by one (never as the directory).
+        # A selected directory expands to the files under it: the tracked changes restore and
+        # the new files under it are deleted one by one (never reported as the directory).
         fx.write(fx.work, "api-dir/tracked.txt", "v1\n")
         r = client.post(f"{BASE}/commit", json={"repo": ".", "paths": ["api-dir/tracked.txt"],
                                                 "message": "feat(api): 增加目录用例",
@@ -399,27 +398,23 @@ def main() -> int:
         r = client.post(f"{BASE}/discard", json={"repo": ".", "paths": ["api-dir"],
                                                  "cwd": work}).json()
         check("POST /discard accepts a directory and restores its tracked changes",
-              r.get("ok") and r["data"]["discarded"] == ["api-dir/tracked.txt"]
+              r.get("ok") and sorted(r["data"]["discarded"]) == ["api-dir/new.txt", "api-dir/tracked.txt"]
               and (fx.work / "api-dir/tracked.txt").read_text(encoding="utf-8") == "v1\n"
               and r["data"]["still_dirty"] == [], r)
-        check("POST /discard keeps the new files under that directory",
-              r.get("ok") and r["data"]["skipped"] == ["api-dir/new.txt"]
-              and (fx.work / "api-dir/new.txt").exists(), r)
-        (fx.work / "api-dir/new.txt").unlink()
+        check("POST /discard deletes the new files under that directory",
+              r.get("ok") and r["data"]["skipped"] == []
+              and not (fx.work / "api-dir/new.txt").exists(), r)
 
-        # A staged-but-never-committed file is a NEW file too: the same call must leave it
-        # on disk (unstaged) instead of deleting it.
+        # A staged-but-never-committed file is a NEW file too: unstaged and deleted.
         fx.write(fx.work, "api-staged-new.txt", "n\n")
         run("add", "api-staged-new.txt", cwd=fx.work, env=fx.env)
-        try:
-            r = client.post(f"{BASE}/discard", json={"repo": ".", "paths": ["api-staged-new.txt"],
-                                                     "cwd": work}).json()
-            check("POST /discard keeps a staged new file",
-                  r.get("ok") and r["data"]["discarded"] == []
-                  and r["data"]["skipped"] == ["api-staged-new.txt"]
-                  and (fx.work / "api-staged-new.txt").exists(), r)
-        finally:
-            (fx.work / "api-staged-new.txt").unlink()
+        r = client.post(f"{BASE}/discard", json={"repo": ".", "paths": ["api-staged-new.txt"],
+                                                 "cwd": work}).json()
+        check("POST /discard deletes a staged new file",
+              r.get("ok") and r["data"]["discarded"] == ["api-staged-new.txt"]
+              and r["data"]["skipped"] == []
+              and r["data"]["still_dirty"] == []
+              and not (fx.work / "api-staged-new.txt").exists(), r)
 
         # GUI bridges (TortoiseGit + editor): stub the process so no window opens.
         bridge = api._bridge()

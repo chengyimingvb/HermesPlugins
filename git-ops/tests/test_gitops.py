@@ -1470,22 +1470,31 @@ class GitOpsTests(unittest.TestCase):
         finally:
             shutil.rmtree(root, ignore_errors=True)
 
-    def test_discard_never_deletes_a_staged_new_file(self):
-        """只 add 过、还没提交的新文件：放弃只取消暂存，绝不删除（restore --source=HEAD 会删）。"""
+    def test_discard_deletes_a_staged_new_file(self):
+        """只 add 过、还没提交的新文件：HEAD 没有它可还原，放弃就取消暂存并把文件删掉。"""
         work = str(self.fx.work)
-        name = "keep-new.txt"
+        name = "gone-new.txt"
         self.fx.write(self.fx.work, name, "brand new\n")
         run("add", name, cwd=self.fx.work, env=self.fx.env)
-        try:
-            result = gitops.discard(".", [name], work)
-            self.assertEqual(result["skipped"], [name], result)
-            self.assertEqual(result["discarded"], [], result)
-            self.assertEqual(result["still_dirty"], [], result)
-            self.assertTrue((self.fx.work / name).exists())
-            self.assertEqual(run("status", "--porcelain", "--", name, cwd=self.fx.work,
-                                 env=self.fx.env).stdout.strip(), "?? " + name)
-        finally:
-            os.remove(self.fx.work / name)
+        result = gitops.discard(".", [name], work)
+        self.assertEqual(result["discarded"], [name], result)
+        self.assertEqual(result["skipped"], [], result)
+        self.assertEqual(result["still_dirty"], [], result)
+        self.assertFalse((self.fx.work / name).exists())
+        self.assertEqual(run("status", "--porcelain", "--", name, cwd=self.fx.work,
+                             env=self.fx.env).stdout.strip(), "")
+
+    def test_discard_removes_an_untracked_nested_repository_directory(self):
+        """status 把未跟踪的嵌套仓库只报一条 `dir/`：放弃要把整个目录删掉，不能只当文件删。"""
+        work = str(self.fx.work)
+        nested = self.fx.work / "nested-probe"
+        nested.mkdir()
+        run("init", "-b", "main", str(nested), env=self.fx.env)
+        (nested / "x.txt").write_text("x\n", encoding="utf-8")
+        result = gitops.discard(".", ["nested-probe"], work)
+        self.assertEqual(result["skipped"], [], result)
+        self.assertEqual(result["still_dirty"], [], result)
+        self.assertFalse(nested.exists())
 
     def test_discard_undoes_a_staged_rename(self):
         """选中改名行放弃：目标删掉、源恢复，整体回到 HEAD——只动目标会留下 ``D 源``。"""
@@ -1517,18 +1526,17 @@ class GitOpsTests(unittest.TestCase):
             run("add", "discard-dir/staged-new.txt", cwd=self.fx.work, env=self.fx.env)
             result = gitops.discard(".", ["discard-dir"], work)
             self.assertEqual(sorted(result["discarded"]),
-                             ["discard-dir/gone.txt", "discard-dir/tracked.txt"], result)
-            self.assertEqual(sorted(result["skipped"]),
-                             ["discard-dir/fresh.txt", "discard-dir/staged-new.txt"], result)
+                             ["discard-dir/fresh.txt", "discard-dir/gone.txt",
+                              "discard-dir/staged-new.txt", "discard-dir/tracked.txt"], result)
+            self.assertEqual(result["skipped"], [], result)
             self.assertEqual(result["still_dirty"], [], result)
             self.assertEqual((base / "tracked.txt").read_text(encoding="utf-8"), "v1\n")
             self.assertEqual((base / "gone.txt").read_text(encoding="utf-8"), "bye\n")
-            # New files under a selected directory are only unstaged, never deleted.
-            self.assertTrue((base / "fresh.txt").exists())
-            self.assertTrue((base / "staged-new.txt").exists())
-            self.assertEqual(run("status", "--porcelain", "--", "discard-dir/staged-new.txt",
-                                 cwd=self.fx.work, env=self.fx.env).stdout.strip(),
-                             "?? discard-dir/staged-new.txt")
+            # New files under a selected directory go with the tracked work.
+            self.assertFalse((base / "fresh.txt").exists())
+            self.assertFalse((base / "staged-new.txt").exists())
+            self.assertEqual(run("status", "--porcelain", "--", "discard-dir", cwd=self.fx.work,
+                                 env=self.fx.env).stdout.strip(), "")
             # A trailing slash is the same selection.
             self.fx.write(self.fx.work, "discard-dir/tracked.txt", "v3\n")
             result = gitops.discard(".", ["discard-dir/"], work)
@@ -1536,6 +1544,25 @@ class GitOpsTests(unittest.TestCase):
             self.assertEqual((base / "tracked.txt").read_text(encoding="utf-8"), "v1\n")
         finally:
             shutil.rmtree(base, ignore_errors=True)
+
+    def test_discard_deletes_new_files_and_prunes_their_empty_directory(self):
+        """目录里全是新文件：删掉后留下的空目录一起清掉；被忽略的文件不列不删。"""
+        work = str(self.fx.work)
+        self.fx.write(self.fx.work, ".gitignore", "kept.log\n")
+        try:
+            self.fx.write(self.fx.work, "only-new/a.txt", "a\n")
+            self.fx.write(self.fx.work, "only-new/deep/b.txt", "b\n")
+            self.fx.write(self.fx.work, "only-new/kept.log", "ignored\n")
+            result = gitops.discard(".", ["only-new"], work)
+            self.assertEqual(sorted(result["discarded"]),
+                             ["only-new/a.txt", "only-new/deep/b.txt"], result)
+            self.assertEqual(result["skipped"], [], result)
+            self.assertTrue((self.fx.work / "only-new" / "kept.log").exists())
+            self.assertFalse((self.fx.work / "only-new" / "a.txt").exists())
+            self.assertFalse((self.fx.work / "only-new" / "deep").exists())
+        finally:
+            os.remove(self.fx.work / ".gitignore")
+            shutil.rmtree(self.fx.work / "only-new", ignore_errors=True)
 
     def test_pull_rebase_replays_local_commits_when_diverged(self):
         """mode='rebase' 才是 diverge 的出口：ff 拒绝，rebase 把本地提交重放到上游之上。"""
@@ -2122,27 +2149,27 @@ class GitOpsTests(unittest.TestCase):
         self.assertEqual(result["still_dirty"], [])
         self.assertEqual(result["skipped"], [])
         self.assertEqual((self.fx.work / "keep.txt").read_text(encoding="utf-8"), "v1\n")
-        # An untracked path is never deleted and never blocks the tracked paths beside it.
+        # An untracked path is deleted with the tracked paths picked beside it...
         self.fx.write(self.fx.work, "fresh.txt", "f\n")
         self.fx.write(self.fx.work, "keep.txt", "v3\n")
         result = gitops.discard(".", ["keep.txt", "fresh.txt"], str(self.fx.work))
-        self.assertEqual(result["discarded"], ["keep.txt"])
-        self.assertEqual(result["skipped"], ["fresh.txt"])
+        self.assertEqual(sorted(result["discarded"]), ["fresh.txt", "keep.txt"])
+        self.assertEqual(result["skipped"], [])
         self.assertEqual(result["still_dirty"], [])
         self.assertEqual((self.fx.work / "keep.txt").read_text(encoding="utf-8"), "v1\n")
-        self.assertTrue((self.fx.work / "fresh.txt").exists())
-        # ... and an untracked-only selection is an empty result, not a failure.
+        self.assertFalse((self.fx.work / "fresh.txt").exists())
+        # ... and an untracked-only selection discards it just the same.
+        self.fx.write(self.fx.work, "fresh.txt", "f\n")
         result = gitops.discard(".", ["fresh.txt"], str(self.fx.work))
-        self.assertEqual(result["discarded"], [])
-        self.assertEqual(result["skipped"], ["fresh.txt"])
-        self.assertTrue((self.fx.work / "fresh.txt").exists())
+        self.assertEqual(result["discarded"], ["fresh.txt"])
+        self.assertEqual(result["skipped"], [])
+        self.assertFalse((self.fx.work / "fresh.txt").exists())
         # A staged deletion is tracked (it is gone from the index but lives in HEAD), so it
         # restores instead of being misread as untracked.
         run("rm", "-q", "keep.txt", cwd=self.fx.work, env=self.fx.env)
         result = gitops.discard(".", ["keep.txt"], str(self.fx.work))
         self.assertEqual(result["discarded"], ["keep.txt"], result)
         self.assertEqual((self.fx.work / "keep.txt").read_text(encoding="utf-8"), "v1\n")
-        os.remove(self.fx.work / "fresh.txt")
 
     def test_scan_depth_is_inclusive(self):
         """恰在 depth 层的仓库必须在结果里：剪枝测试原本跑在 .git 检查之前，漏掉了这一层。"""

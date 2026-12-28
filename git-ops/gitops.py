@@ -2205,23 +2205,23 @@ def list_files(repo: str, cwd: str, include_untracked: bool = True) -> dict:
 
 
 def discard(repo: str, paths: list[str], cwd: str) -> dict:
-    """Throw work-tree changes away for tracked paths (index and work tree back to HEAD).
+    """Throw work-tree changes away for the selected paths (index and work tree back to HEAD).
 
-    A path may name a directory: every tracked change under it is restored, and a new file
-    under it is kept (only unstaged) like any other new file. A path HEAD has never seen —
-    untracked, staged but never committed ('A'), or a copy — is a NEW file: discarding never
-    deletes it. ``git restore --source=HEAD`` would, and exits 0 while doing it, so those
-    paths are filtered out before the call: they are only unstaged (when they were staged)
-    and come back in ``skipped``, so one new file picked next to real edits cannot block the
-    rest or disappear. A selected rename row carries two paths, and both are restored:
-    acting on the target alone deletes it and leaves the source's staged deletion behind.
+    A path may name a directory: every change under it is discarded. A TRACKED path is
+    restored from HEAD. A path HEAD has never seen — untracked, staged but never committed
+    ('A'), intent-to-add, or a copy — is a NEW file: it is unstaged (when it was staged) and
+    deleted from disk, so a new file picked beside real edits is thrown away with them
+    instead of outliving the discard. Files .gitignore hides are never listed by status, so
+    they are neither reported nor deleted. A selected rename row carries two paths, and both
+    are restored: acting on the target alone deletes it and leaves the source's staged
+    deletion behind. Directories a deletion empties are removed, up to the work-tree root.
     A path counts as discardable when git's own status names it — either column of a staged
     change: an index dump would misread a staged deletion (gone from the index, still in
     HEAD) as untracked and refuse a restore git handles fine.
 
-    ``discarded`` lists the paths that are clean once this returns, so a restore that did
-    nothing (no commit yet to restore from) reports ``discarded: []`` with the path in
-    ``still_dirty`` instead of claiming work it never performed.
+    ``discarded`` lists the paths that are clean once this returns (restored or deleted), so
+    a restore that did nothing (no commit yet to restore from) reports ``discarded: []``
+    with the path in ``still_dirty`` instead of claiming work it never performed.
     """
     top = resolve_repo(repo, cwd)
     with _repo_lock(top):
@@ -2243,19 +2243,19 @@ def _discard(top: str, paths: list[str]) -> dict:
                 if entry["code"] != "!!"
                 and _in_any_scope(entry["path"], scope)]
     untracked = {entry["path"] for entry in selected if entry["code"] == "??"}
-    # 'A' in either column is an added path (staged, or intent-to-add), 'C' a copy: never
-    # committed, so nothing to restore from and nothing that may be deleted.
+    # 'A' in either column is an added path (staged, or intent-to-add), 'C' a copy: HEAD has
+    # never seen them, so they are unstaged and deleted instead of restored.
     fresh = {entry["path"] for entry in selected
              if "A" in entry["code"][:2] or entry["code"][:1] == "C"}
-    rename_from = {entry["path"]: entry["from"] for entry in selected if entry.get("from")}
     # Both sides of a rename travel together: restoring the target alone deletes it and
     # leaves the source's staged deletion behind.
     wanted = list(dict.fromkeys(w for entry in selected
                                 for w in (entry["path"], entry.get("from")) if w))
     stale = [p for p in wanted if p in fresh]                    # staged, never committed
-    new_files = {p for p in wanted if p in untracked} | set(stale)
-    tracked = [p for p in wanted if p in known and p not in new_files]
-    if stale:  # unstage only: the file itself stays on disk, like an untracked one
+    new_files = [p for p in wanted if p in untracked or p in fresh]
+    new_set = set(new_files)
+    tracked = [p for p in wanted if p in known and p not in new_set]
+    if stale:  # unstage first: the file is then deleted below, like an untracked one
         _restore(top, ["restore", "--staged"], stale)
     if tracked:
         try:
@@ -2267,16 +2267,53 @@ def _discard(top: str, paths: list[str]) -> dict:
             # --` cannot help here, an unstaged path is no longer in the index and checkout
             # refuses it with "did not match any file(s) known to git".
             _restore(top, ["restore", "--staged"], tracked)
+    _remove_new_files(top, new_files)
     dirty_after = {f["path"] for f in _dirty(top)}
+    handled = [p for p in wanted if p in tracked or p in new_set]
     # What stayed untouched: an input nothing in the status matched (a clean or misspelt
-    # path), then every new file the selection covers — reported per file, so a discarded
-    # directory names the files it kept instead of the directory itself.
+    # path). A new file is handled now — deleted — so it never lands here.
     skipped = [p for p in paths if not _known_covers(known_index, p)]
-    skipped += [w for w in wanted if w in new_files]
     return {"path": top,
-            "discarded": [p for p in tracked if p not in dirty_after],
+            "discarded": [p for p in handled if p not in dirty_after],
             "skipped": list(dict.fromkeys(skipped)),
-            "still_dirty": [p for p in tracked if p in dirty_after]}
+            "still_dirty": [p for p in handled if p in dirty_after]}
+
+
+def _remove_new_files(top: str, paths: list[str]) -> None:
+    """Delete the new files a discard covers, then drop the directories they emptied.
+
+    A path may be an untracked directory status lists whole (a nested repository is one
+    ``dir/`` entry with no files under it), so a directory goes with its contents; its
+    empty parents follow. A path that cannot be removed (locked by another process) is
+    left where it is: the status read afterwards reports it in ``still_dirty`` instead of
+    the call claiming work it never did.
+    """
+    root = os.path.abspath(top)
+    for path in paths:
+        full = os.path.abspath(os.path.join(root, path.rstrip("/\\")))
+        if full == root or not full.startswith(root + os.sep):
+            continue  # a path that would step outside the work tree is never touched
+        try:
+            if os.path.islink(full) or not os.path.isdir(full):
+                os.remove(full)
+            else:
+                shutil.rmtree(full)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            continue
+        _prune_empty_parents(root, os.path.dirname(full))
+
+
+def _prune_empty_parents(root: str, start: str) -> None:
+    """Remove directories a deletion left empty, stopping at the work-tree root."""
+    current = os.path.abspath(start)
+    while current != root and current.startswith(root + os.sep):
+        try:
+            os.rmdir(current)
+        except OSError:  # a tracked or ignored file still lives here — stop climbing
+            return
+        current = os.path.dirname(current)
 
 
 # ── push ─────────────────────────────────────────────────────────────────

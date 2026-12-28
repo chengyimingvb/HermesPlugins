@@ -453,7 +453,7 @@ const MESSAGES = {
       openDir: '在文件管理器中打开该目录',
       copyPath: '复制工程内路径',
       copied: '已复制',
-      untracked: '新文件：放弃修改不会删除它'
+      untracked: '新文件：放弃修改会将其删除'
     },
     message: { placeholder: '提交信息（可留空，提交时自动生成）' },
     button: {
@@ -485,8 +485,9 @@ const MESSAGES = {
     diff: { truncated: 'diff 已截断', loading: '加载中…', failed: (m) => `无法读取 diff: ${m}` },
     discard: {
       title: '放弃修改？',
-      body: (n, fresh) => `将把 ${n} 个已跟踪文件的索引与工作区还原到 HEAD，不可撤销。`
-        + (fresh ? `另有 ${fresh} 个未提交的新文件不会被删除。` : '')
+      body: (n, fresh) => (n ? `将把 ${n} 个已跟踪文件的索引与工作区还原到 HEAD` : '')
+        + (fresh ? `${n ? '，并' : '将'}删除 ${fresh} 个未提交的新文件` : '')
+        + '，不可撤销。'
     },
     // A conflicted pull/merge leaves the repo mid-operation: everything else is refused
     // until it is finished, so the pane says which one and offers the two ways out.
@@ -510,8 +511,8 @@ const MESSAGES = {
       committedNotPushed: '提交已保存，但推送失败',
       pulled: (n, from, to) => `拉取 ${n} 个提交 ${from}→${to}`,
       upToDate: '已是最新',
-      discarded: (n, fresh) => `已放弃 ${n} 个文件的修改`
-        + (fresh ? `，${fresh} 个新文件未删除` : ''),
+      discarded: (n, skipped) => `已放弃 ${n} 个文件`
+        + (skipped ? `，${skipped} 个路径未匹配到任何改动` : ''),
       failed: (m) => `失败: ${m}`,
       filesFailed: (m) => `加载文件列表失败: ${m}`,
       openFailed: (m) => `无法用编辑器打开: ${m}`,
@@ -636,7 +637,7 @@ const MESSAGES = {
       openDir: 'Open this folder in the file manager',
       copyPath: 'Copy the repo-relative path',
       copied: 'Copied',
-      untracked: 'New file: discarding never deletes it'
+      untracked: 'New file: discarding deletes it'
     },
     message: { placeholder: 'Commit message (leave empty to generate one)' },
     button: {
@@ -668,8 +669,9 @@ const MESSAGES = {
     diff: { truncated: 'diff truncated', loading: 'Loading…', failed: (m) => `Cannot read the diff: ${m}` },
     discard: {
       title: 'Discard changes?',
-      body: (n, fresh) => `Index and work tree of ${n} tracked files go back to HEAD. Irreversible.`
-        + (fresh ? ` ${fresh} uncommitted new file(s) are not deleted.` : '')
+      body: (n, fresh) => (n ? `Index and work tree of ${n} tracked file(s) go back to HEAD` : '')
+        + (fresh ? `${n ? '; ' : ''}${fresh} uncommitted new file(s) are deleted` : '')
+        + '. Irreversible.'
     },
     operation: {
       inProgress: (what) => `${what} in progress — other actions are paused`,
@@ -691,8 +693,8 @@ const MESSAGES = {
       committedNotPushed: 'Commit saved, but the push failed',
       pulled: (n, from, to) => `Pulled ${n} commits ${from}→${to}`,
       upToDate: 'Already up to date',
-      discarded: (n, fresh) => `Discarded changes in ${n} files`
-        + (fresh ? `, kept ${fresh} new file(s)` : ''),
+      discarded: (n, skipped) => `Discarded changes in ${n} file(s)`
+        + (skipped ? `, ${skipped} path(s) matched nothing` : ''),
       failed: (m) => `Failed: ${m}`,
       filesFailed: (m) => `Cannot load the file list: ${m}`,
       openFailed: (m) => `Cannot open it in the editor: ${m}`,
@@ -914,9 +916,9 @@ function codeColor(code) {
   return undefined
 }
 
-// The backend's discard contract: a path HEAD has never seen is never deleted — untracked,
-// an add in either column (staged, or intent-to-add), or a copy. Those rows are only
-// unstaged, so the confirm dialog must not promise to throw their content away.
+// A path HEAD has never seen is a new file — untracked, an add in either column (staged,
+// or intent-to-add), or a copy. Discard deletes it (unstaging first), so the confirm dialog
+// counts these rows separately to say they go with the tracked work.
 function isNewFile(code) {
   const c = code || ''
   return c === '??' || c.slice(0, 2).includes('A') || c[0] === 'C'
@@ -2851,9 +2853,9 @@ function GitPane() {
   const disabled = !repoReady || Boolean(busy) || Boolean(pending)
   pendingRef.current = Boolean(pending)
   const allPicked = files.length > 0 && picked.length === files.length
-  // Discard is per-file, never all-or-nothing: the backend keeps every new file (untracked,
-  // or staged and never committed) and says how many, so the confirm dialog counts the same
-  // way the call will act.
+  // Discard is per-file, never all-or-nothing: the backend restores the tracked files and
+  // deletes the new ones (untracked, or staged and never committed) picked beside them, so
+  // the confirm dialog counts the same two groups the call will act on.
   const pickedNew = files.reduce((n, f) => (pickedSet.has(f.path) && isNewFile(f.code) ? n + 1 : n), 0)
   const pickedTracked = picked.length - pickedNew
   // Client-side search filter: term matches anywhere in the repo-relative path,
