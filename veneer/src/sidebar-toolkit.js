@@ -1809,30 +1809,42 @@ export default {
       (fn, ms) => scopedTimeout(fn, ms),
       SWEEP_THROTTLE_MS
     )
-    const schedule = () => sweeper.schedule()
-
-    const unsubscribe = $prefs.subscribe(() => sweep())
+    // Each store's subscribe() immediately reports its current value. Seed
+    // the sidebar once after registration, including the throttle timestamp.
+    let initializing = true
+    const schedule = () => {
+      if (!initializing) {
+        sweeper.schedule()
+      }
+    }
+    const unsubscribe = $prefs.subscribe(() => {
+      if (!initializing) {
+        sweeper.flush()
+      }
+    })
 
     const onMutations = records => {
       // touchesSidebar first: a transcript mutation (streaming writes tens a second) is
       // rejected by one ancestor check + a leaf guard, never reaching isForeignRecord's
       // own closest walks and node-array spread. Both tests are pure, so the order is free.
-      const foreign = records.filter(record => touchesSidebar(record) && isForeignRecord(record))
+      let changed = false
+      for (const record of records) {
+        if (!touchesSidebar(record) || !isForeignRecord(record)) {
+          continue
+        }
 
-      if (foreign.length === 0) {
-        return
+        // One mounted node already requires a full sweep before paint.
+        if (record.type === 'childList') {
+          sweeper.flush()
+          return
+        }
+
+        changed = true
       }
 
-      // Mounted nodes never carry our marks, so a childList batch (project or
-      // agent expand, a refetch) must fold before paint — never wait out the
-      // throttle window. Attribute-only changes (status, selection) can coalesce.
-      if (foreign.some(record => record.type === 'childList')) {
-        sweeper.flush()
-
-        return
+      if (changed) {
+        schedule()
       }
-
-      schedule()
     }
 
     // One observer on <body>: the sidebar may mount late or be replaced when
@@ -2041,7 +2053,8 @@ export default {
       disposers.push(ctx.i18n.onLocaleChange(() => schedule()))
     }
 
-    sweep()
+    initializing = false
+    sweeper.flush()
 
     if (typeof ctx.onDispose === 'function') {
       ctx.onDispose(() => {
@@ -2084,6 +2097,8 @@ export default {
 
         turnLatch.live.clear()
         turnLatch.storedByRuntime.clear()
+        turnLatch.spared.clear()
+        storedIdCache.clear()
         cancelIdleRecheck()
 
         for (const entry of [...projectMotions]) {

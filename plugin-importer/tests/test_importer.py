@@ -20,6 +20,7 @@ import tempfile
 import threading
 import types
 from pathlib import Path
+from unittest.mock import patch
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 
@@ -830,20 +831,17 @@ def test_case_insensitive_duplicate_names():
         items = data.get("items") or []
         errors = data.get("errors") or []
         names = [i.get("name") for i in items]
-        if os.path.normcase("CaseDup") == os.path.normcase("casedup"):
-            check("case-variant duplicate listed once in items", names == ["CaseDup"], str(names))
-            plugin_js = root / "desktop-plugins" / "CaseDup" / "plugin.js"
-            check("case-variant first directory wins",
-                  plugin_js.is_file() and "id: 'CaseDup'" in plugin_js.read_text(encoding="utf-8"),
-                  str(items))
-            dup_errors = [e for e in errors if e.get("dir") == "case-b"]
-            check("case-variant second directory reported in errors",
-                  len(dup_errors) == 1 and "casedup" in dup_errors[0].get("error", "")
-                  and "case-a" in dup_errors[0].get("error", "")
-                  and "case-b" in dup_errors[0].get("error", ""),
-                  str(errors))
-        else:
-            print("  SKIP case-insensitive duplicate check (case-sensitive filesystem)")
+        check("case-variant duplicate listed once in items", names == ["CaseDup"], str(names))
+        plugin_js = root / "desktop-plugins" / "CaseDup" / "plugin.js"
+        check("case-variant first directory wins",
+              plugin_js.is_file() and "id: 'CaseDup'" in plugin_js.read_text(encoding="utf-8"),
+              str(items))
+        dup_errors = [e for e in errors if e.get("dir") == "case-b"]
+        check("case-variant second directory reported in errors",
+              len(dup_errors) == 1 and "casedup" in dup_errors[0].get("error", "")
+              and "case-a" in dup_errors[0].get("error", "")
+              and "case-b" in dup_errors[0].get("error", ""),
+              str(errors))
     finally:
         shutil.rmtree(base, ignore_errors=True)
 
@@ -1109,6 +1107,137 @@ def test_skip_dirs_case_insensitive_on_windows():
         shutil.rmtree(base, ignore_errors=True)
 
 
+def test_reserved_markers_and_destination_links():
+    print("\n[trusted targets and reserved package markers]")
+    base, root, active, src, other = sandbox()
+    try:
+        plugin = add_plugin(src, "guard", python=True)
+        desktop = root / "desktop-plugins" / "guard"
+        package = root / "plugins" / "guard" / "desktop"
+        sentinel = write(package / "plugin.js", "original")
+        marker = desktop / api._MARKER
+        source_marker = write(plugin / "desktop" / api._MARKER, json.dumps({"source": str(package)}))
+        data = api._import_directory(src, active, root, [("active", active)])
+        check("source cannot install a marker or redirect desktop writes",
+              not data["errors"] and not marker.exists() and sentinel.read_text() == "original"
+              and not (active / "plugins" / "guard" / "desktop" / api._MARKER).exists(), str(data))
+
+        write(marker, json.dumps({"source": str(package), "version": 3}))
+        unrelated = root / "unrelated" / "guard" / "desktop"
+        keep = write(unrelated / "keep", "unchanged")
+        write(source_marker, json.dumps({"source": str(unrelated)}))
+        write(plugin / "desktop" / "plugin.js", "updated")
+        api._import_directory(src, active, root, [("active", active)])
+        check("host marker survives conflicting input, only its own package is updated",
+              json.loads(marker.read_text())["version"] == 3 and sentinel.read_text() == "updated"
+              and keep.read_text() == "unchanged")
+
+        write(marker, json.dumps({"source": str(unrelated)}))
+        write(plugin / "desktop" / "plugin.js", "new version")
+        data = api._import_directory(src, active, root, [("active", active)])
+        check("malformed host target blocks desktop replacement and reports a partial error",
+              bool(data["items"][0].get("desktopError")) and keep.exists()
+              and (desktop / "plugin.js").read_text() == "updated", str(data))
+
+        outside = write(other / "plugin.js", "protected")
+        link = desktop / "linked"
+        if os.name == "nt":
+            linked = make_junction(link, other)
+        else:
+            link.symlink_to(other, target_is_directory=True)
+            linked = True
+        if linked:
+            marker.unlink()
+            data = api._import_directory(src, active, root, [("active", active)])
+            check("a destination link cannot be traversed or replaced",
+                  bool(data["items"][0].get("desktopError")) and link.exists()
+                  and outside.read_text() == "protected" and (desktop / "plugin.js").read_text() == "updated",
+                  str(data))
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def test_exact_reimport_and_incomplete_scan():
+    print("\n[re-import accuracy and incomplete scan]")
+    base, root, active, src, _ = sandbox()
+    try:
+        plugin = add_plugin(src, "warm", desktop=False, python=True)
+        source = write(plugin / "lib" / "part.py", "one")
+        target = active / "plugins" / "warm"
+        selected = [("active", active), ("default", root)]
+        with patch.object(api, "_collect_files", wraps=api._collect_files) as collect:
+            data = api._import_directory(src, active, root, selected)
+        check("the Python source is scanned once for two profiles",
+              sum(call.args[0] == plugin for call in collect.call_args_list) == 1
+              and len(data["items"][0]["python"]["profiles"]) == 2, str(collect.call_args_list))
+        cache = write(target / "__pycache__" / "part.pyc", "generated")
+        data = api._import_directory(src, active, root, selected)
+        check("generated bytecode alone triggers no replacement",
+              not data["items"][0]["python"]["copied"] and cache.exists(), str(data))
+        before = source.stat()
+        write(source, "two")
+        os.utime(source, ns=(before.st_atime_ns, before.st_mtime_ns))
+        data = api._import_directory(src, active, root, selected)
+        check("same-size edit with restored mtime reaches every profile",
+              (target / "lib" / "part.py").read_text() == "two"
+              and (root / "plugins" / "warm" / "lib" / "part.py").read_text() == "two"
+              and data["items"][0]["python"]["files"] == 2, str(data))
+
+        scan = os.scandir
+
+        def deny_lib(path):
+            if Path(path) == source.parent:
+                raise PermissionError("source denied")
+            return scan(path)
+
+        with patch.object(api.os, "scandir", deny_lib):
+            data = api._import_directory(src, active, root, selected)
+        check("a read failure aborts the incomplete package without deleting installed files",
+              not data["items"] and "source denied" in data["errors"][0]["error"]
+              and (target / "lib" / "part.py").read_text() == "two", str(data))
+
+        try:
+            api._sync_dir(plugin / "lib", plugin)
+        except ValueError:
+            rejected = True
+        else:
+            rejected = False
+        check("nested source cannot replace its parent directory", rejected and source.exists())
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def test_failed_target_does_not_enable_or_reserve_name():
+    print("\n[partial profile failures]")
+    base, root, active, src, _ = sandbox()
+    try:
+        first = add_plugin(src, "first", desktop=False, python=True)
+        write(first / "plugin.yaml", "name: shared\n")
+        write(root / "plugins" / "shared" / "helper.py", "old")
+        sync = api._sync_dir
+
+        def deny_first(source, target, **kwargs):
+            if source == first and target == active / "plugins" / "shared":
+                raise PermissionError("denied")
+            return sync(source, target, **kwargs)
+
+        with patch.object(api, "_sync_dir", deny_first), patch.object(api, "_hermes_homes", return_value=(active, root)), \
+                patch.object(api, "_enable_python", return_value={}) as enable:
+            response = api.import_directory({"directory": str(src)})
+            check("a successful default mirror never activates a failed active-profile copy",
+                  response.get("ok") and enable.call_args.args == ([],)
+                  and not enable.call_args.kwargs.get("files_changed")
+                  and (root / "plugins" / "shared" / "helper.py").read_text().startswith("VALUE"), str(response))
+            second = add_plugin(src, "second", desktop=False, python=True)
+            write(second / "plugin.yaml", "name: shared\n")
+            data = api._import_directory(src, active, root, [("active", active)])
+            check("fully failed Python copy does not reserve the name",
+                  [item["dir"] for item in data["items"]] == ["second"]
+                  and [err["dir"] for err in data["errors"]] == ["first"], str(data))
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
 def test_frontend_notice_uses_reload_needed():
     print("\n[frontend restart notice condition]")
     source = (PLUGIN_ROOT / "desktop" / "plugin.js").read_text(encoding="utf-8")
@@ -1140,6 +1269,9 @@ def main() -> int:
     test_reparse_link_311_lstat_fallback()
     test_reload_needed_on_copied_python_files()
     test_skip_dirs_case_insensitive_on_windows()
+    test_reserved_markers_and_destination_links()
+    test_exact_reimport_and_incomplete_scan()
+    test_failed_target_does_not_enable_or_reserve_name()
     test_frontend_notice_uses_reload_needed()
     print(f"\n{'FAILED: ' + str(failures) if failures else 'ALL PASS'}")
     return 1 if failures else 0

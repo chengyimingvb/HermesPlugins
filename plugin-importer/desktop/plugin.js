@@ -44,10 +44,10 @@ const MESSAGES = {
       profilesLoading: '读取 Profile 列表…',
       profilesEmpty: '没有可选的 Profile',
       profilesFailed: '读取 Profile 列表失败',
-      profilesFallback: '导入按旧行为只装当前 Profile',
+      profilesFallback: '兼容模式会安装到当前 Profile，并同步更新默认目录中已有的同名包',
       profileCurrent: '当前'
     },
-    button: { browse: '选择目录…', picking: '选择中…', import: '导入全部插件' },
+    button: { browse: '选择目录…', picking: '选择中…', import: '导入全部插件', all: '全选', current: '仅当前' },
     picker: { title: '选择插件目录' },
     status: {
       importing: '导入中…',
@@ -60,6 +60,7 @@ const MESSAGES = {
       copied: '已新建并复制',
       overwritten: '已覆盖',
       current: '已是最新',
+      copyFailed: '复制失败',
       missing: '无',
       enableFailed: 'Python 半边启用失败',
       gatewayNotReloaded: 'Python 半边已更新；运行中的网关未确认重载，重启网关后生效。',
@@ -87,10 +88,10 @@ const MESSAGES = {
       profilesLoading: 'Loading profiles…',
       profilesEmpty: 'No profiles available',
       profilesFailed: 'Failed to load the profile list',
-      profilesFallback: 'import falls back to the current profile',
+      profilesFallback: 'Compatibility mode installs to the current profile and updates any existing copy in the default profile',
       profileCurrent: 'current'
     },
-    button: { browse: 'Choose folder…', picking: 'Choosing…', import: 'Import all plugins' },
+    button: { browse: 'Choose folder…', picking: 'Choosing…', import: 'Import all plugins', all: 'Select all', current: 'Current only' },
     picker: { title: 'Choose plugin directory' },
     status: {
       importing: 'Importing…',
@@ -103,6 +104,7 @@ const MESSAGES = {
       copied: 'created and copied',
       overwritten: 'overwritten',
       current: 'already current',
+      copyFailed: 'copy failed',
       missing: 'none',
       enableFailed: 'Failed to enable Python half',
       gatewayNotReloaded: 'Python half updated; the running gateway did not confirm a reload — restart the gateway to apply.',
@@ -124,9 +126,29 @@ let storage = null
 let osDoor = null
 let restDoor = null
 
+function lastDirectory() {
+  try {
+    return String(storage?.get(PREF_KEY, '') || '')
+  } catch {
+    return ''
+  }
+}
+
+function rememberDirectory(directory) {
+  try {
+    storage?.set(PREF_KEY, directory)
+  } catch {
+    // A preference write must not turn a completed import into a failure.
+  }
+}
+
 function halfState(t, info) {
   if (!info) {
     return t('result.missing')
+  }
+
+  if (info.error) {
+    return t('result.copyFailed')
   }
 
   if (info.copied) {
@@ -154,11 +176,29 @@ function pythonRows(t, info) {
       'div',
       {
         className: 'text-xs',
+        style: row.error ? ERROR_STYLE : undefined,
         children: `${t('result.python')} · ${row.name}: ${row.inPlace ? t('result.inPlace') : halfState(t, row)} — ${row.target}`
       },
       `python-${row.name}`
     )
   )
+}
+
+function importSummary(result) {
+  let count = 0
+  let failures = (result.errors?.length || 0) + (result.enable?.failed?.length || 0)
+
+  for (const item of result.items || []) {
+    const profiles = item.python?.profiles || []
+    const failedProfiles = profiles.filter(profile => profile.error).length
+
+    if (item.desktop || (item.python && (!profiles.length || failedProfiles < profiles.length))) {
+      count++
+    }
+    failures += failedProfiles + (item.desktopError ? 1 : 0)
+  }
+
+  return { count, failures }
 }
 
 function readDecisions() {
@@ -181,7 +221,7 @@ function ResultView({ result }) {
   const enable = result.enable && typeof result.enable === 'object' ? result.enable : null
   const failed = enable && Array.isArray(enable.failed) ? enable.failed : []
   const decisions = readDecisions()
-  const imported = items.filter(item => item.desktop || item.python)
+  const { count, failures } = importSummary(result)
   const rows = items.map(item => {
     const notes = Array.isArray(item.notes) ? [...item.notes] : []
 
@@ -202,10 +242,14 @@ function ResultView({ result }) {
               })
             : null,
           ...(item.python ? pythonRows(t, item.python) : []),
-          notes.length > 0 ? jsx('div', { className: 'text-xs', style: MUTED, children: notes.join('；') }) : null
+          notes.length > 0 ? jsx('div', {
+            className: 'text-xs',
+            style: item.desktopError || item.python?.profiles?.some(row => row.error) ? ERROR_STYLE : MUTED,
+            children: notes.join('；')
+          }) : null
         ]
       },
-      item.name
+      item.dir || item.name
     )
   })
 
@@ -214,15 +258,15 @@ function ResultView({ result }) {
     children: [
       jsx('div', {
         className: 'text-xs',
-        style: MUTED,
-        children: `${result.directory} — ${t('status.done', imported.length)}`
+        style: failures ? ERROR_STYLE : MUTED,
+        children: `${result.directory} — ${failures ? t('status.doneWithErrors', count, failures) : t('status.done', count)}`
       }),
       ...rows,
       failed.length > 0
         ? jsx('div', {
             className: 'text-xs',
             style: ERROR_STYLE,
-            children: `${t('result.enableFailed')}: ${failed.map(f => `${f.name} (${f.error})`).join('; ')}`
+            children: `${t('result.enableFailed')}: ${failed.map(f => `${f.profile ? f.profile + ' · ' : ''}${f.name} (${f.error})`).join('; ')}`
           })
         : null,
       enable && enable.reload_needed !== false && Array.isArray(enable.enabled) && enable.enabled.length > 0 && !enable.gateway_reloaded
@@ -251,7 +295,7 @@ function ResultView({ result }) {
 
 function SettingsPage() {
   const t = usePluginI18n(ID)
-  const [dir, setDir] = useState(() => (storage ? String(storage.get(PREF_KEY, '') || '') : ''))
+  const [dir, setDir] = useState(lastDirectory)
   const [busy, setBusy] = useState(false)
   const [picking, setPicking] = useState(false)
   const [result, setResult] = useState(null)
@@ -314,6 +358,7 @@ function SettingsPage() {
 
   // 列表还没回来时不当作「后端不支持」：等它落地再决定带不带 profiles。
   const profilesPending = !profilesLoaded && !profilesError
+  const activeProfile = profiles.find(profile => profile.active)
 
   const toggleProfile = name => {
     setPicked(prev => (prev.includes(name) ? prev.filter(n => n !== name) : [...prev, name]))
@@ -350,10 +395,7 @@ function SettingsPage() {
 
       if (chosenPath) {
         setDir(chosenPath)
-
-        if (storage) {
-          storage.set(PREF_KEY, chosenPath)
-        }
+        rememberDirectory(chosenPath)
       }
     } catch (e) {
       if (alive.current) {
@@ -375,7 +417,7 @@ function SettingsPage() {
       return
     }
 
-    if (busy || profilesPending) {
+    if (busy || picking || profilesPending) {
       return
     }
 
@@ -411,22 +453,14 @@ function SettingsPage() {
       }
 
       const data = res.data || {}
-      const count = Array.isArray(data.items)
-        ? data.items.filter(item => item.desktop || item.python).length
-        : 0
+      const { count, failures } = importSummary(data)
 
       setResult(data)
-
-      if (storage) {
-        storage.set(PREF_KEY, directory)
-      }
-
-      const errCount = Array.isArray(data.errors) ? data.errors.length : 0
-      const enableFailed = data.enable && Array.isArray(data.enable.failed) ? data.enable.failed.length : 0
+      rememberDirectory(directory)
 
       host.notify({
-        kind: errCount || enableFailed ? 'warning' : 'success',
-        message: errCount || enableFailed ? t('status.doneWithErrors', count, errCount + enableFailed) : t('status.done', count)
+        kind: failures ? 'warning' : 'success',
+        message: failures ? t('status.doneWithErrors', count, failures) : t('status.done', count)
       })
     } catch (e) {
       if (alive.current) {
@@ -453,7 +487,7 @@ function SettingsPage() {
               jsx(Input, {
                 value: dir,
                 placeholder: t('settings.dirPlaceholder'),
-                disabled: busy,
+                disabled: busy || picking,
                 onChange: event => setDir(event.target.value)
               }),
               jsx(Button, {
@@ -471,7 +505,26 @@ function SettingsPage() {
       jsx('div', {
         className: 'flex flex-col gap-1',
         children: [
-          jsx('span', { className: 'text-xs font-medium', children: t('settings.profilesLabel') }),
+          jsxs('div', {
+            className: 'flex flex-wrap items-center gap-2',
+            children: [
+              jsx('span', { className: 'text-xs font-medium', children: t('settings.profilesLabel') }),
+              profiles.length > 1 ? jsx(Button, {
+                size: 'sm',
+                variant: 'secondary',
+                disabled: busy || picked.length === profiles.length,
+                onClick: () => setPicked(profiles.map(profile => profile.name)),
+                children: t('button.all')
+              }) : null,
+              profiles.length > 1 && activeProfile ? jsx(Button, {
+                size: 'sm',
+                variant: 'secondary',
+                disabled: busy || (picked.length === 1 && picked[0] === activeProfile.name),
+                onClick: () => setPicked([activeProfile.name]),
+                children: t('button.current')
+              }) : null
+            ]
+          }),
           profiles.length > 0
             ? jsx('div', {
                 className: 'flex flex-wrap gap-2',
@@ -522,7 +575,7 @@ function SettingsPage() {
         className: 'flex gap-2 pt-1',
         children: jsx(Button, {
           size: 'sm',
-          disabled: busy || !dir.trim() || profilesPending,
+          disabled: busy || picking || !dir.trim() || profilesPending,
           onClick: run,
           children: busy ? t('status.importing') : t('button.import')
         })

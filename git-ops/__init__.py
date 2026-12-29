@@ -266,9 +266,10 @@ _TOOLS = [
                        "to HEAD), and delete uncommitted new files picked with them (untracked, or "
                        "staged and never committed — unstaged first, then removed; files "
                        ".gitignore hides are not listed and never touched). Irreversible. A "
-                       "selected directory discards every change under it, and directories the "
-                       "deletion empties go too. A selected rename restores both sides, and "
-                       "'still_dirty' lists whatever stayed dirty.",
+                       "selected directory expands to individual files, and directories the "
+                       "deletion empties go too. A selected rename restores both sides. "
+                       "'skipped' includes untracked nested repositories and unmatched paths. "
+                       "'still_dirty' lists changes that could not be discarded.",
         "parameters": {"type": "object", "properties": {
             "repo": _REPO,
             "paths": _PATHS,

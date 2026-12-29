@@ -307,9 +307,28 @@ function createMutationHub() {
   let observer = null
 
   const dispatch = records => {
+    const first = records[0]
+
+    if (!first) {
+      return
+    }
+
+    // Most batches contain just one kind of change (a stream of child nodes,
+    // or class changes). Share that array and skip unrelated modules entirely.
+    const uniform = records.length === 1 ||
+      records.every(record => record.type === first.type && record.attributeName === first.attributeName)
+
     for (const sub of [...subscribers]) {
+      if (!subscribers.has(sub) || (uniform && !sub.accepts(first))) {
+        continue
+      }
+
       try {
-        sub.callback(records)
+        const batch = uniform ? records : records.filter(sub.accepts)
+
+        if (batch.length) {
+          sub.callback(batch)
+        }
       } catch (error) {
         console.warn('[veneer] mutation listener', error instanceof Error ? error.message : error)
       }
@@ -321,54 +340,48 @@ function createMutationHub() {
       return
     }
 
-    if (!observer) {
-      observer = new MutationObserver(dispatch)
-    } else {
-      observer.disconnect()
-    }
-
     if (!subscribers.size) {
+      observer?.disconnect()
       return
     }
 
-    const wantsChildList = [...subscribers].some(sub => sub.options.childList !== false)
-    const wantsAttributes = [...subscribers].some(sub => sub.options.attributes)
-    const filters = new Set()
-    let filterAll = false
-
-    for (const sub of subscribers) {
-      if (!sub.options.attributes) {
-        continue
-      }
-
-      if (!Array.isArray(sub.options.attributeFilter)) {
-        filterAll = true
-        break
-      }
-
-      for (const name of sub.options.attributeFilter) {
-        filters.add(name)
-      }
+    if (!observer) {
+      observer = new MutationObserver(dispatch)
     }
 
-    const options = { subtree: true, childList: wantsChildList, attributes: wantsAttributes }
-
-    if (wantsAttributes && !filterAll) {
-      options.attributeFilter = [...filters]
+    const all = [...subscribers]
+    const attributes = all.filter(sub => sub.attributes)
+    const options = {
+      subtree: true,
+      childList: all.some(sub => sub.childList),
+      attributes: attributes.length > 0
     }
 
+    if (options.attributes && attributes.every(sub => sub.filter)) {
+      options.attributeFilter = [...new Set(attributes.flatMap(sub => [...sub.filter]))]
+    }
+
+    // Updating observe() on the same root keeps records already queued for
+    // the remaining modules. disconnect() would silently discard them.
     observer.observe(document.documentElement || document.body, options)
   }
 
   return {
-    subscribe(callback, options) {
-      const sub = { callback, options: options && typeof options === 'object' ? options : { childList: true, subtree: true } }
+    subscribe(callback, options = { childList: true }) {
+      const childList = Boolean(options.childList)
+      const attributes = Boolean(options.attributes)
+      const filter = Array.isArray(options.attributeFilter) ? new Set(options.attributeFilter) : null
+      const accepts = record => record.type === 'childList'
+        ? childList
+        : attributes && record.type === 'attributes' && (!filter || filter.has(record.attributeName))
+      const sub = { callback, childList, attributes, filter, accepts }
       subscribers.add(sub)
       observe()
 
       return () => {
-        subscribers.delete(sub)
-        observe()
+        if (subscribers.delete(sub)) {
+          observe()
+        }
       }
     },
     dispose() {
@@ -384,52 +397,41 @@ function createModuleScope(ctx, ns, legacyId, offs, mutations) {
   // The returned canceller un-registers itself too, and a one-shot timer drops its cleanup
   // the moment it fires: streaming arms ~6 timers a second (1s tick + 200ms repaints), and
   // a list that only ever grows is ~20k dead closures per hour of streaming.
+  const forget = cancel => {
+    const at = offs.indexOf(cancel)
+    if (at === -1) {
+      return false
+    }
+
+    offs.splice(at, 1)
+    return true
+  }
+
   const remember = off => {
     if (typeof off !== 'function') {
       return off
     }
 
-    const forget = () => {
-      const at = offs.indexOf(off)
-
-      if (at !== -1) {
-        offs.splice(at, 1)
+    // A module's own onDispose may also call this handle. Store the same
+    // idempotent wrapper in the teardown snapshot so the SDK sees one call.
+    const cancel = () => {
+      if (forget(cancel)) {
+        off()
       }
     }
 
-    offs.push(off)
-
-    return () => {
-      forget()
-      off()
-    }
+    offs.push(cancel)
+    return cancel
   }
 
   const timer = schedule => (fn, ms) => {
-    let off = null
-    const forget = () => {
-      const at = off === null ? -1 : offs.indexOf(off)
-
-      if (at !== -1) {
-        offs.splice(at, 1)
+    let cancel = null
+    cancel = remember(schedule(() => {
+      if (typeof cancel !== 'function' || forget(cancel)) {
+        fn()
       }
-    }
-
-    off = schedule(() => {
-      forget()
-      fn()
-    }, ms)
-
-    if (typeof off !== 'function') {
-      return off
-    }
-
-    offs.push(off)
-
-    return () => {
-      forget()
-      off()
-    }
+    }, ms))
+    return cancel
   }
 
   const storage = {

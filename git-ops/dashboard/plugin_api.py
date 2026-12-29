@@ -392,7 +392,7 @@ def pull(payload: dict = Body(...)) -> dict[str, Any]:
     cwd = _base(payload.get("cwd"))
     if payload.get("roots"):
         def _pull_many():
-            value = payload.get("depth") or 6
+            value = 6 if payload.get("depth") is None else payload["depth"]
             try:
                 depth = int(value)
             except (TypeError, ValueError) as exc:

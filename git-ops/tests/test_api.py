@@ -13,6 +13,8 @@ import importlib.util
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -345,6 +347,11 @@ def main() -> int:
             r = {"ok": True, "error": "", "_raised": repr(exc)}
         check("POST /pull refuses a non-integer depth inside the envelope",
               r.get("ok") is False and "depth" in r.get("error", ""), r)
+        r = client.post(f"{BASE}/pull", json={"roots": [work], "cwd": work, "depth": 0,
+                                              "submodules": False}).json()
+        check("POST /pull depth=0 only pulls the named root, not nested repositories",
+              r.get("ok") and r["data"]["scanned"] == 1
+              and Path(r["data"]["results"][0]["path"]) == fx.work, r)
 
         # 日志抽屉:每次变更调用都把 git 调用轨迹带回来，成功和失败都一样。
         r = client.post(f"{BASE}/pull",
@@ -891,7 +898,6 @@ def main() -> int:
         # 聚合所有 profile 的声明项目 + 会话派生的自动项目，按文件夹合并；这里把它 stub 掉，
         # 断言扁平化（{id,name,path,folders} / 无文件夹的 Home 桶不列）、`?path=` 最长前缀归属、
         # core 抛错时回空列表而不是 500。
-        import hermes_cli.web_routers.profiles as _wprof
         alpha = str(fx.root / "alpha")
         alpha_extra = str(fx.root / "alpha" / "extra")
         beta = str(fx.root / "beta")
@@ -911,9 +917,19 @@ def main() -> int:
             tree_calls.append(kwargs)
             return fake_tree
 
-        real_tree = _wprof.get_profiles_projects_tree
-        _wprof.get_profiles_projects_tree = _fake_tree
-        try:
+        _wprof = SimpleNamespace(get_profiles_projects_tree=_fake_tree)
+
+        def main_checkout(top, *, folders):
+            common = run("rev-parse", "--path-format=absolute", "--git-common-dir",
+                         cwd=top, env=fx.env).stdout.strip()
+            return str(Path(common).parent)
+
+        worktrees = SimpleNamespace(
+            git_toplevel=lambda at: gitops.toplevel(at) if os.path.isdir(at) else "",
+            main_checkout=main_checkout,
+        )
+        with patch.dict(sys.modules, {"hermes_cli.web_routers.profiles": _wprof,
+                                      "agent.session_worktrees": worktrees}):
             r = client.get(f"{BASE}/projects").json()
             items = r["data"]["projects"] if r.get("ok") else []
             check("GET /projects lists the sidebar's projects, flattened, Home dropped",
@@ -990,8 +1006,6 @@ def main() -> int:
             r = client.get(f"{BASE}/projects", params={"path": alpha_extra}).json()
             check("GET /projects answers an empty list when the core builder fails",
                   r.get("ok") and r["data"] == {"projects": [], "active_id": ""}, r)
-        finally:
-            _wprof.get_profiles_projects_tree = real_tree
 
     finally:
         fx.close()

@@ -682,6 +682,13 @@ class GitOpsTests(unittest.TestCase):
         if os.name == "nt":
             self.assertNotEqual(gitops.NO_WINDOW, 0)
 
+    def test_list_files_surfaces_git_failure(self):
+        repo = self.fx.root / "broken-index"
+        run("init", "-b", "main", str(repo), env=self.fx.env)
+        (repo / ".git" / "index").write_bytes(b"not a valid Git index")
+        with self.assertRaisesRegex(gitops.GitOpsError, "index"):
+            gitops.list_files(".", str(repo))
+
     def test_list_files_respects_gitignore(self):
         self.fx.write(self.fx.work, "tracked.py", "t\n")
         gitops.commit(".", ["tracked.py"], "feat: 增加 tracked 文件", str(self.fx.work))
@@ -745,6 +752,79 @@ class GitOpsTests(unittest.TestCase):
             gitops.commit(".", ["."], "feat: ok", str(self.fx.work))
         with self.assertRaises(gitops.GitOpsError):
             gitops.commit(".", ["nope.txt"], "feat: ok", str(self.fx.work))
+
+    def test_selection_is_a_list_of_literal_paths_below_the_root(self):
+        for paths in ("a.txt", [None], [""], ["./"], ["dir/.."], ["../up"], ["/outside"]):
+            with self.subTest(paths=paths), self.assertRaises(gitops.GitOpsError):
+                gitops._guard_paths(paths)
+        self.assertEqual(gitops._guard_paths(["./src/x", "src/x", "src/y/"]), ["src/x", "src/y"])
+
+    def test_bracketed_path_never_selects_its_glob_match(self):
+        """Git 默认把方括号当成通配语法，diff、提交、放弃都只能命中选中的那一行。"""
+        repo = self.fx.root / "literal-paths"
+        run("init", "-b", "main", str(repo), env=self.fx.env)
+        chosen, other = "a[x].txt", "ax.txt"
+        for path in (chosen, other):
+            self.fx.write(repo, path, "base\n")
+        run("add", ".", cwd=repo, env=self.fx.env)
+        run("commit", "-m", "feat: seed", cwd=repo, env=self.fx.env)
+        self.fx.write(repo, chosen, "selected\n")
+        self.fx.write(repo, other, "unrelated\n")
+        model = FakeLlm()
+        gitops.commit_info(".", [chosen], str(repo), model)
+        for body in (gitops.file_diff(str(repo), chosen)[0], model.prompt,
+                     gitops.text_diff(".", [chosen], str(repo))["diff"]):
+            self.assertIn("+selected", body)
+            self.assertNotIn("unrelated", body)
+        with gitops.traced() as trace:
+            result = gitops.commit(".", [chosen], "fix: update one file", str(repo))
+        self.assertEqual(result["files"], [chosen])
+        self.assertEqual(sum(t["cmd"].startswith("git diff --cached") for t in trace), 1, trace)
+        self.assertEqual(run("show", "HEAD:" + other, cwd=repo, env=self.fx.env).stdout, "base\n")
+        self.fx.write(repo, chosen, "dirty\n")
+        result = gitops.discard(".", [chosen], str(repo))
+        self.assertEqual(result["discarded"], [chosen])
+        self.assertEqual((repo / chosen).read_text(), "selected\n")
+        self.assertEqual((repo / other).read_text(), "unrelated\n")
+
+    def test_auto_commit_rechecks_the_index_after_generation(self):
+        """生成信息期间在别处暂存的文件不能被提交或被回滚掉。"""
+        repo = self.fx.root / "staged-during-generation"
+        run("init", "-b", "main", str(repo), env=self.fx.env)
+        self.fx._initial_commit(repo, "base.txt")
+        self.fx.write(repo, "wanted.txt", "wanted\n")
+        self.fx.write(repo, "external.txt", "external\n")
+        env = self.fx.env
+
+        class Model(FakeLlm):
+            def complete(self, messages, **kwargs):
+                run("add", "external.txt", cwd=repo, env=env)
+                return super().complete(messages, **kwargs)
+
+        with self.assertRaisesRegex(gitops.GitOpsError, "external.txt"):
+            gitops.commit(".", ["wanted.txt"], "", str(repo), Model())
+        self.assertEqual(gitops._staged_paths(str(repo)), ["external.txt"])
+        self.assertEqual(run("rev-list", "--count", "HEAD", cwd=repo, env=env).stdout.strip(), "1")
+
+    def test_long_paths_batch_by_size_as_well_as_count(self):
+        """不足 200 个长文件名也可能超出 Windows 命令行上限。"""
+        from unittest.mock import patch
+        repo = self.fx.root / "long-selection"
+        run("init", "-b", "main", str(repo), env=self.fx.env)
+        names = [f"item {i:03d}-" + "x" * 80 + ".txt" for i in range(12)]
+        with patch.object(gitops, "PATH_ARG_BUDGET", 256):
+            batches = list(gitops._path_batches(names))
+            self.assertGreater(len(batches), 1)
+            self.assertEqual(sum(batches, []), names)
+            for name in names:
+                self.fx.write(repo, name, "old\n")
+            result = gitops.commit(".", names, "feat: add long names", str(repo))
+            self.assertEqual(result["files"], names)
+            for name in names:
+                self.fx.write(repo, name, "new\n")
+            self.assertEqual(gitops.text_diff(".", names, str(repo))["files"], names)
+            gitops.discard(".", names, str(repo))
+            self.assertEqual(gitops._dirty(str(repo)), [])
 
     def test_commit_refuses_unselected_staged_changes(self):
         """别的文件已经 staged 时不能顺手带上：报错而不是静默扩大提交范围。"""
@@ -1484,17 +1564,72 @@ class GitOpsTests(unittest.TestCase):
         self.assertEqual(run("status", "--porcelain", "--", name, cwd=self.fx.work,
                              env=self.fx.env).stdout.strip(), "")
 
-    def test_discard_removes_an_untracked_nested_repository_directory(self):
-        """status 把未跟踪的嵌套仓库只报一条 `dir/`：放弃要把整个目录删掉，不能只当文件删。"""
-        work = str(self.fx.work)
-        nested = self.fx.work / "nested-probe"
-        nested.mkdir()
+    def test_discard_restores_a_staged_deletion_recreated_at_the_same_path(self):
+        repo = self.fx.root / "recreated-file"
+        run("init", "-b", "main", str(repo), env=self.fx.env)
+        self.fx._initial_commit(repo, "a.txt")
+        run("rm", "a.txt", cwd=repo, env=self.fx.env)
+        self.fx.write(repo, "a.txt", "new contents\n")
+        result = gitops.discard(".", ["a.txt"], str(repo))
+        self.assertEqual(result["discarded"], ["a.txt"])
+        self.assertEqual((repo / "a.txt").read_text(), "hello\n")
+        self.assertEqual(gitops._dirty(str(repo)), [])
+
+    def test_discard_unborn_head_and_index_lock(self):
+        """取消暂存失败时不能继续删文件。首个提交前只撤销选中的文件。"""
+        repo = self.fx.root / "discard-unborn"
+        run("init", "-b", "main", str(repo), env=self.fx.env)
+        for path in ("a.txt", "b.txt"):
+            self.fx.write(repo, path, "hello\n")
+        run("add", ".", cwd=repo, env=self.fx.env)
+        lock = repo / ".git" / "index.lock"
+        lock.touch()
+        with self.assertRaises(gitops.GitOpsError):
+            gitops.discard(".", ["a.txt"], str(repo))
+        self.assertTrue((repo / "a.txt").is_file())
+        lock.unlink()
+        result = gitops.discard(".", ["a.txt"], str(repo))
+        self.assertEqual(result["discarded"], ["a.txt"])
+        self.assertFalse((repo / "a.txt").exists())
+        self.assertEqual(gitops._staged_paths(str(repo)), ["b.txt"])
+
+    def test_discard_skips_an_untracked_nested_repository_directory(self):
+        """Git 不展开的嵌套仓库未逐个选中文件，保留其历史和被忽略文件。"""
+        repo = self.fx.root / "nested-probe"
+        run("init", "-b", "main", str(repo), env=self.fx.env)
+        nested = repo / "outer" / "nested"
         run("init", "-b", "main", str(nested), env=self.fx.env)
-        (nested / "x.txt").write_text("x\n", encoding="utf-8")
-        result = gitops.discard(".", ["nested-probe"], work)
-        self.assertEqual(result["skipped"], [], result)
+        self.fx._initial_commit(nested, "x.txt")
+        self.fx.write(nested, ".gitignore", "*.log\n")
+        self.fx.write(nested, "kept.log", "keep\n")
+        self.fx.write(repo, "outer/temp.txt", "discard\n")
+        result = gitops.discard(".", ["outer"], str(repo))
+        self.assertEqual(result["skipped"], ["outer/nested/"], result)
+        self.assertEqual(result["discarded"], ["outer/temp.txt"], result)
         self.assertEqual(result["still_dirty"], [], result)
-        self.assertFalse(nested.exists())
+        self.assertFalse((repo / "outer" / "temp.txt").exists())
+        self.assertTrue((nested / ".git" / "HEAD").is_file())
+        self.assertEqual((nested / "kept.log").read_text(), "keep\n")
+
+    def test_untracked_file_operations_never_follow_a_replaced_parent(self):
+        """父目录在读完 status 后变成链接，不得读取或删除它指向的内容。"""
+        repo = self.fx.root / "link-probe"
+        repo.mkdir()
+        destination = self.fx.root / "link-target"
+        self.fx.write(destination, "keep.txt", "outside\n")
+        link = repo / "link"
+        if os.name == "nt":
+            import _winapi
+            _winapi.CreateJunction(str(destination), str(link))
+        else:
+            link.symlink_to(destination, target_is_directory=True)
+        try:
+            name = "link/keep.txt"
+            self.assertEqual(gitops.file_diff(str(repo), name, untracked=True), ("", False))
+            self.assertEqual(gitops._remove_new_files(str(repo), [name]), [name])
+            self.assertEqual((destination / "keep.txt").read_text(), "outside\n")
+        finally:
+            link.rmdir() if os.name == "nt" else link.unlink()
 
     def test_discard_undoes_a_staged_rename(self):
         """选中改名行放弃：目标删掉、源恢复，整体回到 HEAD——只动目标会留下 ``D 源``。"""
@@ -3110,8 +3245,9 @@ class GitOpsTests(unittest.TestCase):
         run("push", "backup", "master", cwd=repo, env=self.fx.env)
         other = self.fx.root / "other-remote-name-other"
         run("clone", "-b", "master", str(backup), str(other), env=self.fx.env)
-        (other / "b.txt").write_text("b\n", encoding="utf-8")
-        run("add", "b.txt", cwd=other, env=self.fx.env)
+        # The shared origin already has b.txt after test_commit_push_verified.
+        (other / "backup-only.txt").write_text("b\n", encoding="utf-8")
+        run("add", "backup-only.txt", cwd=other, env=self.fx.env)
         run("commit", "-m", "feat: backup 上的新提交", cwd=other, env=self.fx.env)
         run("push", "origin", "master", cwd=other, env=self.fx.env)
         pulled = gitops.pull(".", str(repo), "ff", False, "backup")

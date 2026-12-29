@@ -25,8 +25,8 @@
  * what the app reconciles from. For such a plugin the desktop half is written
  * to that `source` (never straight into the app-managed desktop copy), and the
  * Python half is written to `dirname(source)` plus `<home>/plugins/<id>` when
- * both exist and differ. An unreadable or malformed marker is an error, never a
- * silent skip.
+ * both exist and differ. Marker paths must stay inside this Hermes root.
+ * Linked paths and invalid markers stop that plugin before any installed write.
  *
  * Named plugins are copied in whether or not the app root already has them; the
  * no-name batch only refreshes plugins it finds there, so a stray run never
@@ -35,9 +35,10 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 
-import { buildVeneer, VENEER_DIR } from './veneer-bundle.mjs'
+import { buildVeneer, checkVeneer, MODULES, VENEER_DIR } from './veneer-bundle.mjs'
 
 const MARKER = '.hermes-package.json'
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -46,7 +47,8 @@ const DEBOUNCE_MS = 120
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
 const WINDOWS_DEVICE = /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|CLOCK\$|COM[0-9¹²³]|LPT[0-9¹²³])(?:\..*)?$/i
 /** Never deployed: test fixtures and byte-code caches are not part of a package. */
-const PACKAGE_SKIP = new Set(['tests', '__pycache__', 'node_modules', '.git'])
+const PACKAGE_SKIP = new Set(['tests', '__pycache__', 'node_modules', '.git', '.venv', '.pytest_cache', '.mypy_cache'])
+const TEMP_PREFIX = '.hermes-sync-'
 
 function validPluginId(id) {
   return (
@@ -71,7 +73,7 @@ function parseArgs(argv) {
       home = argv[index + 1] ?? null
       index += 1
 
-      if (!home) {
+      if (!home || home.startsWith('--')) {
         throw new Error('--home needs a path')
       }
     } else if (arg.startsWith('--')) {
@@ -81,7 +83,9 @@ function parseArgs(argv) {
         throw new Error(`invalid plugin id ${JSON.stringify(arg)}`)
       }
 
-      names.push(arg)
+      if (!names.some(name => sameName(name, arg))) {
+        names.push(sameName(arg, 'veneer') ? 'veneer' : arg)
+      }
     }
   }
 
@@ -95,83 +99,107 @@ function parseArgs(argv) {
   return { home: path.resolve(resolved), names, watch }
 }
 
-/** Plugin folder names this repo publishes: `<id>/desktop/plugin.js` present. */
-function discover() {
-  return fs
-    .readdirSync(REPO, { withFileTypes: true })
-    .filter(entry => entry.isDirectory() && isFile(path.join(REPO, entry.name, 'desktop', 'plugin.js')))
-    .map(entry => entry.name)
-    .sort()
-}
-
-function isFile(target) {
-  try {
-    return fs.statSync(target).isFile()
-  } catch {
-    return false
-  }
-}
-
-function isDir(target) {
-  try {
-    return fs.statSync(target).isDirectory()
-  } catch {
-    return false
-  }
-}
-
 /** Compare two path components with the platform's case rules. */
 function sameName(a, b) {
   return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b
 }
 
-/** Every file under `dir`, as paths relative to it. */
-function walk(dir, prefix = '') {
-  const out = []
-
-  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    const relative = prefix ? `${prefix}/${entry.name}` : entry.name
-
-    if (entry.isDirectory()) {
-      out.push(...walk(path.join(dir, entry.name), relative))
-    } else if (entry.isFile()) {
-      out.push(relative)
-    }
-  }
-
-  return out
+/** The app only reads the shared desktop-plugins root, even for a profile home. */
+function desktopRootFor(dir) {
+  const parent = path.dirname(dir)
+  return sameName(path.basename(parent), 'profiles') ? path.dirname(parent) : dir
 }
 
-/**
- * Read `<desktopRoot>/<id>/.hermes-package.json` and return the validated
- * package `desktop/` folder it points at, or null when the folder is not
- * app-managed. A missing/invalid/unreadable marker source throws: silently
- * skipping would leave the app serving the old half.
- */
-function markerSource(desktopRoot, id) {
-  const markerPath = path.join(desktopRoot, id, MARKER)
+const { home, names, watch } = parseArgs(process.argv.slice(2))
+const hermesRoot = desktopRootFor(home)
+const ROOT = path.join(hermesRoot, 'desktop-plugins')
+const install = names.length > 0
+const stamp = () => new Date().toTimeString().slice(0, 8)
 
-  if (!fs.existsSync(markerPath)) {
+/** Check every component before opening it. lstat catches dangling links and NTFS junctions. */
+function inspect(base, target) {
+  const relative = path.relative(base, target)
+  if (path.isAbsolute(relative) || relative === '..' || relative.startsWith('..' + path.sep)) {
+    throw new Error(`path outside ${base}: ${target}`)
+  }
+
+  let current = base
+  let info
+  for (const part of ['', ...relative.split(path.sep)]) {
+    current = path.join(current, part)
+    info = fs.lstatSync(current, { throwIfNoEntry: false })
+    if (!info) {
+      return undefined
+    }
+    if (info.isSymbolicLink()) {
+      throw new Error(`refusing linked path: ${current}`)
+    }
+  }
+  return info
+}
+
+function skipEntry(name) {
+  const key = process.platform === 'win32' ? name.toLowerCase() : name
+  return PACKAGE_SKIP.has(key) || key.startsWith(TEMP_PREFIX) || sameName(name, MARKER)
+}
+
+/** Prune junk folders before opening them. Ignore linked source entries. */
+function* walk(dir, prefix = '', onDirectory) {
+  onDirectory?.(dir)
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (skipEntry(entry.name) || entry.isSymbolicLink()) {
+      continue
+    }
+    const relative = prefix ? `${prefix}/${entry.name}` : entry.name
+    if (entry.isDirectory()) {
+      yield* walk(path.join(dir, entry.name), relative, onDirectory)
+    } else if (entry.isFile()) {
+      yield relative
+    }
+  }
+}
+
+function discover() {
+  return fs
+    .readdirSync(REPO, { withFileTypes: true })
+    .filter(entry => entry.isDirectory() && validPluginId(entry.name))
+    .map(entry => entry.name)
+    .filter(id => {
+      try {
+        return id === 'veneer' || inspect(REPO, path.join(REPO, id, 'desktop', 'plugin.js'))?.isFile()
+      } catch (error) {
+        reportError(id, error)
+        return false
+      }
+    })
+    .sort()
+}
+
+/** An app-managed desktop copy is only refreshed via its installed package. */
+function markerSource(id) {
+  const marker = path.join(ROOT, id, MARKER)
+  const stat = inspect(hermesRoot, marker)
+  if (!stat) {
     return null
+  }
+  if (!stat.isFile()) {
+    throw new Error(`invalid ${MARKER}: expected a regular file`)
   }
 
   let info
-
   try {
-    info = JSON.parse(fs.readFileSync(markerPath, 'utf8'))
+    info = JSON.parse(fs.readFileSync(marker, 'utf8').replace(/^\uFEFF/, ''))
   } catch (error) {
-    throw new Error(`unreadable ${MARKER}: ${error instanceof Error ? error.message : String(error)}`)
+    throw new Error(`unreadable ${MARKER}: ${error.message}`)
   }
 
-  const source = info && typeof info === 'object' ? info.source : null
-
-  if (typeof source !== 'string' || !source.trim() || !path.isAbsolute(source)) {
+  const source = info?.source
+  if (typeof source !== 'string' || !path.isAbsolute(source)) {
     throw new Error(`invalid ${MARKER}: source must be an absolute path`)
   }
 
   const resolved = path.resolve(source)
   const packageDir = path.dirname(resolved)
-
   if (
     !sameName(path.basename(resolved), 'desktop') ||
     !sameName(path.basename(packageDir), id) ||
@@ -179,272 +207,230 @@ function markerSource(desktopRoot, id) {
   ) {
     throw new Error(`invalid ${MARKER}: source ${resolved} is not a .../plugins/${id}/desktop path`)
   }
-
-  if (!isDir(resolved)) {
+  if (!inspect(hermesRoot, resolved)?.isDirectory()) {
     throw new Error(`${MARKER}: source directory does not exist: ${resolved}`)
   }
-
-  // The lexical path can still be a symlink or an NTFS junction pointing elsewhere.
-  // Require the REAL path to stay at `<real package>/desktop`.
-  let realResolved
-  let realPackageDir
-
-  try {
-    realResolved = fs.realpathSync(resolved)
-    realPackageDir = fs.realpathSync(packageDir)
-  } catch (error) {
-    throw new Error(
-      `${MARKER}: cannot resolve source ${resolved}: ${error instanceof Error ? error.message : String(error)}`
-    )
-  }
-
-  if (
-    !sameName(path.basename(realResolved), 'desktop') ||
-    !sameName(path.basename(realPackageDir), id) ||
-    !sameName(path.basename(path.dirname(realPackageDir)), 'plugins') ||
-    dirKey(realResolved) !== dirKey(path.join(realPackageDir, 'desktop'))
-  ) {
-    throw new Error(`${MARKER}: source ${resolved} resolves outside .../plugins/${id}/desktop: ${realResolved}`)
-  }
-
   return resolved
 }
 
-/** Copy `desktop/` over the app-owned target copy (the marker `source` for an
- *  app-managed plugin — never straight into `<desktop root>/<id>/`, which the
- *  app reconciles itself from `source`). Returns the files rewritten plus the
- *  target and marker source. */
-function syncOne(desktopRoot, id) {
-  const source = markerSource(desktopRoot, id)
-  const from = path.join(REPO, id, 'desktop')
-  const to = source ?? path.join(desktopRoot, id)
-  const written = []
-
-  for (const file of walk(from)) {
-    const fileSource = path.join(from, file)
-    const target = path.join(to, file)
-    const bytes = fs.readFileSync(fileSource)
-
-    if (isFile(target) && fs.readFileSync(target).equals(bytes)) {
-      continue
-    }
-
-    fs.mkdirSync(path.dirname(target), { recursive: true })
-    fs.writeFileSync(target, bytes)
-    written.push(file)
-  }
-
-  return { written, target: to, source }
-}
-
-/** Normalised comparison key for a directory path (case-insensitive on Windows). */
-function dirKey(dir) {
-  const resolved = path.resolve(dir)
-
-  return process.platform === 'win32' ? resolved.toLowerCase() : resolved
-}
-
-/**
- * Installed package folders for the Python half. For an app-managed plugin the
- * marker's package (`dirname(source)`) is the real one; `<home>/plugins/<id>`
- * is added too when it exists and is a different folder (a default-root package
- * beside the profile one). Deduped, and an absent folder is never created.
- */
-function packageTargets(id, source) {
-  const targets = []
-  const seen = new Set()
-
-  const add = dir => {
-    if (!isDir(dir)) {
-      return
-    }
-
-    const key = dirKey(dir)
-
-    if (seen.has(key)) {
-      return
-    }
-
-    seen.add(key)
-    targets.push(path.resolve(dir))
-  }
-
-  if (source) {
-    add(path.dirname(source))
-  }
-
-  add(path.join(home, 'plugins', id))
-
-  return targets
-}
-
-/**
- * Copy the plugin's Python half (`__init__.py`, `plugin.yaml`, `dashboard/`,
- * `desktop/`) over one installed package folder.
- *
- * The app re-copies `desktop/` out of the package folder named by `source` in
- * the app root's `.hermes-package.json`, so a backend or manifest edit that
- * never lands there is invisible to the running plugin. Returns the rewritten
- * files, or null when the folder does not exist (nothing to update without
- * inventing an install).
- */
-function syncPackage(id, to) {
-  if (!isDir(to)) {
-    return null
-  }
-
-  const written = []
-
-  for (const file of walk(path.join(REPO, id))) {
-    if (file.split('/').some(part => PACKAGE_SKIP.has(part))) {
-      continue
-    }
-
-    const bytes = fs.readFileSync(path.join(REPO, id, file))
-    const target = path.join(to, file)
-
-    if (isFile(target) && fs.readFileSync(target).equals(bytes)) {
-      continue
-    }
-
-    fs.mkdirSync(path.dirname(target), { recursive: true })
-    fs.writeFileSync(target, bytes)
-    written.push(file)
-  }
-
-  return written
-}
-
-/** veneer is built from veneer/src: never sync a stale bundle. */
-function rebuildVeneer() {
+/** Replace a complete file in one rename, leaving the previous file in place on failure. */
+function replaceFile(target, bytes, previous) {
+  const dir = path.dirname(target)
+  fs.mkdirSync(dir, { recursive: true })
+  const temp = path.join(dir, TEMP_PREFIX + randomUUID())
+  const fd = fs.openSync(temp, 'wx', previous?.mode)
   try {
-    const output = buildVeneer()
-    const target = path.join(VENEER_DIR, 'desktop', 'plugin.js')
-
-    if (!isFile(target) || fs.readFileSync(target, 'utf8') !== output) {
-      fs.writeFileSync(target, output)
+    try {
+      fs.writeFileSync(fd, bytes)
+    } finally {
+      fs.closeSync(fd)
     }
+    fs.renameSync(temp, target)
   } catch (error) {
-    console.error(`veneer rebuild failed: ${error instanceof Error ? error.message : String(error)}`)
-    process.exitCode = 1
+    fs.rmSync(temp, { force: true })
+    throw error
   }
 }
 
-rebuildVeneer()
+/** Build only when syncing veneer. A broken source must never publish an old bundle. */
+let builtVeneer
+function rebuildVeneer() {
+  for (const file of ['veneer.js', ...MODULES.map(([name]) => name)]) {
+    if (!inspect(REPO, path.join(VENEER_DIR, 'src', file))?.isFile()) {
+      throw new Error(`missing veneer/src/${file}`)
+    }
+  }
+  const output = buildVeneer()
+  const target = path.join(VENEER_DIR, 'desktop', 'plugin.js')
+  const previous = inspect(REPO, target)
 
-const { home, names, watch } = parseArgs(process.argv.slice(2))
-/** `--home` may be a profile home (`<root>/profiles/<p>`): the app only reads the
- *  shared desktop-plugins root, never `<profile>/desktop-plugins`. */
-function desktopRootFor(dir) {
-  const parent = path.dirname(dir)
-  return sameName(path.basename(parent), 'profiles') ? path.dirname(parent) : dir
+  if (output !== builtVeneer) {
+    checkVeneer(output)
+  }
+  if (!previous || fs.readFileSync(target, 'utf8') !== output) {
+    replaceFile(target, output, previous)
+  }
+  builtVeneer = output
 }
 
-const ROOT = path.join(desktopRootFor(home), 'desktop-plugins')
-const install = names.length > 0
-const stamp = () => new Date().toTimeString().slice(0, 8)
-const ids = (install ? names : discover()).filter(id => {
-  if (isFile(path.join(REPO, id, 'desktop', 'plugin.js'))) {
-    return true
+/** Read each source once. Validate every target before replacing any installed file. */
+function syncOne(id) {
+  const source = markerSource(id)
+  const desktop = { dir: source ?? path.join(ROOT, id), written: [] }
+  const packages = []
+  const addPackage = dir => {
+    if (!packages.some(item => sameName(item.dir, dir)) && inspect(hermesRoot, dir)?.isDirectory()) {
+      packages.push({ dir, written: [] })
+    }
+  }
+  if (source) {
+    addPackage(path.dirname(source))
+  }
+  addPackage(path.join(home, 'plugins', id))
+
+  const from = path.join(REPO, id)
+  if (id === 'veneer') {
+    rebuildVeneer()
+  }
+  if (!inspect(REPO, path.join(from, 'desktop', 'plugin.js'))?.isFile()) {
+    throw new Error('no desktop/plugin.js in this repo')
   }
 
-  console.error(`${id}: no desktop/plugin.js in this repo`)
+  const changes = []
+  const files = packages.length ? walk(from) : walk(path.join(from, 'desktop'), 'desktop')
+  for (const file of files) {
+    const bytes = fs.readFileSync(path.join(from, file))
+    const plan = (group, relative) => {
+      const target = path.join(group.dir, relative)
+      const previous = inspect(hermesRoot, target)
+      if (previous) {
+        if (!previous.isFile()) {
+          throw new Error(`expected a regular file: ${target}`)
+        }
+        if (previous.size === bytes.length && fs.readFileSync(target).equals(bytes)) {
+          return
+        }
+      }
+      changes.push({ target, bytes, previous })
+      group.written.push(relative)
+    }
+    const isDesktop = file.startsWith('desktop/')
+    if (isDesktop) {
+      plan(desktop, file.slice('desktop/'.length))
+    }
+    for (const pkg of packages) {
+      if (!isDesktop || !sameName(path.join(pkg.dir, 'desktop'), desktop.dir)) {
+        plan(pkg, file)
+      }
+    }
+  }
+  for (const { target, bytes, previous } of changes) {
+    replaceFile(target, bytes, previous)
+  }
+
+  const status = group => group.written.length ? `synced ${group.written.join(', ')}` : 'already current'
+  console.log(`${stamp()} ${id}: ${status(desktop)}${source ? ` → ${desktop.dir}` : ''}`)
+  for (const pkg of packages) {
+    console.log(`${stamp()} ${id}: package ${status(pkg)} → ${pkg.dir}`)
+  }
+}
+
+function reportError(id, error) {
   process.exitCode = 1
+  console.error(`${stamp()} ${id}: ${error instanceof Error ? error.message : String(error)}`)
+}
 
-  return false
-})
+function run(id) {
+  try {
+    if (!install && !inspect(hermesRoot, path.join(ROOT, id))) {
+      console.log(`${stamp()} ${id}: not installed — pass its name to copy it in`)
+      return false
+    }
+    syncOne(id)
+  } catch (error) {
+    reportError(id, error)
+  }
+  // Keep watching after a build failure so fixing the source can retry.
+  return true
+}
 
+/** Watch directories instead of files so editor rename-on-save and new modules work
+ *  on every platform. A rename also refreshes the watched directory set. */
+function watchPlugin(id) {
+  const dir = path.join(REPO, id)
+  if (!inspect(REPO, dir)?.isDirectory()) {
+    return false
+  }
+  const watchers = new Map()
+  let timer
+  let refresh = false
+
+  const changed = (event, name) => {
+    if (name && skipEntry(name)) {
+      return
+    }
+    refresh ||= event === 'rename'
+    clearTimeout(timer)
+    timer = setTimeout(() => {
+      try {
+        if (refresh) {
+          refresh = false
+          updateWatches()
+        }
+        console.log(`${stamp()} ${id}: ${event} ${name ?? ''}`)
+        run(id)
+      } catch (error) {
+        reportError(id, error)
+      }
+    }, DEBOUNCE_MS)
+  }
+
+  function updateWatches() {
+    const current = new Set()
+    const add = subdir => {
+      current.add(subdir)
+      if (watchers.has(subdir)) {
+        return
+      }
+      const watcher = fs.watch(subdir, (event, name) => {
+        if (id === 'veneer' && name === 'plugin.js' && subdir === path.join(dir, 'desktop') && builtVeneer) {
+          // Suppress our own write. A concurrent editor rename can leave this
+          // path briefly missing; retry in the regular debounced sync below.
+          const file = path.join(subdir, name)
+          try {
+            if (inspect(REPO, file)?.isFile() && fs.readFileSync(file, 'utf8') === builtVeneer) {
+              return
+            }
+          } catch {
+            // run() reports persistent errors without terminating the watcher.
+          }
+        }
+        changed(event, name)
+      })
+      watcher.on('error', error => {
+        watcher.close()
+        watchers.delete(subdir)
+        if (fs.existsSync(subdir)) {
+          reportError(id, error)
+        }
+        changed('rename')
+      })
+      watchers.set(subdir, watcher)
+    }
+    for (const _file of walk(dir, '', add)) {
+      // Directory callbacks install watches while traversing the tree.
+    }
+    for (const [subdir, watcher] of watchers) {
+      if (!current.has(subdir)) {
+        watcher.close()
+        watchers.delete(subdir)
+      }
+    }
+  }
+  updateWatches()
+  return true
+}
+
+const ids = install ? names : discover()
 if (ids.length === 0) {
   console.error('nothing to sync')
-  process.exit(1)
+  process.exitCode = 1
 }
 
 console.log(`${stamp()} root=${ROOT}`)
-
-function run(id, install) {
-  if (!install && !fs.existsSync(path.join(ROOT, id))) {
-    console.log(`${stamp()} ${id}: not installed — pass its name to copy it in`)
-
-    return
-  }
-
-  try {
-    const { written, target, source } = syncOne(ROOT, id)
-
-    console.log(
-      `${stamp()} ${id}: ${
-        written.length > 0 ? `synced ${written.join(', ')}` : 'already current'
-      }${source ? ` → ${target}` : ''}`
-    )
-
-    // The Python half: only where a package is installed, so a JS-only plugin says nothing.
-    for (const packageDir of packageTargets(id, source)) {
-      const packaged = syncPackage(id, packageDir)
-
-      if (packaged) {
-        console.log(
-          `${stamp()} ${id}: ${
-            packaged.length > 0 ? `package synced ${packaged.join(', ')}` : 'package already current'
-          } → ${packageDir}`
-        )
-      }
-    }
-  } catch (error) {
-    process.exitCode = 1
-    console.error(`${stamp()} ${id}: ${error instanceof Error ? error.message : String(error)}`)
-  }
-}
-
-/** Watch `dir` recursively, falling back to per-file watches where the platform
- *  has no recursive watch (Linux), so a save anywhere in `desktop/` syncs. */
-function watchDir(dir, onChange) {
-  try {
-    fs.watch(dir, { recursive: true }, onChange)
-
-    return
-  } catch {
-    for (const file of walk(dir)) {
-      fs.watch(path.join(dir, file), onChange)
-    }
-  }
-}
-
+let watched = 0
 for (const id of ids) {
-  run(id, install)
-}
-
-if (!watch) {
-  process.exit()
-}
-
-// One timer per plugin: a shared one would swallow the other plugin's pending
-// sync when two folders change inside the same debounce window.
-const watched = ids.filter(id => install || fs.existsSync(path.join(ROOT, id)))
-const timers = new Map()
-
-for (const id of watched) {
-  const onChange = (event, file) => {
-    clearTimeout(timers.get(id))
-    timers.set(
-      id,
-      setTimeout(() => {
-        console.log(`${stamp()} ${id}: ${event} ${file ?? ''}`)
-
-        if (id === 'veneer') {
-          rebuildVeneer()
-        }
-
-        run(id, install)
-      }, DEBOUNCE_MS)
-    )
-  }
-
-  watchDir(path.join(REPO, id, 'desktop'), onChange)
-
-  // veneer's sources live one level up; a save there rebuilds the bundle first.
-  if (id === 'veneer') {
-    watchDir(path.join(VENEER_DIR, 'src'), onChange)
+  const active = run(id)
+  if (watch && active) {
+    try {
+      if (watchPlugin(id)) {
+        watched++
+      }
+    } catch (error) {
+      reportError(id, error)
+    }
   }
 }
-
-console.log(`${stamp()} watching ${watched.length} plugin(s) — Ctrl-C to stop`)
+if (watch) {
+  console.log(`${stamp()} watching ${watched} plugin(s) — Ctrl-C to stop`)
+}

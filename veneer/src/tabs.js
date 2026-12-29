@@ -342,7 +342,9 @@ function placeButton(strip, btn) {
 
 /** Enabled while at least one inactive tab is free; greyed out when all busy. */
 function syncEnabled(btn, enabled) {
-  btn.disabled = Boolean(!enabled)
+  if (btn.disabled !== !enabled) {
+    btn.disabled = !enabled
+  }
 
   if (enabled) {
     if (typeof btn.removeAttribute === 'function' && btn.hasAttribute('aria-disabled')) {
@@ -352,7 +354,9 @@ function syncEnabled(btn, enabled) {
     return
   }
 
-  btn.setAttribute('aria-disabled', 'true')
+  if (btn.getAttribute('aria-disabled') !== 'true') {
+    btn.setAttribute('aria-disabled', 'true')
+  }
 }
 
 function paint() {
@@ -413,7 +417,7 @@ function bringsStrip(node) {
     return true
   }
 
-  return typeof node.querySelector === 'function' && Boolean(node.querySelector(STRIP_SEL))
+  return node.childElementCount !== 0 && typeof node.querySelector === 'function' && Boolean(node.querySelector(STRIP_SEL))
 }
 
 function isRelevant(records) {
@@ -470,7 +474,7 @@ export default {
       subtree: true,
       childList: true,
       attributes: true,
-      attributeFilter: ['data-active', 'data-state', 'role', 'class', 'aria-hidden']
+      attributeFilter: ['data-active', 'data-state', 'role', 'class', 'aria-hidden', 'aria-selected']
     }
     const onMutations = records => {
       if (isRelevant(records)) {

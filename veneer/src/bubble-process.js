@@ -1567,7 +1567,9 @@ export default {
         return
       }
 
-      if (!isChatMutationBatch(records)) {
+      // Streaming often replaces only text nodes. Check the node types before
+      // walking ancestors to find a chat surface on every token.
+      if (!structuresChanged(records) || !isChatMutationBatch(records)) {
         return
       }
 
@@ -1580,9 +1582,7 @@ export default {
         return
       }
 
-      if (structuresChanged(records)) {
-        scheduleRepaint()
-      }
+      scheduleRepaint()
     }
 
     const observer =
@@ -1609,15 +1609,6 @@ export default {
 
       paint()
     })
-
-    const isMine = event => {
-      const eventSession = event?.session_id
-      const focused = host.state.focusedSessionId.get()
-      // Unscoped frames follow the focused chat (core's pin). A scoped frame
-      // is ours only when a focused runtime exists and matches: with no
-      // focused session, background chats must not drive the status line.
-      return !eventSession || Boolean(focused && focused === eventSession)
-    }
 
     /** In-flight tool counts per session (not focus-scoped: the count follows the call). */
     const pendingBySession = Object.create(null)
@@ -1652,17 +1643,28 @@ export default {
       return String(unscopedOwner || host.state.focusedSessionId.get() || '')
     }
 
-    const pendingKey = event => sessionKey(event) || 'unknown'
-
-    const bumpPending = (event, delta) => {
-      pinUnscoped(event)
-      const key = pendingKey(event)
-      const next = (pendingBySession[key] || 0) + delta
-
-      pendingBySession[key] = next > 0 ? next : 0
+    // Session bookkeeping follows the stream, even in the background. Only
+    // the focused chat may update the visible line or start its timers.
+    const isMine = event => {
+      const owner = event?.session_id || unscopedOwner
+      return !owner || owner === host.state.focusedSessionId.get()
     }
 
-    const dropWait = event => {
+    const bumpPending = (event, delta) => {
+      const key = sessionKey(event)
+      if (!key) {
+        return
+      }
+
+      const next = (pendingBySession[key] || 0) + delta
+      if (next > 0) {
+        pendingBySession[key] = next
+      } else {
+        delete pendingBySession[key]
+      }
+    }
+
+    const clearWaiting = event => {
       const session = sessionKey(event)
       if (session) {
         waitingBySession.delete(session)
@@ -1670,17 +1672,16 @@ export default {
     }
 
     const resetPending = session => {
-      for (const key of Object.keys(pendingBySession)) {
-        if (!session || key === session) {
-          delete pendingBySession[key]
-        }
+      if (session) {
+        delete pendingBySession[session]
+        waitingBySession.delete(session)
+        return
       }
 
-      if (!session) {
-        waitingBySession.clear()
-      } else {
-        waitingBySession.delete(session)
+      for (const key of Object.keys(pendingBySession)) {
+        delete pendingBySession[key]
       }
+      waitingBySession.clear()
     }
 
     let lastLiveAt = 0
@@ -1806,7 +1807,7 @@ export default {
       const busyNow = focusedBusy()
 
       if (busyNow && !wasFocusedBusy) {
-        resetPending(focused)
+        if (focused) resetPending(focused)
         setActivity('')
         turnStartedAt = Date.now()
         $step.set(0)
@@ -1822,24 +1823,26 @@ export default {
 
     const onLive = (type, handler) =>
       ctx.onEvent(type, event => {
-        if (!isMine(event) || event.replayed) {
+        if (event.replayed) {
           return
         }
 
         // Any real turn activity means the user is no longer the one being
         // waited on.
-        dropWait(event)
+        clearWaiting(event)
+        if (!isMine(event)) {
+          return
+        }
 
         live()
         handler?.(event)
       })
 
-    /** A user-facing request (approval card, clarify, secret/sudo/vault code):
-     *  the turn is paused but NOT over, so the line stays and says what it is
-     *  waiting for until the next real activity clears the wait. */
+    /** Requests for approval, clarification or credentials pause the turn.
+     *  Keep its status visible until the next activity clears the wait. */
     const onWaiting = (type, key) =>
       ctx.onEvent(type, event => {
-        if (!isMine(event) || event.replayed) {
+        if (event.replayed) {
           return
         }
 
@@ -1848,8 +1851,10 @@ export default {
           waitingBySession.add(session)
         }
 
-        live()
-        setActivity(translate(key))
+        if (isMine(event)) {
+          live()
+          setActivity(translate(key))
+        }
       })
 
     ctx.onEvent('tool.start', event => {
@@ -1858,10 +1863,9 @@ export default {
       }
 
       bumpPending(event, 1)
+      clearWaiting(event)
 
       if (isMine(event)) {
-        dropWait(event)
-
         live()
         $step.set($step.get() + 1)
         $stepSince.set(Date.now())
@@ -1879,10 +1883,9 @@ export default {
       }
 
       bumpPending(event, -1)
+      clearWaiting(event)
 
       if (isMine(event)) {
-        dropWait(event)
-
         live()
         $stepSince.set(0)
         setActivity('')
@@ -1919,20 +1922,16 @@ export default {
      *  viewer answered): drop the wait flag for THAT chat only — never sweep
      *  every session — so the latch can settle instead of holding the line
      *  open until the next turn. */
-    const clearWaiting = event => {
-      const session = sessionKey(event)
-
-      if (session) {
-        waitingBySession.delete(session)
-      }
-    }
-
     ctx.onEvent('request.cancel', event => {
-      if (event.replayed || !isMine(event)) {
+      if (event.replayed) {
         return
       }
 
       clearWaiting(event)
+      if (!isMine(event)) {
+        return
+      }
+
       setActivity('')
 
       if ($turn.get()) {
@@ -1948,11 +1947,15 @@ export default {
       'vault.unlock.expire'
     ]) {
       ctx.onEvent(type, event => {
-        if (event.replayed || !isMine(event)) {
+        if (event.replayed) {
           return
         }
 
         clearWaiting(event)
+        if (!isMine(event)) {
+          return
+        }
+
         setActivity('')
 
         if ($turn.get()) {
@@ -1962,7 +1965,7 @@ export default {
     }
 
     ctx.onEvent('message.complete', event => {
-      if (event.replayed || !isMine(event)) {
+      if (event.replayed) {
         return
       }
 
@@ -1975,10 +1978,14 @@ export default {
         resetPending(session)
       }
 
-      // The unscoped stream pinned to that chat is over; the next one starts
-      // from a fresh `message.start` pin.
-      unscopedOwner = null
-      setActivity('')
+      if (isMine(event)) {
+        setActivity('')
+      }
+
+      // Another chat finishing must not release the current stream's pin.
+      if (session === unscopedOwner) {
+        unscopedOwner = null
+      }
     })
 
     const unsubscribe = [

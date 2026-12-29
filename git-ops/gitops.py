@@ -18,6 +18,7 @@ import logging
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -505,7 +506,15 @@ def _abandon(proc: subprocess.Popen) -> None:
 def _run(args: list, cwd: Optional[str] = None, timeout: int = 60) -> subprocess.CompletedProcess:
     if not GIT:
         raise GitOpsError("git executable not found")
-    cmd = [GIT, *(["-C", cwd] if cwd else []), *args]
+    cmd = [GIT, *(["-C", cwd] if cwd else [])]
+    if args[0] == "status":
+        # Background polling must not take index.lock just to refresh cached stats.
+        cmd.append("--no-optional-locks")
+    elif "--" in args and args[0] in ("add", "restore", "reset", "rm", "diff", "ls-files"):
+        # '--' stops option parsing, but git would still expand a path like a[x].txt
+        # to ax.txt, even on restore. The pane and the tools select literal paths.
+        cmd.append("--literal-pathspecs")
+    cmd.extend(args)
     started = time.monotonic()
     run_timeout, cut = _clip_timeout(args, cwd, started, timeout)
     try:
@@ -1414,13 +1423,45 @@ SWEEPING = {"-A", "--all", ".", "-u", "--update", ":/*"}
 # A selected directory expands to every file under it, and Windows refuses a command line
 # past ~32k: restore runs in batches so one big directory cannot fail the whole discard.
 RESTORE_BATCH = 200
+# Reserve space for the executable, working directory, command options and quoting.
+PATH_ARG_BUDGET = 24_000 if os.name == "nt" else 96_000
 
 
-def _guard_paths(paths: list[str]) -> None:
+def _path_batches(paths: list[str], max_count: int = RESTORE_BATCH) -> Iterable[list[str]]:
+    """Bound the command line as well as the file count (200 long names can exceed 32k).
+
+    UTF-8 bytes upper-bound the UTF-16 units used by Windows. Each name can also need
+    two quotes and a separator. Reads use max_count=0 to keep ordinary diffs one call.
+    """
+    start = used = 0
+    for i, path in enumerate(paths):
+        cost = len(os.fsencode(path)) + 3
+        if i > start and (used + cost > PATH_ARG_BUDGET or (max_count and i - start >= max_count)):
+            yield paths[start:i]
+            start, used = i, 0
+        used += cost
+    if start < len(paths):
+        yield paths[start:]
+
+
+def _guard_paths(paths: list[str]) -> list[str]:
+    """Use one repository-relative spelling for git and the in-memory selection."""
     if not paths:
         raise GitOpsError("paths is required: stage explicit paths (no 'add -A')")
-    if any(p in SWEEPING for p in paths):
-        raise GitOpsError("refusing sweeping pathspecs; pass explicit file paths")
+    if not isinstance(paths, (list, tuple)):
+        raise GitOpsError("paths must be a list of repository-relative paths")
+    selected = {}
+    for raw in paths:
+        if not isinstance(raw, str) or not raw or "\0" in raw:
+            raise GitOpsError("paths must contain non-empty file names")
+        path = raw.replace(os.sep, "/")
+        if path.startswith("/") or os.path.splitdrive(path)[0] or ".." in path.split("/"):
+            raise GitOpsError(f"expected a repository-relative path: {raw}")
+        path = os.path.normpath(path).replace(os.sep, "/")
+        if path in SWEEPING:
+            raise GitOpsError("refusing sweeping pathspecs; pass explicit file paths")
+        selected[path] = None
+    return list(selected)
 
 
 def _known_paths(top: str, files: Optional[list[dict]] = None) -> set[str]:
@@ -1436,16 +1477,17 @@ def _known_paths(top: str, files: Optional[list[dict]] = None) -> set[str]:
             for p in (entry["path"], entry.get("from", "")) if p}
 
 
-def check_paths(top: str, paths: list[str], files: Optional[list[dict]] = None) -> None:
+def check_paths(top: str, paths: list[str], files: Optional[list[dict]] = None) -> list[str]:
     """Every selected path must exist on disk or be named by status — directly, or as the
     directory a deleted file used to live in (``deep`` for a removed ``deep/a.txt``)."""
-    _guard_paths(paths)
+    paths = _guard_paths(paths)
     known = _known_index(_known_paths(top, files))
     missing = [p for p in paths
-               if not os.path.exists(os.path.join(top, p))
+               if not os.path.lexists(os.path.join(top, p))
                and not _known_covers(known, p)]
     if missing:
         raise GitOpsError(f"path not present in work tree: {', '.join(missing)}")
+    return paths
 
 
 def _in_scope(path: str, paths: list[str]) -> bool:
@@ -1460,23 +1502,20 @@ def _in_scope(path: str, paths: list[str]) -> bool:
                for p in paths if p)
 
 
-def _scope_index(paths: Iterable[str]) -> tuple[set[str], tuple[str, ...]]:
-    """Pre-compile a selection once for repeated "is this path in scope?" tests.
-
-    The hot loops used to nest ``_in_scope(c, [p])`` inside ``for p in paths`` (P×N string
-    scans: 20k dirty files × 1k selected = 2×10⁷ startswith). An exact set plus a
-    precompiled prefix tuple keeps the same answer with one hash lookup and a C-level
-    ``str.startswith(tuple)``.
-    """
-    exact = {p.rstrip("/") for p in paths if p}
-    return exact, tuple(sorted({p + "/" for p in exact}, key=len))
+def _scope_index(paths: Iterable[str]) -> set[str]:
+    """Store the selected files and directory roots once."""
+    return {p.rstrip("/") for p in paths if p}
 
 
-def _in_any_scope(path: str, index: tuple[set[str], tuple[str, ...]]) -> bool:
-    """``_in_scope(path, paths)`` against a selection compiled by ``_scope_index``."""
-    candidate = path.rstrip("/") if path else path
-    exact, prefixes = index
-    return candidate in exact or candidate.startswith(prefixes)
+def _in_any_scope(path: str, index: set[str]) -> bool:
+    """Probe the path and its ancestors. A miss costs path depth, not selection size."""
+    candidate = path.rstrip("/")
+    while candidate not in index:
+        end = candidate.rfind("/")
+        if end < 0:
+            return False
+        candidate = candidate[:end]
+    return True
 
 
 def _known_index(paths: Iterable[str]) -> tuple[list[str], set[str]]:
@@ -1504,23 +1543,14 @@ def _known_covers(index: tuple[list[str], set[str]], path: str) -> bool:
 
 def _add_paths(top: str, paths: list[str]) -> None:
     """``git add -- <paths>`` in the same batches restore uses, for the Windows command-line cap."""
-    for start in range(0, len(paths), RESTORE_BATCH):
-        _ok(top, "add", "--", *paths[start:start + RESTORE_BATCH])
+    for batch in _path_batches(paths):
+        _ok(top, "add", "--", *batch)
 
 
-def _restore(top: str, args: list[str], paths: list[str], strict: bool = False) -> None:
-    """Run ``git restore <args> -- <paths>`` in bounded batches.
-
-    A selected directory expands to every file under it, and a Windows command line is
-    capped at ~32k characters, so one call for a thousand paths would fail outright.
-    ``strict`` raises the first failing batch (the caller falls back to an unstage-only
-    restore); a non-strict batch is best effort, like the calls it replaces.
-    """
-    for start in range(0, len(paths), RESTORE_BATCH):
-        proc = _run([*args, "--", *paths[start:start + RESTORE_BATCH]], cwd=top,
-                    timeout=GIT_TIMEOUT["commit"])
-        if strict and proc.returncode != 0:
-            raise GitOpsError(_failure(proc, "git restore failed"))
+def _restore(top: str, args: list[str], paths: list[str]) -> None:
+    """Stop on the first refusal, before deleting anything from the work tree."""
+    for batch in _path_batches(paths):
+        _ok(top, *args, "--", *batch, timeout=GIT_TIMEOUT["commit"])
 
 
 def _staged_paths(top: str) -> list[str]:
@@ -1532,8 +1562,8 @@ def _staged_paths(top: str) -> list[str]:
     check would refuse ``old`` even though the index holds that deletion.
     ``--no-renames`` keeps both sides, which is the set the selection named.
     """
-    return [p for p in _run(["diff", "--cached", "--no-renames", "--name-only", "-z"],
-                            cwd=top).stdout.split("\0") if p]
+    text = _ok(top, "diff", "--cached", "--no-renames", "--name-only", "-z")
+    return [p for p in text.split("\0") if p]
 
 
 def _stage_gaps(top: str, paths: list[str], files: list[dict]) -> tuple[list[str], set[str]]:
@@ -1547,16 +1577,14 @@ def _stage_gaps(top: str, paths: list[str], files: list[dict]) -> tuple[list[str
     an ignored path, and it is refused HERE so a caller can run this before writing.
     Read-only: one ``ls-files`` probe, and only when a selected path is gone.
     """
-    missing = [p for p in paths if not os.path.exists(os.path.join(top, p))]
+    missing = [p for p in paths if not os.path.lexists(os.path.join(top, p))]
     if not missing:
         return [], set()
     # `ls-files` matches a path and everything under it, so it answers both "an unstaged
     # deletion" (the blob is still indexed) and "a deleted directory" (its files are).
     indexed: set[str] = set()
-    for start in range(0, len(missing), RESTORE_BATCH):
-        indexed.update(p for p in _run(
-            ["ls-files", "-z", "--", *missing[start:start + RESTORE_BATCH]],
-            cwd=top).stdout.split("\0") if p)
+    for batch in _path_batches(missing):
+        indexed.update(p for p in _ok(top, "ls-files", "-z", "--", *batch).split("\0") if p)
     indexed_index = _known_index(indexed)
     gone = {p for p in missing if _known_covers(indexed_index, p)}
     known = {p for entry in files for p in (entry["path"], entry.get("from", "")) if p}
@@ -1572,24 +1600,26 @@ def _stage_gaps(top: str, paths: list[str], files: list[dict]) -> tuple[list[str
 
 def _addable(paths: list[str], missing: list[str], gone: set[str]) -> list[str]:
     """The selected paths ``git add`` can act on: present, or a removal the index still holds."""
-    return [p for p in paths if p not in missing or p in gone]
+    skip = set(missing) - gone
+    return [p for p in paths if p not in skip]
 
 
 def _index_holds_changes(files: list[dict]) -> bool:
     """True when the status says the index itself carries a change.
 
-    The X column of a porcelain entry IS the index state: a space means nothing is staged,
+    The X column of a porcelain entry IS the index state: '.' in v2 means nothing is staged,
     and '?'/'!' are the untracked/ignored tokens. So a listing whose first column is blank
     everywhere proves the index is empty — the extra guard can then skip its own
     ``git diff --cached`` probe, which is the common case for a commit.
     """
-    return any(entry["code"][:1] not in (" ", "?", "!") for entry in files)
+    return any(entry["code"][:1] not in (".", " ", "?", "!") for entry in files)
 
 
 def _refuse_index_extras(top: str, paths: list[str], files: list[dict],
                          staged: Optional[list[str]] = None) -> None:
     """Refuse when the index holds a change outside ``paths`` — never fold it into this commit."""
-    renamed = {entry["from"]: entry["path"] for entry in files if entry.get("from")}
+    renamed = {entry["from"]: entry["path"] for entry in files
+               if entry.get("from") and "R" in entry["code"]}
     scope = _scope_index(paths)
     extras = sorted(p for p in (staged if staged is not None else _staged_paths(top))
                     if not _in_any_scope(p, scope)
@@ -1642,7 +1672,6 @@ def _stage(top: str, paths: list[str], files: Optional[list[dict]] = None) -> li
     is the caller's job (`_submodule_plan` + `_commit_submodules`, which run first); a gitlink
     still dirty here is named in the "nothing staged" error instead of failing silently.
     """
-    _guard_paths(paths)
     scope = _scope_index(paths)
     files = _dirty(top) if files is None else files
     missing, gone = _stage_gaps(top, paths, files)
@@ -1658,7 +1687,7 @@ def _stage(top: str, paths: list[str], files: Optional[list[dict]] = None) -> li
         try:
             _add_paths(top, addable)
         except GitOpsError as err:
-            _rollback_failed_add(top, files)
+            _rollback_failed_add(top, files, scope)
             refusal = _add_refusal(top, addable, err)
             if refusal is err:
                 raise
@@ -1675,8 +1704,13 @@ def _stage(top: str, paths: list[str], files: Optional[list[dict]] = None) -> li
                 "nothing staged in the parent: the selected change lives inside submodule "
                 + ", ".join(dirty_subs) + " and did not commit there")
         raise GitOpsError("nothing staged after 'git add' — paths matched no change")
-    # No second extras check here: the guard above ran before the write, and `git add` can only
-    # stage paths the selection names, so nothing out of scope can appear in between.
+    # An external client can stage more files while the model is writing a message.
+    # Check the list we just read, without another git call. Never unstage its additions.
+    try:
+        _refuse_index_extras(top, paths, files, staged)
+    except GitOpsError:
+        _rollback_failed_add(top, files, scope)
+        raise
     # The mirror of ``extras``: every change a selected path carries (the target of a
     # rename once status has paired it, and the old path while that rename is still an
     # unstaged deletion) must be in the index, so a selection can never be dropped
@@ -1696,7 +1730,7 @@ def _stage(top: str, paths: list[str], files: Optional[list[dict]] = None) -> li
     return staged
 
 
-def _rollback_failed_add(top: str, files: list[dict]) -> None:
+def _rollback_failed_add(top: str, files: list[dict], scope: set[str]) -> None:
     """Undo the partial staging a failed ``git add`` leaves behind.
 
     ``git add`` stages every valid pathspec before failing on an ignored/bad one, so the
@@ -1712,12 +1746,11 @@ def _rollback_failed_add(top: str, files: list[dict]) -> None:
     pre_staged = {p for entry in files if was_staged(entry)
                   for p in (entry.get("path"), entry.get("from")) if p}
     try:
-        newly = [p for p in _staged_paths(top) if p not in pre_staged]
+        newly = [p for p in _staged_paths(top) if p not in pre_staged and _in_any_scope(p, scope)]
         if not newly:
             return
         unborn = _run(["rev-parse", "--verify", "-q", "HEAD"], cwd=top).returncode != 0
-        for start in range(0, len(newly), RESTORE_BATCH):
-            batch = newly[start:start + RESTORE_BATCH]
+        for batch in _path_batches(newly):
             args = (["rm", "--cached", "-q", "--", *batch] if unborn
                     else ["reset", "-q", "--", *batch])
             _run(args, cwd=top, timeout=GIT_TIMEOUT["commit"])
@@ -1740,8 +1773,8 @@ def _preflight(top: str, paths: list[str], files: list[dict]) -> None:
     addable = _addable(paths, missing, gone)
     if not addable:
         return
-    for start in range(0, len(addable), RESTORE_BATCH):
-        proc = _run(["add", "--dry-run", "--", *addable[start:start + RESTORE_BATCH]],
+    for batch in _path_batches(addable):
+        proc = _run(["add", "--dry-run", "--", *batch],
                     cwd=top, timeout=GIT_TIMEOUT["commit"])
         if proc.returncode != 0:
             raise _add_refusal(top, addable, GitOpsError(_failure(proc, "git add failed")))
@@ -1870,7 +1903,7 @@ def _commit_locked(top: str, paths: list[str], message: str, llm) -> dict:
     # then drops or duplicates it; the guard comes before any write, message generation
     # included.
     _refuse_in_flight(top, "commit")
-    _guard_paths(paths)
+    paths = _guard_paths(paths)
     # A message the caller wrote is never replaced: only a generated one can be swapped for
     # the formulaic gitlink header below. Silently rewriting an explicit message made a
     # `git_commit` call commit text nobody chose.
@@ -1943,6 +1976,41 @@ def _redact(text: str) -> tuple[str, int]:
     return text, hits + n
 
 
+def _direct_entry(root: str, path: str) -> str:
+    """Return a file directly below a real work-tree root, never via a linked parent.
+
+    A restore can turn an ordinary parent directory into a symlink between status and
+    deletion. Resolve the parent at the point of use, including Windows junctions.
+    The leaf may itself be a symlink: unlinking that entry does not touch its target.
+    """
+    full = os.path.abspath(os.path.join(root, path))
+    parent = os.path.dirname(full)
+    if (full == root or not full.startswith(os.path.join(root, ""))
+            or os.path.normcase(os.path.realpath(parent, strict=True)) != os.path.normcase(parent)):
+        raise OSError(f"path is not directly in the work tree: {path}")
+    return full
+
+
+def _untracked_text(top: str, path: str, limit: int) -> Optional[str]:
+    """Never read a symlink target, device or pipe into the commit prompt or pane."""
+    try:
+        full = _direct_entry(os.path.realpath(top), path)
+        if not stat.S_ISREG(os.lstat(full).st_mode):
+            return None
+        with open(full, "r", encoding="utf-8", errors="replace") as fh:
+            content = fh.read(limit)
+    except OSError:
+        return None
+    return None if "\x00" in content else content
+
+
+def _diff_output(repo: str, args: list[str], paths: list[str]) -> str:
+    """A full diff when no paths were specified, otherwise only the selected batches."""
+    if not paths:
+        return _ok(repo, *args)
+    return "".join(_ok(repo, *args, "--", *batch) for batch in _path_batches(paths, max_count=0))
+
+
 def _diff(repo: str, paths: list[str],
           files: Optional[list[dict]] = None) -> tuple[str, list[str], bool]:
     """Every change the selected paths carry — staged, unstaged (edits and deletions), untracked.
@@ -1954,18 +2022,17 @@ def _diff(repo: str, paths: list[str],
     untracked path, so the two ``--name-only`` probes — 2 of the 5 processes this used to
     spend — answer a question that was just answered. Without it the names come from git.
     """
-    scope = ["--", *paths] if paths else []
     pick = _scope_index(paths)
     chunks = []
     for base in (["diff", "--cached"], ["diff"]):
-        chunk = _run(base + scope, cwd=repo, timeout=60).stdout
+        chunk = _diff_output(repo, base, paths)
         if chunk.strip():
             chunks.append(chunk)
     tracked = "\n".join(chunks)
     if files is None:
         named = []
         for base in (["diff", "--cached"], ["diff"]):
-            names = _run(base + ["--name-only", "-z"] + scope, cwd=repo, timeout=60).stdout
+            names = _diff_output(repo, base + ["--name-only", "-z"], paths)
             named += [p for p in names.split("\0") if p]
         untracked = [p for p in _run(["ls-files", "--others", "--exclude-standard", "-z"],
                                      cwd=repo).stdout.split("\0")
@@ -1980,14 +2047,12 @@ def _diff(repo: str, paths: list[str],
     truncated = len(tracked) > len(body)
     room = DIFF_BUDGET - len(body)
     for path in untracked[:10]:
-        try:
-            with open(os.path.join(repo, path), "r", encoding="utf-8", errors="replace") as fh:
-                content = fh.read(4000)
-        except OSError:
+        content = _untracked_text(repo, path, 4001)
+        if content is None:
             continue
-        if "\x00" in content:  # binary: the text would be noise
-            continue
-        piece = f"\n--- new file: {path}\n{content}"
+        if len(content) > 4000:
+            truncated = True
+        piece = f"\n--- new file: {path}\n{content[:4000]}"
         if len(piece) > room:
             truncated = True
             break
@@ -2018,12 +2083,8 @@ def file_diff(top: str, path: str, untracked: bool = False) -> tuple[str, bool]:
         # Empty against HEAD: unchanged, binary-free no-op, or a path git never tracked.
         if _run(["ls-files", "--error-unmatch", "-z", "--", path], cwd=top).returncode == 0:
             return "", False
-    try:
-        with open(os.path.join(top, path), "r", encoding="utf-8", errors="replace") as fh:
-            content = fh.read(DIFF_BUDGET + 1)
-    except OSError:
-        return "", False
-    if "\x00" in content:  # binary: the text would be noise
+    content = _untracked_text(top, path, DIFF_BUDGET + 1)
+    if content is None:
         return "", False
     body = f"--- new file: {path}\n{content}"
     return body[:DIFF_BUDGET], len(body) > DIFF_BUDGET
@@ -2040,7 +2101,7 @@ def _describe(top: str, paths: list[str], llm, status: Optional[list[dict]] = No
     # again cost an extra spawn (~34ms) on every auto-message commit for the same answer.
     state = _dirty(top) if status is None else status
     if paths:
-        check_paths(top, paths, state)
+        paths = check_paths(top, paths, state)
     diff, files, truncated = _diff(top, paths, state)
     if not diff.strip():
         raise GitOpsError("no changes to describe")
@@ -2156,13 +2217,12 @@ def text_diff(repo: str, paths: Optional[list[str]] = None, cwd: str = ".",
               staged: bool = False) -> dict:
     """The unified diff of the selected paths (work tree, or the index when ``staged``)."""
     top = resolve_repo(repo, cwd)
-    scope = ["--", *paths] if paths else []
+    paths = _guard_paths(paths) if paths else []
     base = ["diff", "--cached"] if staged else ["diff"]
-    text = _run(base + scope, cwd=top, timeout=60).stdout
+    text = _diff_output(top, base, paths)
     names = _names_from_diff(text)
     if not names and text.strip():
-        names = [p for p in _run(base + ["--name-only", "-z"] + scope,
-                                 cwd=top, timeout=60).stdout.split("\0") if p]
+        names = [p for p in _diff_output(top, base + ["--name-only", "-z"], paths).split("\0") if p]
     body = text[:DIFF_BUDGET]
     return {"path": top, "files": names, "diff": body,
             "truncated": len(text) > len(body), "staged": staged}
@@ -2199,15 +2259,15 @@ def list_files(repo: str, cwd: str, include_untracked: bool = True) -> dict:
     top = resolve_repo(repo, cwd)
     args = ["ls-files", "-z", "--exclude-standard"]
     args += ["--cached", "--others"] if include_untracked else ["--cached"]
-    files = list(dict.fromkeys(
-        p for p in _run(args, cwd=top, timeout=60).stdout.split("\0") if p))
+    files = list(dict.fromkeys(p for p in _ok(top, *args).split("\0") if p))
     return {"path": top, "count": len(files), "files": files}
 
 
 def discard(repo: str, paths: list[str], cwd: str) -> dict:
     """Throw work-tree changes away for the selected paths (index and work tree back to HEAD).
 
-    A path may name a directory: every change under it is discarded. A TRACKED path is
+    A selected directory expands to the individual files Git reports. An opaque nested
+    repository (one untracked directory entry) is skipped. A TRACKED path is
     restored from HEAD. A path HEAD has never seen — untracked, staged but never committed
     ('A'), intent-to-add, or a copy — is a NEW file: it is unstaged (when it was staged) and
     deleted from disk, so a new file picked beside real edits is thrown away with them
@@ -2219,9 +2279,8 @@ def discard(repo: str, paths: list[str], cwd: str) -> dict:
     change: an index dump would misread a staged deletion (gone from the index, still in
     HEAD) as untracked and refuse a restore git handles fine.
 
-    ``discarded`` lists the paths that are clean once this returns (restored or deleted), so
-    a restore that did nothing (no commit yet to restore from) reports ``discarded: []``
-    with the path in ``still_dirty`` instead of claiming work it never performed.
+    ``discarded`` lists the paths that are clean once this returns (restored or deleted).
+    A refusal while restoring the index stops the discard before any file deletion.
     """
     top = resolve_repo(repo, cwd)
     with _repo_lock(top):
@@ -2230,7 +2289,7 @@ def discard(repo: str, paths: list[str], cwd: str) -> dict:
 
 def _discard(top: str, paths: list[str]) -> dict:
     _refuse_in_flight(top, "discard")
-    _guard_paths(paths)
+    paths = _guard_paths(paths)
     entries = _dirty(top)
     known = {p for entry in entries for p in (entry["path"], entry.get("from", "")) if p}
     known_index = _known_index(known)
@@ -2239,70 +2298,77 @@ def _discard(top: str, paths: list[str]) -> dict:
     # it covers are expanded first. Matching whole paths alone made a discarded directory a
     # silent no-op: ``sub`` is never a file status names, so nothing was restored and the
     # call still answered ok.
-    selected = [entry for entry in entries
-                if entry["code"] != "!!"
-                and _in_any_scope(entry["path"], scope)]
-    untracked = {entry["path"] for entry in selected if entry["code"] == "??"}
+    selected = []
+    skipped = [p for p in paths if not _known_covers(known_index, p)]
+    for entry in entries:
+        path = entry["path"]
+        if entry["code"] == "!!" or not _in_any_scope(path, scope):
+            continue
+        # Git reports an untracked nested repository as a single directory. Its
+        # contents (including ignored files and history) were never selected.
+        if path.endswith("/") or (not entry.get("submodule") and os.path.isdir(os.path.join(top, path))
+                                  and not os.path.islink(os.path.join(top, path))):
+            skipped.append(path)
+        else:
+            selected.append(entry)
+    # A staged deletion followed by a new file at the same path yields BOTH "D." and
+    # "??". HEAD owns that path, so restore its contents and never delete it afterwards.
+    tracked = {entry["path"] for entry in selected
+               if entry["code"] != "??" and "A" not in entry["code"][:2]
+               and not entry["code"].startswith("C")}
     # 'A' in either column is an added path (staged, or intent-to-add), 'C' a copy: HEAD has
     # never seen them, so they are unstaged and deleted instead of restored.
     fresh = {entry["path"] for entry in selected
              if "A" in entry["code"][:2] or entry["code"][:1] == "C"}
-    # Both sides of a rename travel together: restoring the target alone deletes it and
-    # leaves the source's staged deletion behind.
-    wanted = list(dict.fromkeys(w for entry in selected
-                                for w in (entry["path"], entry.get("from")) if w))
-    stale = [p for p in wanted if p in fresh]                    # staged, never committed
-    new_files = [p for p in wanted if p in untracked or p in fresh]
-    new_set = set(new_files)
-    tracked = [p for p in wanted if p in known and p not in new_set]
-    if stale:  # unstage first: the file is then deleted below, like an untracked one
-        _restore(top, ["restore", "--staged"], stale)
-    if tracked:
-        try:
-            _restore(top, ["restore", "--source=HEAD", "--staged", "--worktree"], tracked,
-                     strict=True)
-        except GitOpsError:
-            # No HEAD yet (a fresh `git init`): there is nothing to restore from. Unstage
-            # what can be unstaged and let ``still_dirty`` report the rest — `git checkout
-            # --` cannot help here, an unstaged path is no longer in the index and checkout
-            # refuses it with "did not match any file(s) known to git".
-            _restore(top, ["restore", "--staged"], tracked)
-    _remove_new_files(top, new_files)
-    dirty_after = {f["path"] for f in _dirty(top)}
-    handled = [p for p in wanted if p in tracked or p in new_set]
-    # What stayed untouched: an input nothing in the status matched (a clean or misspelt
-    # path). A new file is handled now — deleted — so it never lands here.
-    skipped = [p for p in paths if not _known_covers(known_index, p)]
+    # Restore both ends of a rename. A copy also has a "from", but its source is
+    # independent and may contain unrelated work.
+    wanted = {}
+    for entry in selected:
+        wanted[entry["path"]] = None
+        if entry.get("from") and "R" in entry["code"]:
+            wanted[entry["from"]] = None
+            tracked.add(entry["from"])
+    new_files = [p for p in wanted if p not in tracked]
+    # A path-limited reset also works before the first commit, unlike restore --staged.
+    _restore(top, ["reset", "-q"], [p for p in new_files if p in fresh])
+    _restore(top, ["restore", "--source=HEAD", "--staged", "--worktree"],
+             [p for p in wanted if p in tracked])
+    protected = _remove_new_files(top, new_files)
+    for path in protected:
+        wanted.pop(path, None)
+    skipped.extend(protected)
+    dirty_after = {f["path"].rstrip("/") for f in _dirty(top)}
     return {"path": top,
-            "discarded": [p for p in handled if p not in dirty_after],
+            "discarded": [p for p in wanted if p.rstrip("/") not in dirty_after],
             "skipped": list(dict.fromkeys(skipped)),
-            "still_dirty": [p for p in handled if p in dirty_after]}
+            "still_dirty": [p for p in wanted if p.rstrip("/") in dirty_after]}
 
 
-def _remove_new_files(top: str, paths: list[str]) -> None:
-    """Delete the new files a discard covers, then drop the directories they emptied.
+def _remove_new_files(top: str, paths: list[str]) -> list[str]:
+    """Unlink only individually listed entries. Never recursively delete a directory.
 
-    A path may be an untracked directory status lists whole (a nested repository is one
-    ``dir/`` entry with no files under it), so a directory goes with its contents; its
-    empty parents follow. A path that cannot be removed (locked by another process) is
-    left where it is: the status read afterwards reports it in ``still_dirty`` instead of
-    the call claiming work it never did.
+    A missing file is already gone. A protected path goes in ``skipped``; an unlink
+    failure (e.g. a locked file) is checked by the final status read.
     """
-    root = os.path.abspath(top)
+    root = os.path.realpath(top)
+    protected = []
     for path in paths:
-        full = os.path.abspath(os.path.join(root, path.rstrip("/\\")))
-        if full == root or not full.startswith(root + os.sep):
-            continue  # a path that would step outside the work tree is never touched
         try:
-            if os.path.islink(full) or not os.path.isdir(full):
-                os.remove(full)
-            else:
-                shutil.rmtree(full)
+            full = _direct_entry(root, path)
+            if stat.S_ISDIR(os.lstat(full).st_mode):
+                protected.append(path)
+                continue
         except FileNotFoundError:
-            pass
+            continue
+        except OSError:
+            protected.append(path)
+            continue
+        try:
+            os.remove(full)
         except OSError:
             continue
         _prune_empty_parents(root, os.path.dirname(full))
+    return protected
 
 
 def _prune_empty_parents(root: str, start: str) -> None:
@@ -2804,24 +2870,9 @@ def pull_many(roots: list[str], cwd: str, mode: str = "ff", submodules: bool = T
     deadline answered "ran out of budget". Each repo keeps its own lock; workers carry the
     caller's budget and a per-task trace collector, whose entries merge back in repo order.
     """
-    # Discovery is only a walk + filesystem kind: `_probe` status runs were thrown away, and
-    # its git calls would bury the commands that moved something in the trace. The depth clamp
-    # and empty-roots refusal stay the same as scan().
+    # Reuse scan's disk-only mode so its depth bounds (including 0) apply here too.
     with _muted():
-        roots = [os.path.abspath(os.path.expanduser(r)) for r in (roots or [])]
-        if not roots:
-            raise GitOpsError("no roots to scan")
-        depth = max(0, min(int(depth or 6), MAX_SCAN_DEPTH))
-        tops: dict[str, str] = {}
-        for hit in _scan_cached(roots, depth):
-            tops.setdefault(os.path.normcase(_canon(hit)), _canon(hit))
-        for root in roots:  # a root inside a work tree still surfaces that repo
-            try:
-                top = toplevel(root)
-            except GitOpsError:
-                continue
-            tops.setdefault(os.path.normcase(_canon(top)), _canon(top))
-        listing = [{"path": path, **_kind(path)} for path in sorted(tops.values())]
+        listing = scan(roots, depth, probe=False)["repos"]
     subs = {r["path"] for r in listing if r["kind"] == "submodule"}
     waves = (sorted(r["path"] for r in listing if r["kind"] == "main"), sorted(subs))
     outer = getattr(_TRACE, "entries", None)  # the calling thread's collector, if traced()

@@ -329,9 +329,28 @@ function createMutationHub() {
   let observer = null
 
   const dispatch = records => {
+    const first = records[0]
+
+    if (!first) {
+      return
+    }
+
+    // Most batches contain just one kind of change (a stream of child nodes,
+    // or class changes). Share that array and skip unrelated modules entirely.
+    const uniform = records.length === 1 ||
+      records.every(record => record.type === first.type && record.attributeName === first.attributeName)
+
     for (const sub of [...subscribers]) {
+      if (!subscribers.has(sub) || (uniform && !sub.accepts(first))) {
+        continue
+      }
+
       try {
-        sub.callback(records)
+        const batch = uniform ? records : records.filter(sub.accepts)
+
+        if (batch.length) {
+          sub.callback(batch)
+        }
       } catch (error) {
         console.warn('[veneer] mutation listener', error instanceof Error ? error.message : error)
       }
@@ -343,54 +362,48 @@ function createMutationHub() {
       return
     }
 
-    if (!observer) {
-      observer = new MutationObserver(dispatch)
-    } else {
-      observer.disconnect()
-    }
-
     if (!subscribers.size) {
+      observer?.disconnect()
       return
     }
 
-    const wantsChildList = [...subscribers].some(sub => sub.options.childList !== false)
-    const wantsAttributes = [...subscribers].some(sub => sub.options.attributes)
-    const filters = new Set()
-    let filterAll = false
-
-    for (const sub of subscribers) {
-      if (!sub.options.attributes) {
-        continue
-      }
-
-      if (!Array.isArray(sub.options.attributeFilter)) {
-        filterAll = true
-        break
-      }
-
-      for (const name of sub.options.attributeFilter) {
-        filters.add(name)
-      }
+    if (!observer) {
+      observer = new MutationObserver(dispatch)
     }
 
-    const options = { subtree: true, childList: wantsChildList, attributes: wantsAttributes }
-
-    if (wantsAttributes && !filterAll) {
-      options.attributeFilter = [...filters]
+    const all = [...subscribers]
+    const attributes = all.filter(sub => sub.attributes)
+    const options = {
+      subtree: true,
+      childList: all.some(sub => sub.childList),
+      attributes: attributes.length > 0
     }
 
+    if (options.attributes && attributes.every(sub => sub.filter)) {
+      options.attributeFilter = [...new Set(attributes.flatMap(sub => [...sub.filter]))]
+    }
+
+    // Updating observe() on the same root keeps records already queued for
+    // the remaining modules. disconnect() would silently discard them.
     observer.observe(document.documentElement || document.body, options)
   }
 
   return {
-    subscribe(callback, options) {
-      const sub = { callback, options: options && typeof options === 'object' ? options : { childList: true, subtree: true } }
+    subscribe(callback, options = { childList: true }) {
+      const childList = Boolean(options.childList)
+      const attributes = Boolean(options.attributes)
+      const filter = Array.isArray(options.attributeFilter) ? new Set(options.attributeFilter) : null
+      const accepts = record => record.type === 'childList'
+        ? childList
+        : attributes && record.type === 'attributes' && (!filter || filter.has(record.attributeName))
+      const sub = { callback, childList, attributes, filter, accepts }
       subscribers.add(sub)
       observe()
 
       return () => {
-        subscribers.delete(sub)
-        observe()
+        if (subscribers.delete(sub)) {
+          observe()
+        }
       }
     },
     dispose() {
@@ -406,52 +419,41 @@ function createModuleScope(ctx, ns, legacyId, offs, mutations) {
   // The returned canceller un-registers itself too, and a one-shot timer drops its cleanup
   // the moment it fires: streaming arms ~6 timers a second (1s tick + 200ms repaints), and
   // a list that only ever grows is ~20k dead closures per hour of streaming.
+  const forget = cancel => {
+    const at = offs.indexOf(cancel)
+    if (at === -1) {
+      return false
+    }
+
+    offs.splice(at, 1)
+    return true
+  }
+
   const remember = off => {
     if (typeof off !== 'function') {
       return off
     }
 
-    const forget = () => {
-      const at = offs.indexOf(off)
-
-      if (at !== -1) {
-        offs.splice(at, 1)
+    // A module's own onDispose may also call this handle. Store the same
+    // idempotent wrapper in the teardown snapshot so the SDK sees one call.
+    const cancel = () => {
+      if (forget(cancel)) {
+        off()
       }
     }
 
-    offs.push(off)
-
-    return () => {
-      forget()
-      off()
-    }
+    offs.push(cancel)
+    return cancel
   }
 
   const timer = schedule => (fn, ms) => {
-    let off = null
-    const forget = () => {
-      const at = off === null ? -1 : offs.indexOf(off)
-
-      if (at !== -1) {
-        offs.splice(at, 1)
+    let cancel = null
+    cancel = remember(schedule(() => {
+      if (typeof cancel !== 'function' || forget(cancel)) {
+        fn()
       }
-    }
-
-    off = schedule(() => {
-      forget()
-      fn()
-    }, ms)
-
-    if (typeof off !== 'function') {
-      return off
-    }
-
-    offs.push(off)
-
-    return () => {
-      forget()
-      off()
-    }
+    }, ms))
+    return cancel
   }
 
   const storage = {
@@ -3154,7 +3156,9 @@ return {
         return
       }
 
-      if (!isChatMutationBatch(records)) {
+      // Streaming often replaces only text nodes. Check the node types before
+      // walking ancestors to find a chat surface on every token.
+      if (!structuresChanged(records) || !isChatMutationBatch(records)) {
         return
       }
 
@@ -3167,9 +3171,7 @@ return {
         return
       }
 
-      if (structuresChanged(records)) {
-        scheduleRepaint()
-      }
+      scheduleRepaint()
     }
 
     const observer =
@@ -3196,15 +3198,6 @@ return {
 
       paint()
     })
-
-    const isMine = event => {
-      const eventSession = event?.session_id
-      const focused = host.state.focusedSessionId.get()
-      // Unscoped frames follow the focused chat (core's pin). A scoped frame
-      // is ours only when a focused runtime exists and matches: with no
-      // focused session, background chats must not drive the status line.
-      return !eventSession || Boolean(focused && focused === eventSession)
-    }
 
     /** In-flight tool counts per session (not focus-scoped: the count follows the call). */
     const pendingBySession = Object.create(null)
@@ -3239,17 +3232,28 @@ return {
       return String(unscopedOwner || host.state.focusedSessionId.get() || '')
     }
 
-    const pendingKey = event => sessionKey(event) || 'unknown'
-
-    const bumpPending = (event, delta) => {
-      pinUnscoped(event)
-      const key = pendingKey(event)
-      const next = (pendingBySession[key] || 0) + delta
-
-      pendingBySession[key] = next > 0 ? next : 0
+    // Session bookkeeping follows the stream, even in the background. Only
+    // the focused chat may update the visible line or start its timers.
+    const isMine = event => {
+      const owner = event?.session_id || unscopedOwner
+      return !owner || owner === host.state.focusedSessionId.get()
     }
 
-    const dropWait = event => {
+    const bumpPending = (event, delta) => {
+      const key = sessionKey(event)
+      if (!key) {
+        return
+      }
+
+      const next = (pendingBySession[key] || 0) + delta
+      if (next > 0) {
+        pendingBySession[key] = next
+      } else {
+        delete pendingBySession[key]
+      }
+    }
+
+    const clearWaiting = event => {
       const session = sessionKey(event)
       if (session) {
         waitingBySession.delete(session)
@@ -3257,17 +3261,16 @@ return {
     }
 
     const resetPending = session => {
-      for (const key of Object.keys(pendingBySession)) {
-        if (!session || key === session) {
-          delete pendingBySession[key]
-        }
+      if (session) {
+        delete pendingBySession[session]
+        waitingBySession.delete(session)
+        return
       }
 
-      if (!session) {
-        waitingBySession.clear()
-      } else {
-        waitingBySession.delete(session)
+      for (const key of Object.keys(pendingBySession)) {
+        delete pendingBySession[key]
       }
+      waitingBySession.clear()
     }
 
     let lastLiveAt = 0
@@ -3393,7 +3396,7 @@ return {
       const busyNow = focusedBusy()
 
       if (busyNow && !wasFocusedBusy) {
-        resetPending(focused)
+        if (focused) resetPending(focused)
         setActivity('')
         turnStartedAt = Date.now()
         $step.set(0)
@@ -3409,24 +3412,26 @@ return {
 
     const onLive = (type, handler) =>
       ctx.onEvent(type, event => {
-        if (!isMine(event) || event.replayed) {
+        if (event.replayed) {
           return
         }
 
         // Any real turn activity means the user is no longer the one being
         // waited on.
-        dropWait(event)
+        clearWaiting(event)
+        if (!isMine(event)) {
+          return
+        }
 
         live()
         handler?.(event)
       })
 
-    /** A user-facing request (approval card, clarify, secret/sudo/vault code):
-     *  the turn is paused but NOT over, so the line stays and says what it is
-     *  waiting for until the next real activity clears the wait. */
+    /** Requests for approval, clarification or credentials pause the turn.
+     *  Keep its status visible until the next activity clears the wait. */
     const onWaiting = (type, key) =>
       ctx.onEvent(type, event => {
-        if (!isMine(event) || event.replayed) {
+        if (event.replayed) {
           return
         }
 
@@ -3435,8 +3440,10 @@ return {
           waitingBySession.add(session)
         }
 
-        live()
-        setActivity(translate(key))
+        if (isMine(event)) {
+          live()
+          setActivity(translate(key))
+        }
       })
 
     ctx.onEvent('tool.start', event => {
@@ -3445,10 +3452,9 @@ return {
       }
 
       bumpPending(event, 1)
+      clearWaiting(event)
 
       if (isMine(event)) {
-        dropWait(event)
-
         live()
         $step.set($step.get() + 1)
         $stepSince.set(Date.now())
@@ -3466,10 +3472,9 @@ return {
       }
 
       bumpPending(event, -1)
+      clearWaiting(event)
 
       if (isMine(event)) {
-        dropWait(event)
-
         live()
         $stepSince.set(0)
         setActivity('')
@@ -3506,20 +3511,16 @@ return {
      *  viewer answered): drop the wait flag for THAT chat only — never sweep
      *  every session — so the latch can settle instead of holding the line
      *  open until the next turn. */
-    const clearWaiting = event => {
-      const session = sessionKey(event)
-
-      if (session) {
-        waitingBySession.delete(session)
-      }
-    }
-
     ctx.onEvent('request.cancel', event => {
-      if (event.replayed || !isMine(event)) {
+      if (event.replayed) {
         return
       }
 
       clearWaiting(event)
+      if (!isMine(event)) {
+        return
+      }
+
       setActivity('')
 
       if ($turn.get()) {
@@ -3535,11 +3536,15 @@ return {
       'vault.unlock.expire'
     ]) {
       ctx.onEvent(type, event => {
-        if (event.replayed || !isMine(event)) {
+        if (event.replayed) {
           return
         }
 
         clearWaiting(event)
+        if (!isMine(event)) {
+          return
+        }
+
         setActivity('')
 
         if ($turn.get()) {
@@ -3549,7 +3554,7 @@ return {
     }
 
     ctx.onEvent('message.complete', event => {
-      if (event.replayed || !isMine(event)) {
+      if (event.replayed) {
         return
       }
 
@@ -3562,10 +3567,14 @@ return {
         resetPending(session)
       }
 
-      // The unscoped stream pinned to that chat is over; the next one starts
-      // from a fresh `message.start` pin.
-      unscopedOwner = null
-      setActivity('')
+      if (isMine(event)) {
+        setActivity('')
+      }
+
+      // Another chat finishing must not release the current stream's pin.
+      if (session === unscopedOwner) {
+        unscopedOwner = null
+      }
     })
 
     const unsubscribe = [
@@ -5434,30 +5443,42 @@ return {
       (fn, ms) => scopedTimeout(fn, ms),
       SWEEP_THROTTLE_MS
     )
-    const schedule = () => sweeper.schedule()
-
-    const unsubscribe = $prefs.subscribe(() => sweep())
+    // Each store's subscribe() immediately reports its current value. Seed
+    // the sidebar once after registration, including the throttle timestamp.
+    let initializing = true
+    const schedule = () => {
+      if (!initializing) {
+        sweeper.schedule()
+      }
+    }
+    const unsubscribe = $prefs.subscribe(() => {
+      if (!initializing) {
+        sweeper.flush()
+      }
+    })
 
     const onMutations = records => {
       // touchesSidebar first: a transcript mutation (streaming writes tens a second) is
       // rejected by one ancestor check + a leaf guard, never reaching isForeignRecord's
       // own closest walks and node-array spread. Both tests are pure, so the order is free.
-      const foreign = records.filter(record => touchesSidebar(record) && isForeignRecord(record))
+      let changed = false
+      for (const record of records) {
+        if (!touchesSidebar(record) || !isForeignRecord(record)) {
+          continue
+        }
 
-      if (foreign.length === 0) {
-        return
+        // One mounted node already requires a full sweep before paint.
+        if (record.type === 'childList') {
+          sweeper.flush()
+          return
+        }
+
+        changed = true
       }
 
-      // Mounted nodes never carry our marks, so a childList batch (project or
-      // agent expand, a refetch) must fold before paint — never wait out the
-      // throttle window. Attribute-only changes (status, selection) can coalesce.
-      if (foreign.some(record => record.type === 'childList')) {
-        sweeper.flush()
-
-        return
+      if (changed) {
+        schedule()
       }
-
-      schedule()
     }
 
     // One observer on <body>: the sidebar may mount late or be replaced when
@@ -5666,7 +5687,8 @@ return {
       disposers.push(ctx.i18n.onLocaleChange(() => schedule()))
     }
 
-    sweep()
+    initializing = false
+    sweeper.flush()
 
     if (typeof ctx.onDispose === 'function') {
       ctx.onDispose(() => {
@@ -5709,6 +5731,8 @@ return {
 
         turnLatch.live.clear()
         turnLatch.storedByRuntime.clear()
+        turnLatch.spared.clear()
+        storedIdCache.clear()
         cancelIdleRecheck()
 
         for (const entry of [...projectMotions]) {
@@ -8284,7 +8308,9 @@ function placeButton(strip, btn) {
 
 /** Enabled while at least one inactive tab is free; greyed out when all busy. */
 function syncEnabled(btn, enabled) {
-  btn.disabled = Boolean(!enabled)
+  if (btn.disabled !== !enabled) {
+    btn.disabled = !enabled
+  }
 
   if (enabled) {
     if (typeof btn.removeAttribute === 'function' && btn.hasAttribute('aria-disabled')) {
@@ -8294,7 +8320,9 @@ function syncEnabled(btn, enabled) {
     return
   }
 
-  btn.setAttribute('aria-disabled', 'true')
+  if (btn.getAttribute('aria-disabled') !== 'true') {
+    btn.setAttribute('aria-disabled', 'true')
+  }
 }
 
 function paint() {
@@ -8355,7 +8383,7 @@ function bringsStrip(node) {
     return true
   }
 
-  return typeof node.querySelector === 'function' && Boolean(node.querySelector(STRIP_SEL))
+  return node.childElementCount !== 0 && typeof node.querySelector === 'function' && Boolean(node.querySelector(STRIP_SEL))
 }
 
 function isRelevant(records) {
@@ -8412,7 +8440,7 @@ return {
       subtree: true,
       childList: true,
       attributes: true,
-      attributeFilter: ['data-active', 'data-state', 'role', 'class', 'aria-hidden']
+      attributeFilter: ['data-active', 'data-state', 'role', 'class', 'aria-hidden', 'aria-selected']
     }
     const onMutations = records => {
       if (isRelevant(records)) {
@@ -9120,7 +9148,7 @@ function parseSkillCatalog(payload) {
 /** Best-effort: one fetch in flight at a time, an answer trusted for
  *  SKILLS_TTL_MS. A failed request keeps the previous list (or `loaded: false`). */
 function refreshSkills(force) {
-  if (!host || typeof host.request !== 'function' || skillsInFlight) {
+  if (moduleDisposed || !host || typeof host.request !== 'function' || skillsInFlight) {
     return
   }
 
@@ -9128,18 +9156,30 @@ function refreshSkills(force) {
     return
   }
 
-  skillsInFlight = Promise.resolve()
-    .then(() => host.request('commands.catalog', {}))
+  const pending = Promise.resolve()
+    .then(() => skillsInFlight === pending ? host.request('commands.catalog', {}) : null)
     .then(payload => {
+      // An old request can finish after the module was disabled and restarted.
+      // A missing catalog is also different from a valid, empty catalog.
+      if (skillsInFlight !== pending || (!payload?.skills && !Array.isArray(payload?.pairs))) {
+        return
+      }
+
       $skills.set({ loaded: true, items: parseSkillCatalog(payload) })
       skillsFetchedAt = Date.now()
     })
     .catch(error => {
-      console.warn('[veneer] commands skill catalog', error instanceof Error ? error.message : error)
+      if (skillsInFlight === pending) {
+        console.warn('[veneer] commands skill catalog', error instanceof Error ? error.message : error)
+      }
     })
     .then(() => {
-      skillsInFlight = null
+      if (skillsInFlight === pending) {
+        skillsInFlight = null
+      }
     })
+
+  skillsInFlight = pending
 }
 
 /** Whether a bound skill may be hoisted: always before the first catalog answer,
@@ -9175,11 +9215,18 @@ function expandTokens(text) {
   }
 
   const byLabel = new Map(commands.map(command => [command.label, command]))
-  const code = [...text.matchAll(CODE_REGION_RE)].map(match => [match.index, match.index + match[0].length])
+  // Both iterators advance in source order. Each literal span is visited at
+  // most once, even in a long paste containing many examples and commands.
+  const code = text.matchAll(CODE_REGION_RE)
+  let region = code.next().value
   const skills = []
 
   const expanded = text.replace(TOOL_REF_RE, (token, raw, offset) => {
-    if (code.some(([start, end]) => offset >= start && offset < end)) {
+    while (region && region.index + region[0].length <= offset) {
+      region = code.next().value
+    }
+
+    if (region && offset >= region.index) {
       return token
     }
 
@@ -9237,9 +9284,12 @@ const ICON =
   '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" aria-hidden="true"><path d="M9.2 1.6 3.6 9h3.6l-.9 5.4L12 7H8.4l.8-5.4Z"/></svg>'
 
 let observer = null
-let scanQueued = false
+let scanQueued = null
 let moduleDisposed = false
 let ctxRef = null
+// Invalidate a previous registration's pending draft reads even if the next
+// registration receives the very same host context.
+let draftWrites = new Map()
 /** The one open panel: { panel, dock, button, target } or null. */
 let activePanel = null
 
@@ -9259,25 +9309,15 @@ function focusedSession() {
 }
 
 function clearButtonActive() {
-  if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') {
-    return
-  }
+  const button = activePanel?.button
 
-  try {
-    for (const button of document.querySelectorAll(`[${BUTTON_ATTR}][data-open]`)) {
-      if (button && typeof button.removeAttribute === 'function') {
-        button.removeAttribute('data-open')
-        button.removeAttribute('aria-expanded')
-      }
-    }
-  } catch {
-    // best-effort
+  if (button && typeof button.removeAttribute === 'function') {
+    button.removeAttribute('data-open')
+    button.removeAttribute('aria-expanded')
   }
 }
 
 function openButton(button) {
-  clearButtonActive()
-
   if (button && typeof button.setAttribute === 'function') {
     button.setAttribute('data-open', '')
     button.setAttribute('aria-expanded', 'true')
@@ -9340,6 +9380,10 @@ function draftWithToken(current, token) {
 }
 
 function pickCommand(command, fallbackTarget) {
+  if (moduleDisposed) {
+    return
+  }
+
   const live = livePanel()
   const target = focusedSession() || (live && live.target) || fallbackTarget || 'new'
 
@@ -9359,9 +9403,14 @@ function pickCommand(command, fallbackTarget) {
     return
   }
 
-  let applied = false
+  // Serialize read/modify/write on one draft. Other chats need not wait for
+  // a slow getDraft or setDraft, and a failed insert cannot poison the queue.
+  const queue = draftWrites
+  const append = async () => {
+    if (queue !== draftWrites) {
+      return
+    }
 
-  try {
     // Read the live draft, then write it back with the chip token as its last
     // paragraph (block mode appends after a blank line, like the SDK's own
     // insertText). `insertText` trims its input, so it cannot carry the
@@ -9369,27 +9418,36 @@ function pickCommand(command, fallbackTarget) {
     // the chip without a separator would fuse into another label.
     // A second read right before the write picks up keystrokes that landed
     // while the first getDraft was in flight.
-    applied = Promise.resolve(composer.getDraft(target)).then(first =>
-      Promise.resolve(composer.getDraft(target)).then(second => {
-        const latest = typeof second === 'string' ? second : first
+    const first = await composer.getDraft(target)
+    if (queue !== draftWrites) {
+      return
+    }
 
-        return composer.setDraft(target, draftWithToken(latest, token))
-      })
-    )
-  } catch {
-    notifyInsertError()
+    const second = await composer.getDraft(target)
+    if (queue !== draftWrites) {
+      return
+    }
 
-    return
+    const latest = typeof second === 'string' ? second : first
+    const ok = await composer.setDraft(target, draftWithToken(latest, token))
+
+    if (!ok && queue === draftWrites) {
+      notifyInsertError()
+    }
   }
 
-  Promise.resolve(applied).then(
-    ok => {
-      if (!ok) {
+  const pending = (queue.get(target) || Promise.resolve()).then(append)
+    .catch(() => {
+      if (queue === draftWrites) {
         notifyInsertError()
       }
-    },
-    notifyInsertError
-  )
+    })
+    .finally(() => {
+      if (queue.get(target) === pending) {
+        queue.delete(target)
+      }
+    })
+  queue.set(target, pending)
 }
 
 /** Panel order: grouped by palette colour (the mode order of CHIP_COLOR_KEYS,
@@ -9540,19 +9598,21 @@ function closePanel() {
     activePanel.panel.remove()
   }
 
-  activePanel = null
   clearButtonActive()
+  activePanel = null
 }
 
-/** Panel alive = still attached to its strip (its dock unmounting takes it out). */
+/** A detached dock still owns the panel's parentNode. Release the document
+ *  listeners and DOM references even when the entire dock went away at once. */
 function livePanel() {
-  if (activePanel && activePanel.panel && activePanel.panel.parentNode) {
-    return activePanel
-  }
-
   if (activePanel) {
-    activePanel = null
-    clearButtonActive()
+    const { panel, button } = activePanel
+
+    if (panel.parentNode && panel.isConnected !== false && button.isConnected !== false) {
+      return activePanel
+    }
+
+    closePanel()
   }
 
   return null
@@ -9662,9 +9722,10 @@ function scanComposers() {
 
     if (existing) {
       // The label is copied at creation; keep it following a locale switch.
-      if (typeof existing.setAttribute === 'function') {
-        existing.setAttribute('aria-label', translate('menuLabel'))
-        existing.setAttribute('title', translate('menuLabel'))
+      const label = translate('menuLabel')
+      if (existing.getAttribute?.('aria-label') !== label) {
+        existing.setAttribute('aria-label', label)
+        existing.setAttribute('title', label)
       }
 
       continue
@@ -9694,84 +9755,35 @@ function queueScan() {
     return
   }
 
-  scanQueued = true
-
-  Promise.resolve().then(() => {
-    scanQueued = false
-    scanComposers()
+  const pending = Promise.resolve().then(() => {
+    if (scanQueued === pending) {
+      scanQueued = null
+      scanComposers()
+    }
   })
+  scanQueued = pending
 }
 
-function nodeTouchesComposer(node) {
+function bringsLeadingActions(node) {
   if (!node || node.nodeType !== 1) {
     return false
   }
 
-  if (typeof node.matches === 'function') {
-    try {
-      if (node.matches(LEADING_SLOT) || node.matches(DOCK_SLOT) || node.matches(ABOVE_STRIP)) {
-        return true
-      }
-    } catch {
-      // fall through to subtree search
-    }
-  }
-
-  if (typeof node.querySelector === 'function') {
-    try {
-      return Boolean(node.querySelector(`${LEADING_SLOT}, ${DOCK_SLOT}, ${ABOVE_STRIP}`))
-    } catch {
-      return false
-    }
-  }
-
-  return false
+  return node.matches?.(LEADING_SLOT) ||
+    (node.childElementCount !== 0 && Boolean(node.querySelector?.(LEADING_SLOT)))
 }
 
 function batchTouchesComposer(records) {
-  if (!records || typeof records.length !== 'number') {
-    return true
-  }
-
   for (const record of records) {
-    const target = record && record.target
+    // Only the action lane owns a bolt button. Ordinary typing in the dock
+    // and changes to the panel above it do not require a document-wide scan.
+    if (record.target?.closest?.(LEADING_SLOT)) {
+      return true
+    }
 
-    if (target && typeof target.closest === 'function') {
-      try {
-        if (target.closest(`${DOCK_SLOT}, ${LEADING_SLOT}, [${BUTTON_ATTR}], [${PANEL_ATTR}]`)) {
-          return true
-        }
-      } catch {
+    for (const node of record.addedNodes || []) {
+      if (bringsLeadingActions(node)) {
         return true
-      }
-    }
-
-    const added = record && record.addedNodes
-    const removed = record && record.removedNodes
-
-    if (added) {
-      for (const node of added) {
-        if (nodeTouchesComposer(node)) {
-          return true
-        }
-      }
-    }
-
-    if (removed) {
-      for (const node of removed) {
-        if (nodeTouchesComposer(node)) {
-          return true
-        }
-
-        if (node && node.nodeType === 1 && typeof node.matches === 'function') {
-          try {
-            if (node.matches(`[${BUTTON_ATTR}], [${PANEL_ATTR}]`)) {
-              return true
-            }
-          } catch {
-            return true
-          }
-        }
       }
     }
   }
@@ -9785,11 +9797,15 @@ function startObserver() {
   }
 
   const onMutations = records => {
-    if (!batchTouchesComposer(records)) {
-      return
+    // Detached subtrees can be entire transcripts. A connection check on the
+    // active panel is enough, without searching the removed nodes.
+    if (activePanel) {
+      livePanel()
     }
 
-    queueScan()
+    if (batchTouchesComposer(records)) {
+      queueScan()
+    }
   }
 
   try {
@@ -10106,7 +10122,7 @@ return {
     }
 
     // An open panel re-renders in place when the command list is saved.
-    const offPrefs = $prefs.subscribe(() => {
+    const redrawPanel = () => {
       const live = livePanel()
 
       if (!live) {
@@ -10117,6 +10133,11 @@ return {
 
       closePanel()
       openPanelFor(button, dock)
+    }
+    const offPrefs = $prefs.subscribe(redrawPanel)
+    const offLocale = ctx.i18n?.onLocaleChange?.(() => {
+      scanComposers()
+      redrawPanel()
     })
 
     // Cover every composer already on screen, then watch for new ones (a chat
@@ -10157,6 +10178,10 @@ return {
     if (typeof ctx.onDispose === 'function') {
       ctx.onDispose(() => {
         moduleDisposed = true
+        draftWrites = new Map()
+        scanQueued = null
+        skillsInFlight = null
+        skillsFetchedAt = 0
 
         if (i18nOwner === ctx) {
           i18nOwner = null
@@ -10175,6 +10200,10 @@ return {
 
         if (typeof offPrefs === 'function') {
           offPrefs()
+        }
+
+        if (typeof offLocale === 'function') {
+          offLocale()
         }
 
         if (typeof offMiddleware === 'function') {

@@ -11,7 +11,8 @@
  *         and the hover tail moved back inside the bubble.
  *
  *   node tools/test-plugins.mjs            # all plugins
- *   node tools/test-plugins.mjs bubble-layout  # one plugin
+ *   node tools/test-plugins.mjs veneer     # one plugin
+ *   node tools/test-plugins.mjs --python   # include Python fixtures and API checks
  *
  * The live-app half cannot run headless (a packaged build exposes no CDP): a
  * plugin writes `console.error('[<tag>] …')` from inside itself and you grep
@@ -20,7 +21,6 @@
 import { execFileSync } from 'node:child_process'
 import { buildVeneer } from './veneer-bundle.mjs'
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -60,18 +60,12 @@ function staticChecks(id) {
 
   console.log(`\n[static] ${id}`)
 
-  // ESM parse, on a .mjs copy so `import` statements are legal to --check.
-  const probe = path.join(os.tmpdir(), `${id}-parse-check.mjs`)
-  fs.writeFileSync(probe, source)
-
+  // Parse from stdin so concurrent checks never share or delete a probe file.
   try {
-    execFileSync(process.execPath, ['--check', probe], { stdio: 'pipe' })
+    execFileSync(process.execPath, ['--input-type=module', '--check'], { input: source, stdio: 'pipe' })
     pass('parses as an ES module')
   } catch (error) {
     fail(`parse error — ${String(error.stderr || error).split('\n').slice(0, 3).join(' ')}`)
-  } finally {
-    fs.rmSync(probe, { force: true })
-    fs.rmSync(path.join(path.dirname(file), `${id}-parse-check.mjs`), { force: true })
   }
 
   // The loader hands the module a bare specifier set; anything else fails at load.
@@ -104,6 +98,12 @@ function staticChecks(id) {
   check('no leftover debug probe', probeLine === -1, probeLine === -1 ? '' : `line ${probeLine + 1}`)
 
   const manifest = fs.readFileSync(path.join(dir, 'plugin.yaml'), 'utf8')
+  const dashboard = path.join(dir, 'dashboard', 'manifest.json')
+  if (fs.existsSync(dashboard)) {
+    const data = JSON.parse(fs.readFileSync(dashboard, 'utf8'))
+    const version = /^version:\s*["']?([^"'\s#]+)/m.exec(manifest)?.[1]
+    check('dashboard name and version match the package', data.name === id && data.version === version)
+  }
   const name = /^name:\s*(\S+)/m.exec(manifest)?.[1]
   check('plugin.yaml name matches the folder', name === id, `name=${name}`)
 
@@ -1250,8 +1250,8 @@ async function gitopsRemoteMenuChecks() {
   {
     const live = source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')
     check('the pane mounts RemoteMenu with the repo, cwd, busy gate and refresh hook',
-      /jsx\(RemoteMenu, \{[\s\S]{0,160}repo: repoReady \? repo : '',[\s\S]{0,80}cwd: base,[\s\S]{0,120}disabled: Boolean\(busy\) \|\| Boolean\(pending\),[\s\S]{0,640}onChanged: \(\) => \{/
-        .test(live) && live.includes('}, `${repo}:remote-pick`)'))
+      /jsx\(RemoteMenu, \{\s*repo: repoReady && status \? repo : '',\s*cwd: base,\s*disabled,\s*onBusy: onBranchBusy,\s*onChanged: afterBranchChange/
+        .test(live) && live.includes('${repo}:remote-pick:${status?.branch}:${status?.upstream}'))
   }
 }
 
@@ -1585,9 +1585,10 @@ async function gitopsBrowserChecks() {
 
     check('the pane collects the deleted paths', Boolean(memo))
     check('the deleted set comes from the status codes', memo.includes('isDeletedCode(f.code)'))
-    check('the tree drops those paths', code.includes('all.filter((p) => !deleted.has(p))'))
-    check('the flat filtered list drops them too', code.includes('files.filter((p) => !deleted.has(p))'))
-    check('both are fed to the tree widget', code.includes('deleted: deletedPaths'))
+    check('tree and search share a deletion-filtered listing and count',
+      code.includes('fileList.filter((path) => !deletedPaths.has(path) || replacements.has(path))') &&
+      code.includes('all: onDisk,') && code.includes('return onDisk.filter(') &&
+      code.includes("t('search.count', onDisk.length, visibleFiles.length)"))
   }
   check(
     'both row tooltips read the same predicate as the click',
@@ -2109,7 +2110,7 @@ function gitopsSearchExpandChecks() {
     source.includes("const STYLE_ID = 'git-ops-css'") &&
       source.includes('getElementById(STYLE_ID)') &&
       source.indexOf('injectCss(ctx)', source.indexOf('register(ctx) {')) > -1 &&
-      source.includes('ctx.onDispose(() => { style.remove() })')
+      source.includes('ctx.onDispose(() => { if (ctxRef === ctx) style.remove() })')
   )
 }
 
@@ -2204,6 +2205,14 @@ async function gitopsPaneLoopChecks() {
     if (!queued) { queued = true; queueMicrotask(flush) }
   }
   const paneStatus = { set() {} }
+  const selectSrc = source.slice(source.indexOf('  const selectRepo = useCallback('), source.indexOf('  const refresh = useCallback(async (target, at,'))
+  const selectRepo = new Function(
+    'useCallback', 'repoRef', 'diffSeq', 'setDiff', 'setStatus', 'setStatusError', 'setMessage', 'setPicked',
+    'setRepo', '$paneStatus', 'setDiscardRequest', 'selectionSeq', 'firstStatus', 'lastSig', 'refreshedAt',
+    `${selectSrc}\nreturn selectRepo`
+  )((fn) => fn, repoRef, diffSeq, setters.setDiff, setters.setStatus, setters.setStatusError, setters.setMessage,
+    setters.setPicked, setters.setRepo, paneStatus, () => {}, { current: 0 }, {}, {}, {})
+  const scanSeq = { current: 0 }
   const useEffect = (cb, depsArr) => { registered = { cb, deps: depsArr } }
   const render = new Function(
     'cwd', 'sessionKey', 'sessionId', 'scan', 'base', 'repos', 'loadedFor', 'cwdCache', 'host',
@@ -2211,7 +2220,7 @@ async function gitopsPaneLoopChecks() {
     'setMessage', '$paneStatus', 'useEffect', 'console',
     'manual', 'lastSession', 'setManual',
     'setFileList', 'setSearchOpen', 'setSearchTerm', 'setSearchSuffix', 'repoRef', 'refreshSeq',
-    'diffSeq',
+    'diffSeq', 'scanSeq', 'setScanning', 'selectRepo',
     `${mount}\n;return null`)
 
   const renderOnce = () => {
@@ -2222,7 +2231,7 @@ async function gitopsPaneLoopChecks() {
       paneStatus, useEffect, { warn() {} },
       manualVal, lastSession, setManual,
       setters.setFileList, setters.setSearchOpen, setters.setSearchTerm, setters.setSearchSuffix,
-      repoRef, refreshSeq, diffSeq)
+      repoRef, refreshSeq, diffSeq, scanSeq, () => {}, selectRepo)
     if (!registered) return
     const next = registered.deps
     const changed = !prevDeps || next.length !== prevDeps.length
@@ -2332,12 +2341,12 @@ async function gitopsPaneLoopChecks() {
     }
     const run = new Function(
       'repo', 'base', 'busy', 'paneVisible', 'pollMs', 'refresh', 'document', 'scopedTimeout',
-      'refreshedAt', 'SELF_REFRESH_MS', 'statusSig', 'console', 'useEffect',
+      'refreshedAt', 'SELF_REFRESH_MS', 'statusSig', 'console', 'useEffect', 'lastRead',
       `${poll}\n;return null`)
     let captured = null
     run('C:/w/repo', 'C:/w', '', paneVisible, 5000, refresh,
       { visibilityState: 'visible' }, scopedTimeout, { current: 0 }, 1500, (st) => st.sig,
-      { warn() {} }, (cb, depsArr) => { captured = { cb, deps: depsArr } })
+      { warn() {} }, (cb, depsArr) => { captured = { cb, deps: depsArr } }, { current: 0 })
     const out = captured ? captured.cb() : undefined
 
     return { out, state }
@@ -2413,8 +2422,9 @@ async function gitopsScanOwnershipChecks() {
 
     return end < 0 ? null : source.slice(at, end + endMark.length)
   }
-  const refreshSrc = sliceDecl('  const refresh = useCallback(async (target, at, resetPicked = false, token = null) => {', '\n  }, [])\n')
-  const scanSrc = sliceDecl('  const scan = useCallback(async (root, fresh = false) => {', '\n  }, [prefs.scanDepth, refresh, probeRows])\n')
+  const selectSrc = sliceDecl('  const selectRepo = useCallback((path) => {', '\n  }, [])\n')
+  const refreshSrc = sliceDecl('  const refresh = useCallback(async (target, at, resetPicked = false, token = null, preloaded = null) => {', '\n  }, [])\n')
+  const scanSrc = sliceDecl('  const scan = useCallback(async (root, fresh = false) => {', '\n  }, [prefs.scanDepth, refresh, probeRows, selectRepo])\n')
   const projectsSrc = sliceDecl('  const loadProjects = useCallback(async (at) => {', '\n  }, [])\n')
 
   if (!refreshSrc || !scanSrc || !projectsSrc) {
@@ -2469,8 +2479,9 @@ async function gitopsScanOwnershipChecks() {
       'longestPath', 'normPath', 'statusSig', 'foldRow', 'refreshedAt', 'lastSig', 'scanSeq',
       'setStatus', 'setStatusError', 'setPicked', 'setRepos', 'setRepo', '$paneStatus',
       'setBusy', 'projectsSeq', 'setProjects', 'setProjectOwner', 'useCallback', 'console',
-      'refreshSeq', 'repoRef', 'ownerSeq', 'probeRows',
-      `${refreshSrc}\n${scanSrc}\n${projectsSrc}\nreturn { refresh, scan, loadProjects }`
+      'refreshSeq', 'repoRef', 'ownerSeq', 'probeRows', 'setScanning', 'lastRead', 'firstStatus',
+      'selectionSeq', 'diffSeq', 'setDiff', 'setDiscardRequest', 'setMessage',
+      `${selectSrc}\n${refreshSrc}\n${scanSrc}\n${projectsSrc}\nreturn { refresh, scan, loadProjects }`
     )(
       api, encodeURIComponent, { scanDepth: 6 },
       (value, min, max, fallback) => {
@@ -2502,7 +2513,8 @@ async function gitopsScanOwnershipChecks() {
       { set() {} },
       setter('busy'), refs.projectsSeq, setter('projects'), setter('projectOwner'),
       (fn) => fn, { warn() {} },
-      refs.refreshSeq, refs.repoRef, refs.ownerSeq, () => {}
+      refs.refreshSeq, refs.repoRef, refs.ownerSeq, () => {}, (on) => { S.busy = on ? 'scan' : '' },
+      { current: 0 }, { current: true }, { current: 0 }, { current: 0 }, setter('diff'), setter('discard'), setter('message')
     )
 
     return { S, logs, refs, ...apiObj }
@@ -9302,7 +9314,7 @@ function tabsChecks() {
         observer.options?.subtree === true &&
         observer.options?.childList === true &&
         JSON.stringify(observer.options?.attributeFilter) ===
-          JSON.stringify(['data-active', 'data-state', 'role', 'class', 'aria-hidden'])
+          JSON.stringify(['data-active', 'data-state', 'role', 'class', 'aria-hidden', 'aria-selected'])
     )
 
     check(
@@ -11523,7 +11535,9 @@ function pluginImporterChecks() {
 
   const t = key => key
   const jsx = (type, props, key) => ({ type, props, key })
-  const { pythonRows } = new Function('t', 'jsx', `${rowsBlock}\nreturn { pythonRows }`)(t, jsx)
+  const { pythonRows, importSummary } = new Function(
+    't', 'jsx', 'ERROR_STYLE', `${rowsBlock}\nreturn { pythonRows, importSummary }`
+  )(t, jsx, {})
 
   const perProfile = pythonRows(t, {
     copied: true,
@@ -11561,6 +11575,25 @@ function pluginImporterChecks() {
     emptyProfiles.length === 1 && emptyProfiles[0].key === 'python',
     JSON.stringify(emptyProfiles)
   )
+  const partial = { profiles: [
+    { name: 'a', target: '/a/x', error: 'denied', copied: false },
+    { name: 'b', target: '/b/x', copied: false }
+  ] }
+  const partialRows = pythonRows(t, partial)
+  check('failed profile copies are distinguished from unchanged targets',
+    partialRows[0].props.children.includes('result.copyFailed') &&
+      partialRows[1].props.children.includes('result.current'))
+  const summary = importSummary({
+    items: [
+      { name: 'x', desktopError: 'copy failed', python: partial },
+      { name: 'y', python: { profiles: [partial.profiles[0]] } },
+      { name: 'z', desktop: { copied: true } }
+    ],
+    errors: [{ dir: 'invalid' }],
+    enable: { failed: [{ name: 'x', profile: 'b', error: 'refused' }] }
+  })
+  check('partial copies warn alongside activation and manifest errors without counting fully failed imports',
+    summary.count === 2 && summary.failures === 5, JSON.stringify(summary))
 
   const toggleBlock = extract(source, ['const toggleProfile = name =>', 'const pick = async'])
   check('toggleProfile extracted from the shipped source', Boolean(toggleBlock))
@@ -11600,10 +11633,10 @@ function pluginImporterChecks() {
     stripped.includes('onCheckedChange: () => toggleProfile(p.name)')
   )
   check(
-    'import waits for the profile list to settle before posting',
+    'import waits for both the directory picker and profile list before posting',
     stripped.includes('const profilesPending = !profilesLoaded && !profilesError') &&
-      /if \(busy \|\| profilesPending\) \{\s*return\s*\}/.test(stripped) &&
-      stripped.includes('disabled: busy || !dir.trim() || profilesPending')
+      /if \(busy \|\| picking \|\| profilesPending\) \{\s*return\s*\}/.test(stripped) &&
+      stripped.includes('disabled: busy || picking || !dir.trim() || profilesPending')
   )
 
   const messages = MESSAGESBlock(source)
@@ -11674,6 +11707,15 @@ function pluginImporterChecks() {
       }
     })
     const pendingText = treeText(pendingTree)
+    const failedText = treeText(ResultView({
+      result: {
+        directory: '/in',
+        items: [{ name: 'x', python: partial }],
+        enable: { failed: [{ profile: 'b', name: 'x', error: 'refused' }] }
+      }
+    }))
+    check('partial failures are visible in the summary and identify the affected profile',
+      failedText.includes('status.doneWithErrors') && failedText.includes('b · x (refused)'), failedText)
     check(
       'pendingReload names the profiles that still need a gateway restart',
       pendingText.includes('result.gatewayNotReloaded (ops)'),
@@ -11815,7 +11857,8 @@ async function gitopsFixRegressionChecks() {
 
   // D6：filterActive 用 trim 后的过滤值。
   check('filterActive is derived from the trimmed filter values',
-    source.includes('filterActive: Boolean(debTerm.trim() || debSuffix.trim())') &&
+    source.includes('const filterActive = Boolean(term || suffix)') &&
+      source.includes('const term = debTerm.trim()') && source.includes('const suffix = debSuffix.trim()') &&
       source.includes('onOpen: openInEditor,\n              onOpenWith: openWithDefault\n            }, repo)'))
 
   // C3：ShipSplit 菜单项与 onSelect 都看外层 disabled；run() 自己复核门闩。
@@ -11830,54 +11873,40 @@ async function gitopsFixRegressionChecks() {
       source.includes(`      blockedRef.current = false
       setBusy('')
     }
-  }, [repo, t, toast, recordLog])`))
+  }, [repo, t, toast, recordLog, refresh])`))
 
   // R3/D7：仓库行在 busy / 操作未完成期间禁用。
   check('repo rows are disabled while busy or an operation is pending',
     source.includes('disabled: Boolean(busy) || Boolean(pending),\n                onClick: () => {\n                  if (busy || pending) return'))
 
-  // E4：面板自己的刷新窗口内整帧跳过（不再二次 invalidate），且 loadFiles 有所有权与去重。
-  {
-    const at = source.indexOf('  useEffect(() => {\n    if (!change.seq || !repo) return')
-    const end = at < 0 ? -1 : source.indexOf('\n  }, [change.seq', at)
-    const block = at < 0 || end < 0 ? '' : source.slice(at, end)
-    const windowAt = block.indexOf('if (Date.now() - refreshedAt.current < SELF_REFRESH_MS) return')
-    const invalidAt = block.indexOf('invalidateFiles(repo)')
-    check('the change effect skips before invalidating inside the pane self-refresh window',
-      windowAt > 0 && invalidAt > windowAt)
-    check('a hidden pane skips the change-effect git refresh',
-      block.includes('if (!paneVisible)') && block.includes('invalidateFiles(change.repo || repo)'))
-  }
+  check('events invalidate before publishing the change, not after search starts its read',
+    source.includes('invalidateFiles(payload.repo)\n        const prev = $gitChange.get()') &&
+    source.includes('if (change.seq === seenChange.current) return') &&
+    source.includes('if (!repo || !paneVisible) return'))
   check('loadFiles drops superseded answers and shares an in-flight listing per key',
     source.includes('if (mine !== filesSeq.current) return') &&
-      source.includes('pending.epoch !== epoch') &&
+      source.includes('const pending = filePending.get(key)') &&
       source.includes('if (mine === filesSeq.current) setFileBusy(false)'))
 
   // R2：切仓库清列表；搜索面板按 repo 重挂载。
   check('a repo switch clears the file list and bumps the listing token',
     source.includes('useEffect(() => {\n    filesSeq.current += 1\n    setFileBusy(false)\n    setFileList([])\n  }, [repo])'))
 
-  // R1：refresh 所有权同时看 token 与当前仓库；被取代返回 undefined，失败返回 null。
-  check('refresh ownership checks both the token and the repo the pane is on',
-    source.includes('(token === null ? mine === refreshSeq.current : mine === scanSeq.current)') &&
-      source.includes('&& normPath(target) === normPath(repoRef.current)'))
-  check('a superseded refresh answers undefined while a failed read stays null',
-    (source.match(/if \(!owns\(\)\) return undefined/g) || []).length === 3 &&
-      /catch \(err\) \{\n\s+if \(!owns\(\)\) return undefined[\s\S]{0,200}?return null\n\s+\}\n  \}, \[\]\)/.test(source))
+  check('the selected repo, scan and status request must all still own the read',
+    source.includes('normPath(target) === normPath(repoRef.current)') &&
+    source.includes('(token === null || token === scanSeq.current)') &&
+    source.includes('mine === refreshSeq.current && current()'))
   check('the poll tick skips backoff for a superseded answer',
     source.includes('if (st === undefined) {\n        if (!cancelled) schedule(tick, delay)\n        return\n      }'))
-  check('the self-refresh window is not stamped by refresh()/polls, only by run() and branch switches',
-    !/const owns = [\s\S]{0,200}if \(!owns\(\)\) return undefined\n    refreshedAt\.current = Date\.now\(\)/.test(source) &&
-      (source.match(/onSwitched: \(\) => \{[\s\S]{0,220}refreshedAt\.current = Date\.now\(\)/g) || []).length === 2)
-  check('a superseded or post-invalidation listing does not write the cache',
-    source.includes('if (mine !== filesSeq.current) return\n      // A listing that started before an invalidation') &&
-      source.includes('if (epoch === fileEpoch) cacheFiles(key, paths)'))
+  check('a superseded listing cannot write either the cache or the pane',
+    source.includes('if (filePending.get(key) !== request) return null') &&
+    source.includes('if (mine === filesSeq.current && paths) setFileList(paths)'))
   check('a repo switch clears fileBusy and a cache hit settles it',
     source.includes('filesSeq.current += 1\n    setFileBusy(false)\n    setFileList([])') &&
       source.includes('{ setFileList(cached.files); setFileBusy(false); return }'))
-  check('clearing the diff on a repo/workspace switch bumps diffSeq',
-    source.includes('diffSeq.current += 1\n      setDiff(null)') &&
-      source.includes('diffSeq.current += 1\n                  setDiff(null)'))
+  check('repo and workspace switches share the dialog teardown',
+    source.includes("selectRepo('')") && source.includes('selectRepo(r.path)') &&
+    source.includes('diffSeq.current += 1\n    setDiff(null)\n    setDiscardRequest(null)'))
 
   // L10：scan 无仓库可显示或整体失败时清掉旧状态并带出错误。
   check('scan clears the previous status and reports the failure',
@@ -11890,7 +11919,7 @@ async function gitopsFixRegressionChecks() {
   // 清闩会让第二次 run 直接返回 null，父仓库不 push 还弹假警告。同时 pending 时闩必须保持。
   {
     const start = '  const run = useCallback(async (kind, path, body, describe, notify = false, poke = true) => {'
-    const endMark = '\n  }, [repo, t, toast, recordLog])\n'
+    const endMark = '\n  }, [repo, t, toast, recordLog, refresh])\n'
     const at = source.indexOf(start)
     const end = at < 0 ? -1 : source.indexOf(endMark, at)
     const runDecl = at < 0 || end < 0 ? null : source.slice(at, end + endMark.length)
@@ -11901,7 +11930,7 @@ async function gitopsFixRegressionChecks() {
         const mkRun = new Function(
           'repo', 'blockedRef', 'pendingRef', 'setBusy', 'refreshedAt', 'api', 'recordLog',
           'GIT_EVENTS', 'invalidateFiles', '$gitChange', 'pokeCodingBar', 'toast', 't', 'console',
-          'useCallback',
+          'useCallback', 'repoRef', 'refresh',
           `${runDecl}\n; return run`
         )
         const make = () => {
@@ -11913,7 +11942,7 @@ async function gitopsFixRegressionChecks() {
             async (path) => { st.calls.push(path); if (st.hook) st.hook(); return { ok: true } },
             () => {}, ['commit', 'push'], () => {},
             { get: () => ({ seq: 0 }), set() {} }, () => {}, () => {}, (key) => key,
-            { warn() {} }, (fn) => fn
+            { warn() {} }, (fn) => fn, { current: 'C:/w/repo' }, () => {}
           )
           return { st, blockedRef, pendingRef, run }
         }
@@ -11998,10 +12027,10 @@ async function gitopsFixRegressionChecks() {
       source.includes('return start === oldStart && end === oldEnd ? v : { ...v, top }') &&
       source.includes('raf.current = requestAnimationFrame(() => {'))
   check('the visible-file filter reuses a pre-lowered listing',
-    source.includes('const lowerFiles = useMemo(() => fileList.map((p) => p.toLowerCase()), [fileList])') &&
+    source.includes('filterActive ? onDisk.map((p) => p.toLowerCase()) : null') &&
       source.includes('if (term && !lowerFiles[i].includes(term)) return false'))
-  check('sorted tree children are cached on the node',
-    source.includes('const sortedKids = (node) => (node._kids || (node._kids = [...node.children.values()].sort'))
+  check('the sorted children cache belongs to the expanded directory',
+    source.includes('if (dir.children) return dir.children') && source.includes('dir.children = rows.sort('))
 }
 
 // ── run ──────────────────────────────────────────────────────────────────────
@@ -12017,31 +12046,14 @@ for (const id of targets) {
 
 if (targets.includes('veneer')) {
   bubbleProcessChecks()
-}
-
-if (targets.includes('veneer')) {
   bubbleLayoutChecks()
-}
-
-if (targets.includes('veneer')) {
   sidebarToolkitChecks()
-}
-
-if (targets.includes('veneer')) {
   chatSwitchFadeChecks()
-}
-
-if (targets.includes('veneer')) {
   veneerChecks()
-}
-
-if (targets.includes('veneer')) {
   await quickCommandsChecks()
-}
-
-if (targets.includes('veneer')) {
   tabsChecks()
   newchatChecks()
+  await import('./test-veneer-runtime.mjs')
 }
 
 if (targets.includes('plugin-importer')) {
@@ -12063,6 +12075,34 @@ if (targets.includes('git-ops')) {
   await gitopsPaneLoopChecks()
   await gitopsScanOwnershipChecks()
   await gitopsFixRegressionChecks()
+  await import('./test-git-pane.mjs')
+}
+
+function runSuite(command, args, suite) {
+  console.log(`\n[test] ${suite}`)
+  try {
+    execFileSync(command, args, { cwd: REPO, stdio: 'inherit', windowsHide: true })
+  } catch (error) {
+    fail(`${suite} — ${error.message}`)
+  }
+}
+
+if (!only.length) {
+  runSuite(process.execPath, ['tools/test-sync-desktop.mjs'], 'desktop sync in temporary homes')
+}
+
+if (process.argv.includes('--python')) {
+  const suites = {
+    'git-ops': ['test_gitops.py', 'test_api.py'],
+    'plugin-importer': ['test_importer.py']
+  }
+  for (const [id, files] of Object.entries(suites)) {
+    if (!targets.includes(id)) continue
+    for (const file of files) {
+      const script = path.join(id, 'tests', file)
+      runSuite(process.env.PYTHON || 'python', ['-X', 'utf8', script], script)
+    }
+  }
 }
 
 console.log(`\n${failures === 0 ? 'ALL PASS' : `${failures} FAILURE(S)`}`)

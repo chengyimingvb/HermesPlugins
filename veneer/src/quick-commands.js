@@ -681,7 +681,7 @@ function parseSkillCatalog(payload) {
 /** Best-effort: one fetch in flight at a time, an answer trusted for
  *  SKILLS_TTL_MS. A failed request keeps the previous list (or `loaded: false`). */
 function refreshSkills(force) {
-  if (!host || typeof host.request !== 'function' || skillsInFlight) {
+  if (moduleDisposed || !host || typeof host.request !== 'function' || skillsInFlight) {
     return
   }
 
@@ -689,18 +689,30 @@ function refreshSkills(force) {
     return
   }
 
-  skillsInFlight = Promise.resolve()
-    .then(() => host.request('commands.catalog', {}))
+  const pending = Promise.resolve()
+    .then(() => skillsInFlight === pending ? host.request('commands.catalog', {}) : null)
     .then(payload => {
+      // An old request can finish after the module was disabled and restarted.
+      // A missing catalog is also different from a valid, empty catalog.
+      if (skillsInFlight !== pending || (!payload?.skills && !Array.isArray(payload?.pairs))) {
+        return
+      }
+
       $skills.set({ loaded: true, items: parseSkillCatalog(payload) })
       skillsFetchedAt = Date.now()
     })
     .catch(error => {
-      console.warn('[veneer] commands skill catalog', error instanceof Error ? error.message : error)
+      if (skillsInFlight === pending) {
+        console.warn('[veneer] commands skill catalog', error instanceof Error ? error.message : error)
+      }
     })
     .then(() => {
-      skillsInFlight = null
+      if (skillsInFlight === pending) {
+        skillsInFlight = null
+      }
     })
+
+  skillsInFlight = pending
 }
 
 /** Whether a bound skill may be hoisted: always before the first catalog answer,
@@ -736,11 +748,18 @@ function expandTokens(text) {
   }
 
   const byLabel = new Map(commands.map(command => [command.label, command]))
-  const code = [...text.matchAll(CODE_REGION_RE)].map(match => [match.index, match.index + match[0].length])
+  // Both iterators advance in source order. Each literal span is visited at
+  // most once, even in a long paste containing many examples and commands.
+  const code = text.matchAll(CODE_REGION_RE)
+  let region = code.next().value
   const skills = []
 
   const expanded = text.replace(TOOL_REF_RE, (token, raw, offset) => {
-    if (code.some(([start, end]) => offset >= start && offset < end)) {
+    while (region && region.index + region[0].length <= offset) {
+      region = code.next().value
+    }
+
+    if (region && offset >= region.index) {
       return token
     }
 
@@ -798,9 +817,12 @@ const ICON =
   '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" aria-hidden="true"><path d="M9.2 1.6 3.6 9h3.6l-.9 5.4L12 7H8.4l.8-5.4Z"/></svg>'
 
 let observer = null
-let scanQueued = false
+let scanQueued = null
 let moduleDisposed = false
 let ctxRef = null
+// Invalidate a previous registration's pending draft reads even if the next
+// registration receives the very same host context.
+let draftWrites = new Map()
 /** The one open panel: { panel, dock, button, target } or null. */
 let activePanel = null
 
@@ -820,25 +842,15 @@ function focusedSession() {
 }
 
 function clearButtonActive() {
-  if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') {
-    return
-  }
+  const button = activePanel?.button
 
-  try {
-    for (const button of document.querySelectorAll(`[${BUTTON_ATTR}][data-open]`)) {
-      if (button && typeof button.removeAttribute === 'function') {
-        button.removeAttribute('data-open')
-        button.removeAttribute('aria-expanded')
-      }
-    }
-  } catch {
-    // best-effort
+  if (button && typeof button.removeAttribute === 'function') {
+    button.removeAttribute('data-open')
+    button.removeAttribute('aria-expanded')
   }
 }
 
 function openButton(button) {
-  clearButtonActive()
-
   if (button && typeof button.setAttribute === 'function') {
     button.setAttribute('data-open', '')
     button.setAttribute('aria-expanded', 'true')
@@ -901,6 +913,10 @@ function draftWithToken(current, token) {
 }
 
 function pickCommand(command, fallbackTarget) {
+  if (moduleDisposed) {
+    return
+  }
+
   const live = livePanel()
   const target = focusedSession() || (live && live.target) || fallbackTarget || 'new'
 
@@ -920,9 +936,14 @@ function pickCommand(command, fallbackTarget) {
     return
   }
 
-  let applied = false
+  // Serialize read/modify/write on one draft. Other chats need not wait for
+  // a slow getDraft or setDraft, and a failed insert cannot poison the queue.
+  const queue = draftWrites
+  const append = async () => {
+    if (queue !== draftWrites) {
+      return
+    }
 
-  try {
     // Read the live draft, then write it back with the chip token as its last
     // paragraph (block mode appends after a blank line, like the SDK's own
     // insertText). `insertText` trims its input, so it cannot carry the
@@ -930,27 +951,36 @@ function pickCommand(command, fallbackTarget) {
     // the chip without a separator would fuse into another label.
     // A second read right before the write picks up keystrokes that landed
     // while the first getDraft was in flight.
-    applied = Promise.resolve(composer.getDraft(target)).then(first =>
-      Promise.resolve(composer.getDraft(target)).then(second => {
-        const latest = typeof second === 'string' ? second : first
+    const first = await composer.getDraft(target)
+    if (queue !== draftWrites) {
+      return
+    }
 
-        return composer.setDraft(target, draftWithToken(latest, token))
-      })
-    )
-  } catch {
-    notifyInsertError()
+    const second = await composer.getDraft(target)
+    if (queue !== draftWrites) {
+      return
+    }
 
-    return
+    const latest = typeof second === 'string' ? second : first
+    const ok = await composer.setDraft(target, draftWithToken(latest, token))
+
+    if (!ok && queue === draftWrites) {
+      notifyInsertError()
+    }
   }
 
-  Promise.resolve(applied).then(
-    ok => {
-      if (!ok) {
+  const pending = (queue.get(target) || Promise.resolve()).then(append)
+    .catch(() => {
+      if (queue === draftWrites) {
         notifyInsertError()
       }
-    },
-    notifyInsertError
-  )
+    })
+    .finally(() => {
+      if (queue.get(target) === pending) {
+        queue.delete(target)
+      }
+    })
+  queue.set(target, pending)
 }
 
 /** Panel order: grouped by palette colour (the mode order of CHIP_COLOR_KEYS,
@@ -1101,19 +1131,21 @@ function closePanel() {
     activePanel.panel.remove()
   }
 
-  activePanel = null
   clearButtonActive()
+  activePanel = null
 }
 
-/** Panel alive = still attached to its strip (its dock unmounting takes it out). */
+/** A detached dock still owns the panel's parentNode. Release the document
+ *  listeners and DOM references even when the entire dock went away at once. */
 function livePanel() {
-  if (activePanel && activePanel.panel && activePanel.panel.parentNode) {
-    return activePanel
-  }
-
   if (activePanel) {
-    activePanel = null
-    clearButtonActive()
+    const { panel, button } = activePanel
+
+    if (panel.parentNode && panel.isConnected !== false && button.isConnected !== false) {
+      return activePanel
+    }
+
+    closePanel()
   }
 
   return null
@@ -1223,9 +1255,10 @@ function scanComposers() {
 
     if (existing) {
       // The label is copied at creation; keep it following a locale switch.
-      if (typeof existing.setAttribute === 'function') {
-        existing.setAttribute('aria-label', translate('menuLabel'))
-        existing.setAttribute('title', translate('menuLabel'))
+      const label = translate('menuLabel')
+      if (existing.getAttribute?.('aria-label') !== label) {
+        existing.setAttribute('aria-label', label)
+        existing.setAttribute('title', label)
       }
 
       continue
@@ -1255,84 +1288,35 @@ function queueScan() {
     return
   }
 
-  scanQueued = true
-
-  Promise.resolve().then(() => {
-    scanQueued = false
-    scanComposers()
+  const pending = Promise.resolve().then(() => {
+    if (scanQueued === pending) {
+      scanQueued = null
+      scanComposers()
+    }
   })
+  scanQueued = pending
 }
 
-function nodeTouchesComposer(node) {
+function bringsLeadingActions(node) {
   if (!node || node.nodeType !== 1) {
     return false
   }
 
-  if (typeof node.matches === 'function') {
-    try {
-      if (node.matches(LEADING_SLOT) || node.matches(DOCK_SLOT) || node.matches(ABOVE_STRIP)) {
-        return true
-      }
-    } catch {
-      // fall through to subtree search
-    }
-  }
-
-  if (typeof node.querySelector === 'function') {
-    try {
-      return Boolean(node.querySelector(`${LEADING_SLOT}, ${DOCK_SLOT}, ${ABOVE_STRIP}`))
-    } catch {
-      return false
-    }
-  }
-
-  return false
+  return node.matches?.(LEADING_SLOT) ||
+    (node.childElementCount !== 0 && Boolean(node.querySelector?.(LEADING_SLOT)))
 }
 
 function batchTouchesComposer(records) {
-  if (!records || typeof records.length !== 'number') {
-    return true
-  }
-
   for (const record of records) {
-    const target = record && record.target
+    // Only the action lane owns a bolt button. Ordinary typing in the dock
+    // and changes to the panel above it do not require a document-wide scan.
+    if (record.target?.closest?.(LEADING_SLOT)) {
+      return true
+    }
 
-    if (target && typeof target.closest === 'function') {
-      try {
-        if (target.closest(`${DOCK_SLOT}, ${LEADING_SLOT}, [${BUTTON_ATTR}], [${PANEL_ATTR}]`)) {
-          return true
-        }
-      } catch {
+    for (const node of record.addedNodes || []) {
+      if (bringsLeadingActions(node)) {
         return true
-      }
-    }
-
-    const added = record && record.addedNodes
-    const removed = record && record.removedNodes
-
-    if (added) {
-      for (const node of added) {
-        if (nodeTouchesComposer(node)) {
-          return true
-        }
-      }
-    }
-
-    if (removed) {
-      for (const node of removed) {
-        if (nodeTouchesComposer(node)) {
-          return true
-        }
-
-        if (node && node.nodeType === 1 && typeof node.matches === 'function') {
-          try {
-            if (node.matches(`[${BUTTON_ATTR}], [${PANEL_ATTR}]`)) {
-              return true
-            }
-          } catch {
-            return true
-          }
-        }
       }
     }
   }
@@ -1346,11 +1330,15 @@ function startObserver() {
   }
 
   const onMutations = records => {
-    if (!batchTouchesComposer(records)) {
-      return
+    // Detached subtrees can be entire transcripts. A connection check on the
+    // active panel is enough, without searching the removed nodes.
+    if (activePanel) {
+      livePanel()
     }
 
-    queueScan()
+    if (batchTouchesComposer(records)) {
+      queueScan()
+    }
   }
 
   try {
@@ -1667,7 +1655,7 @@ export default {
     }
 
     // An open panel re-renders in place when the command list is saved.
-    const offPrefs = $prefs.subscribe(() => {
+    const redrawPanel = () => {
       const live = livePanel()
 
       if (!live) {
@@ -1678,6 +1666,11 @@ export default {
 
       closePanel()
       openPanelFor(button, dock)
+    }
+    const offPrefs = $prefs.subscribe(redrawPanel)
+    const offLocale = ctx.i18n?.onLocaleChange?.(() => {
+      scanComposers()
+      redrawPanel()
     })
 
     // Cover every composer already on screen, then watch for new ones (a chat
@@ -1718,6 +1711,10 @@ export default {
     if (typeof ctx.onDispose === 'function') {
       ctx.onDispose(() => {
         moduleDisposed = true
+        draftWrites = new Map()
+        scanQueued = null
+        skillsInFlight = null
+        skillsFetchedAt = 0
 
         if (i18nOwner === ctx) {
           i18nOwner = null
@@ -1736,6 +1733,10 @@ export default {
 
         if (typeof offPrefs === 'function') {
           offPrefs()
+        }
+
+        if (typeof offLocale === 'function') {
+          offLocale()
         }
 
         if (typeof offMiddleware === 'function') {

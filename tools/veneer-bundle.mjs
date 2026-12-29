@@ -2,13 +2,14 @@
  * Build the single-file veneer desktop bundle from veneer/src/*.js.
  *
  * The loader evaluates a desktop plugin as ONE blob module and refuses
- * relative imports (only @hermes/plugin-sdk and react* resolve), so the six
+ * relative imports (only @hermes/plugin-sdk and react* resolve), so the seven
  * module sources are wrapped into factory functions here and concatenated with
  * the veneer shell. Each factory keeps its own lexical scope: names like ID,
  * STYLE_ID, MESSAGES and the pref helpers stay private to one module.
  *
  * Deterministic: the same sources always produce the same bytes (LF only).
  */
+import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -34,13 +35,10 @@ const IMPORT_RE = /^import\s+[\s\S]*?from\s+'[^']+'\r?\n/gm
 function splitImports(source) {
   const imports = []
 
-  source.replace(IMPORT_RE, statement => {
+  const body = source.replace(IMPORT_RE, statement => {
     imports.push(statement)
     return ''
-  })
-
-  // Only strip imports at the very top (comments before them stay in the body).
-  const body = source.replace(IMPORT_RE, '').replace(/^\s+/, '')
+  }).trimStart()
 
   return { imports, body }
 }
@@ -99,6 +97,16 @@ function wrapModule(file, factoryName) {
   return {
     imports,
     code: `// ── module: ${file.replace(/\.js$/, '')} (factory scope) ───────────────\nfunction ${factoryName}() {\n${wrapped.trimEnd()}\n}\n`
+  }
+}
+
+/** Concatenation does not parse JS. Check the final ESM before writing either copy. */
+export function checkVeneer(output) {
+  const result = spawnSync(process.execPath, ['--input-type=module', '--check'], {
+    input: output, encoding: 'utf8', windowsHide: true
+  })
+  if (result.error || result.status !== 0) {
+    throw result.error || new Error(`veneer syntax check failed: ${result.stderr}`)
   }
 }
 
