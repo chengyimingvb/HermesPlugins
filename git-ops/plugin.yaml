@@ -1,9 +1,8 @@
 name: git-ops
 version: "0.33.3"
 description: >-
-  Git pane and ten agent tools for multi-repo discovery, status, diff, log, commit messages, scoped commits, push verification, pull, conflict recovery and discard.
-  Switch branches and remotes, search files and open them with configured editors.
-  Discard restores tracked paths, deletes selected new files and skips untracked nested repositories.
+  Git pane and ten agent tools: repo discovery, status, diff, log, commit, push, pull, discard,
+  conflict recovery, branch and remote switching, file search and editor open.
 author: as850
 kind: standalone
 platforms:
