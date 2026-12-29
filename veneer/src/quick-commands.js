@@ -42,8 +42,8 @@
  *
  * A command can also be bound to a slash action (the `skill` field: a skill as
  * `commands.catalog`'s `skills` lists them, or a built-in free-text command:
- * `/plan` `/init` `/learn` `/moa` `/blueprint` plus `/btw` `/bg` `/refine`;
- * the settings page's 关联技能 select picks it). The backend only treats a slash as a skill
+ * `/plan` `/init` `/learn` `/moa` `/blueprint` plus `/btw` `/bg` `/refine`
+ * and `/review`; the settings page's 关联技能 select picks it). The backend only treats a slash as a skill
  * or prompt-command invocation when it opens the message (`/name <instruction>`),
  * so the same expansion hoists the bound command(s) to the very front of the
  * text — `/a /b <rest>` for several, capped at the backend's stacked-skill
@@ -298,6 +298,7 @@ const DEFAULT_COMMANDS = [
   { label: '旁问', prompt: '', color: 'ask', skill: 'btw' },
   { label: '计划', prompt: '', color: 'plan', skill: 'plan' },
   { label: '评审', prompt: '', color: 'plan', skill: 'requesting-code-review' },
+  { label: '审查', prompt: '', color: 'plan', skill: 'review' },
   { label: '精简', prompt: '', color: 'spec', skill: 'simplify-code' },
   { label: '复盘', prompt: '', color: 'spec', skill: 'refine' },
   { label: '盘点', prompt: '', color: 'spec', skill: 'codebase-inspection' },
@@ -624,9 +625,9 @@ function refLabel(raw) {
  *  command can bind them and the middleware can hoist `/name <prompt>`: the
  *  gateway's `_PROMPT_COMMANDS` (plan / init / learn / moa / blueprint) plus
  *  the free-text commands the desktop or gateway run on their arguments
- *  (btw / bg / refine). Offered only when the catalog lists them. Not skills:
+ *  (btw / bg / refine / review). Offered only when the catalog lists them. Not skills:
  *  no SKILL.md, no skill name on the wire. */
-const BINDABLE_SLASH_COMMANDS = ['bg', 'blueprint', 'btw', 'init', 'learn', 'moa', 'plan', 'refine']
+const BINDABLE_SLASH_COMMANDS = ['bg', 'blueprint', 'btw', 'init', 'learn', 'moa', 'plan', 'refine', 'review']
 
 /** `{ loaded, items: [{ slug, description, kind }] }` — `kind` is `'skill'` or
  *  `'command'` (a built-in prompt command). `loaded` gates the expansion

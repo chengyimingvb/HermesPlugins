@@ -49,7 +49,7 @@ description: >-
   (DOM seam; no render slot exists outside the card; chips wrap into 2, 3… rows
   when a row fills up, the dock row growing with them, and a close button at the right,
   rising in over 140 ms and off under prefers-reduced-motion; default 执行,
-  修复, 旁问, 计划, 评审, 精简, 复盘, 盘点 plus 继续, 问答, 修改, 初始化, 后台,
+  修复, 旁问, 计划, 评审, 审查, 精简, 复盘, 盘点 plus 继续, 问答, 修改, 初始化, 后台,
   提交并推送)
   and appends the picked command's chip token (its own label, quoted when it
   holds whitespace, plus a trailing space) as a new paragraph of the composer
@@ -67,7 +67,7 @@ description: >-
   old hue names map onto it), a command can also be bound to a slash action — a
   skill or a built-in free-text command (commands.catalog's skill list plus the
   gateway's _PROMPT_COMMANDS /plan /init /learn /moa /blueprint and the
-  free-text /btw /bg /refine, each only when the catalog lists it; picked in
+  free-text /btw /bg /refine /review, each only when the catalog lists it; picked in
   the settings row, stored as the slug without its /; a prompt may be empty
   when a binding is set — a bare /name invocation, and every skill-bound
   DEFAULT ships with an empty prompt, editable in settings): the send-time middleware hoists /name (stacked /a /b, at most 5)

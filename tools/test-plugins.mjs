@@ -7556,7 +7556,7 @@ function veneerChecks() {
       'chat-switch fade 220 ms, offset 0, ease-out',
       'commands injects a bolt button right of the composer +',
       'opens a same-width command panel above the input',
-      'default 执行, 修复, 旁问, 计划, 评审, 精简, 复盘, 盘点 plus 继续, 问答, 修改, 初始化, 后台, 提交并推送'
+      'default 执行, 修复, 旁问, 计划, 评审, 审查, 精简, 复盘, 盘点 plus 继续, 问答, 修改, 初始化, 后台, 提交并推送'
     ]
     const text = desc.join(' ').replace(/\s+/g, ' ')
     const missingDefaults = expectedPhrases.filter(phrase => !text.includes(phrase))
@@ -7958,8 +7958,8 @@ async function quickCommandsChecks() {
 
   check('module id + pref key are the stable names', api.ID === 'quick-commands' && api.PREF_KEY === 'prefs')
   check(
-    'default commands are the trimmed 14, each with a palette colour and no category field',
-    api.PREF_DEFAULTS.commands.length === 14 &&
+    'default commands are the trimmed 15, each with a palette colour and no category field',
+    api.PREF_DEFAULTS.commands.length === 15 &&
       ['执行', '修复'].every(label =>
         api.PREF_DEFAULTS.commands.some(command => command.label === label)
       ) &&
@@ -7993,8 +7993,8 @@ async function quickCommandsChecks() {
           command.prompt === '提交并推送当前对话修改/增加/删除的文件。' &&
           !command.skill
       ) &&
-      api.PREF_DEFAULTS.commands.filter(command => command.skill).length === 9 &&
-      ['修复|systematic-debugging', '旁问|btw', '计划|plan', '评审|requesting-code-review', '精简|simplify-code', '复盘|refine', '盘点|codebase-inspection', '初始化|init', '后台|bg'].every(pair => {
+      api.PREF_DEFAULTS.commands.filter(command => command.skill).length === 10 &&
+      ['修复|systematic-debugging', '旁问|btw', '计划|plan', '评审|requesting-code-review', '审查|review', '精简|simplify-code', '复盘|refine', '盘点|codebase-inspection', '初始化|init', '后台|bg'].every(pair => {
         const [label, skill] = pair.split('|')
 
         return api.PREF_DEFAULTS.commands.some(
@@ -8726,7 +8726,11 @@ async function quickCommandsChecks() {
         !items.some(item => item.slug === 'init') &&
         api.parseSkillCatalog(null).length === 0 &&
         api.parseSkillCatalog({ skills: { '/x': {} } })[0].description === '' &&
-        api.parseSkillCatalog({ pairs: [['/new', 'Start a new session']] }).length === 0
+        api.parseSkillCatalog({ pairs: [['/new', 'Start a new session']] }).length === 0 &&
+        // The desktop's built-in /review is free-text (args_hint "[review instructions]"),
+        // so a catalog listing it makes it bindable.
+        api.parseSkillCatalog({ pairs: [['/review', 'Review the work just discussed']] })
+          .map(item => `${item.slug}:${item.kind}`).join(',') === 'review:command'
       )
     })()
   )
