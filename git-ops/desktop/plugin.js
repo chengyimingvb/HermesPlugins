@@ -505,6 +505,19 @@ const MESSAGES = {
       reset: '恢复默认',
       save: '保存'
     },
+    // TortoiseGit 仓库级界面命令：工具栏「日志」按钮与 TortoiseGit 下拉菜单共用。
+    tgit: {
+      log: '日志',
+      logTip: '用 TortoiseGit 显示日志',
+      menu: 'TortoiseGit',
+      repostatus: '版本库状态…',
+      revisiongraph: '修订图…',
+      fetch: '抓取…',
+      pull: '拉取…',
+      rebase: '变基…',
+      stashsave: '暂存改动…',
+      settings: '设置…'
+    },
     diff: { truncated: 'diff 已截断', loading: '加载中…', failed: (m) => `无法读取 diff: ${m}` },
     discard: {
       title: '放弃修改？',
@@ -547,7 +560,8 @@ const MESSAGES = {
       opContinued: (what) => `${what}已收尾`,
       opAborted: (what) => `已中止${what}`,
       opSkipped: (what) => `${what}已跳过当前提交`,
-      prefsSaved: '设置已保存'
+      prefsSaved: '设置已保存',
+      tgitFailed: (m) => `TortoiseGit 打开失败: ${m}`,
     },
     // 操作日志：后端回报的 git 调用轨迹。结果说明发生了什么，日志说明到底跑了什么。
     log: {
@@ -692,6 +706,18 @@ const MESSAGES = {
       reset: 'Defaults',
       save: 'Save'
     },
+    tgit: {
+      log: 'Log',
+      logTip: 'Show log in TortoiseGit',
+      menu: 'TortoiseGit',
+      repostatus: 'Check for modifications…',
+      revisiongraph: 'Revision graph…',
+      fetch: 'Fetch…',
+      pull: 'Pull…',
+      rebase: 'Rebase…',
+      stashsave: 'Stash changes…',
+      settings: 'Settings…'
+    },
     diff: { truncated: 'diff truncated', loading: 'Loading…', failed: (m) => `Cannot read the diff: ${m}` },
     discard: {
       title: 'Discard changes?',
@@ -732,7 +758,8 @@ const MESSAGES = {
       opContinued: (what) => `${what} finished`,
       opAborted: (what) => `${what} aborted`,
       opSkipped: (what) => `${what} skipped this commit`,
-      prefsSaved: 'Settings saved'
+      prefsSaved: 'Settings saved',
+      tgitFailed: (m) => `TortoiseGit failed: ${m}`,
     },
     // Operation log: the git trace the backend reports — what a verdict cannot say.
     log: {
@@ -1087,6 +1114,8 @@ function Row({ children, style }) {
 // with the rest of the toolbar instead of reading as a fused appendage (user: 「间距和其他的
 // 按钮对齐」). Keep the zone at `w-5` so the caret stays a small icon button, not an extra tab.
 const SHIP_ACTIONS = ['commit', 'commitPush', 'push']
+// TortoiseGit 下拉菜单的仓库级命令：名字对应后端 TGIT_COMMANDS 白名单与 i18n 键。
+const TGIT_MENU = ['repostatus', 'revisiongraph', 'fetch', 'pull', 'rebase', 'stashsave', 'settings']
 
 function ShipSplit({ value, busy, disabled, commitDisabled, onValueChange, onTrigger }) {
   const t = usePluginI18n(ID)
@@ -2730,6 +2759,17 @@ function GitPane() {
     await openDiff(path, code === '??')
   }, [repo, base, browserSuffixes, prefs.editor, openDiff])
 
+  // TortoiseGit 仓库级对话框（日志/版本库状态/修订图…）：/tgit-command 在仓库根上启
+  // `/command:<name>`。失败只提示，不回退到面板内窗口——这是本地 GUI 而非 git 操作。
+  const openTgit = useCallback(async (command) => {
+    if (!repo) return
+    try {
+      await api('/tgit-command', { repo, command, cwd: base || repo })
+    } catch (err) {
+      toast(t('toast.tgitFailed', err.message), 'error')
+    }
+  }, [repo, base, t, toast])
+
   const run = useCallback(async (kind, path, body, describe, notify = false, poke = true) => {
     // Re-read the gate instead of trusting the button that called us: a dropdown item can
     // outlive the render that disabled it, so its `disabled` prop is a stale closure.
@@ -2963,19 +3003,29 @@ function GitPane() {
               fileBusy ? jsx('span', { style: MUTED, children: ' …' }) : null
             ]
           }),
-          jsx(Button, {
-            size: 'sm', variant: 'secondary',
-            onClick: () => void openRepoFolder(),
-            disabled: !repoReady,
-            title: repoReady ? t('tip.openFolder', repo) : undefined,
-            children: t('button.openFolder')
-          }),
-          jsx(Button, {
-            size: 'sm', variant: 'secondary',
-            onClick: () => { reloadIndex(); void scan(base, true) },
-            disabled: Boolean(busy) || !base,
-            children: busy === 'scan' ? t('button.scan') : t('button.refresh')
-          })
+          jsx('div', { className: 'flex min-w-0 flex-1', children: jsxs(DropdownMenu, { children: [
+            jsx(DropdownMenuTrigger, {
+              asChild: true,
+              children: jsx(Button, {
+                size: 'sm', variant: 'secondary',
+                className: 'flex-1 min-w-0',
+                'aria-label': t('tgit.menu'),
+                disabled: !repoReady,
+                children: [
+                  jsx('span', { className: 'truncate', children: t('tgit.menu') }),
+                  jsx(Codicon, { name: 'chevron-down', size: '0.7rem' })
+                ]
+              })
+            }),
+            jsx(DropdownMenuContent, {
+              align: 'end',
+              className: 'min-w-44',
+              children: TGIT_MENU.map((cmd) => jsx(DropdownMenuItem, {
+                onSelect: () => { if (repoReady) openTgit(cmd) },
+                children: t(`tgit.${cmd}`)
+              }, cmd))
+            })
+          ] }) })
         ]
       }),
       jsx('div', {
@@ -3026,6 +3076,33 @@ function GitPane() {
       }),
         // Hairline dividing the File module (search) from the Git module below.
         jsx('div', { className: 'h-px shrink-0', style: { background: 'var(--ui-stroke-secondary)' } }),
+      jsxs(Row, {
+        children: [
+          jsx(Button, {
+            size: 'sm', variant: 'secondary',
+            className: 'min-w-0 flex-1',
+            onClick: () => void openRepoFolder(),
+            disabled: !repoReady,
+            title: repoReady ? t('tip.openFolder', repo) : undefined,
+            children: t('button.openFolder')
+          }),
+          jsx(Button, {
+            size: 'sm', variant: 'secondary',
+            className: 'min-w-0 flex-1',
+            onClick: () => void openTgit('log'),
+            disabled: !repoReady,
+            title: repoReady ? t('tgit.logTip') : undefined,
+            children: t('tgit.log')
+          }),
+          jsx(Button, {
+            size: 'sm', variant: 'secondary',
+            className: 'min-w-0 flex-1',
+            onClick: () => { reloadIndex(); void scan(base, true) },
+            disabled: Boolean(busy) || !base,
+            children: busy === 'scan' ? t('button.scan') : t('button.refresh')
+          })
+        ]
+      }),
       // 项目下拉：切到别的 Hermes 项目只改本面板作用的目录，不动对话；切对话后自动跟随。
       jsx(ProjectMenu, {
         projects,

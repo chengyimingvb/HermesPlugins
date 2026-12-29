@@ -481,6 +481,33 @@ def main() -> int:
             check("POST /tgit reports a missing TortoiseGit",
                   r.get("ok") is False and "not installed" in r["error"], r)
 
+            # TortoiseGit repo-level dialogs (Show Log, check-for-modifications...): one
+            # whitelisted command door; the pane's Log button calls it with command="log".
+            bridge.tgit_exe = lambda: r"C:\Program Files\TortoiseGit\bin\TortoiseGitProc.exe"
+            calls.clear()
+            raised.clear()
+            r = client.post(f"{BASE}/tgit-command",
+                            json={"repo": ".", "command": "log", "cwd": work}).json()
+            args = calls[0] if calls else []
+            check("POST /tgit-command opens Show Log at the repo root",
+                  r.get("ok") and r["data"]["command"] == "log"
+                  and len(args) == 4 and args[1] == "/command:log"
+                  and args[2].lower().replace("\\", "/").endswith(work.replace("\\", "/").lower())
+                  and raised == [4242], (r, args, raised))
+            check("GET /tgit-command is gone (no side effect on prefetch)",
+                  client.get(f"{BASE}/tgit-command",
+                             params={"repo": ".", "cwd": work}).status_code == 405)
+            r = client.post(f"{BASE}/tgit-command",
+                            json={"repo": ".", "command": "delete-everything", "cwd": work}).json()
+            check("POST /tgit-command refuses a command outside the whitelist",
+                  r.get("ok") is False and "unsupported" in r["error"], r)
+            bridge.tgit_exe = lambda: (_ for _ in ()).throw(RuntimeError("TortoiseGit not installed"))
+            r = client.post(f"{BASE}/tgit-command",
+                            json={"repo": ".", "command": "log", "cwd": work}).json()
+            check("POST /tgit-command reports a missing TortoiseGit",
+                  r.get("ok") is False and "not installed" in r["error"], r)
+            bridge.tgit_exe = lambda: r"C:\Program Files\TortoiseGit\bin\TortoiseGitProc.exe"
+
             # Editor door: Winc first, VS Code as the fallback. Same stub, so no editor
             # window opens. This is the door for the paths TortoiseGit refuses and for a
             # file with no diff.

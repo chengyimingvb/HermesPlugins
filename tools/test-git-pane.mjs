@@ -70,6 +70,7 @@ const rest = async (url, options) => {
   if (route === '/files') return { ok: true, data: { files: await fileRead.promise } }
   if (route === '/commit-info') return { ok: true, data: { message: await info.promise } }
   if (route === '/discard') return { ok: true, data: { discarded: options.body.paths } }
+  if (route === '/tgit-command') return { ok: true, data: { launched: true, command: options.body.command } }
   throw Error('Unexpected request ' + route)
 }
 
@@ -221,3 +222,12 @@ const cached = closed[0].children
 treeRows(paths, root, new Set(['a']))
 assert.equal(closed[0].children, cached)
 console.log('  PASS collapsed directories allocate no child rows and expanded branches reuse ordering')
+
+// TortoiseGit 界面命令：工具栏「日志」按钮 POST /tgit-command command=log。
+const tgitLog = nodes.find((item) => item.props.children === 'tgit.log')
+tgitLog.props.onClick()
+await settle()
+const tgitCall = calls.find((call) => call.route === '/tgit-command')
+assert.equal(tgitCall.body.command, 'log')
+assert.ok(tgitCall.body.repo, 'the selected repo is named in the request')
+console.log('  PASS log button opens TortoiseGit Show Log for the selected repo')

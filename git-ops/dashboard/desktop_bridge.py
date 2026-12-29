@@ -1,4 +1,4 @@
-"""GUI launch bridge for the git-ops dashboard: TortoiseGit's diff window and the editor.
+"""GUI launch bridge for the git-ops dashboard: TortoiseGit dialogs and the editor.
 
 The desktop half of the plugin can only hand the OS a URL (``ctx.os.openExternal`` admits
 web schemes), so opening a GUI has to happen in the plugin-host process. This module owns
@@ -113,9 +113,14 @@ def _raise_window_impl(pid: int, timeout: float = 2.0) -> None:
             _attach_input(cur, fg_thread, False)
 
 
-def spawn_diff(exe: str, target: str) -> None:
-    """Fire and forget: TortoiseGitProc owns its window and returns at once."""
-    proc = subprocess.Popen([exe, "/command:diff", f"/path:{target}", "/closeonend:0"],
+def spawn_tgit(exe: str, command: str, target: str) -> None:
+    """Fire and forget: TortoiseGitProc owns its window and returns at once.
+
+    ``command`` is the ``/command:`` name (log, commit, repostatus, diff…) the caller
+    has already validated; ``target`` is the absolute path TortoiseGit acts on.
+    ``/closeonend:0`` keeps the dialog open even when it finishes without error.
+    """
+    proc = subprocess.Popen([exe, f"/command:{command}", f"/path:{target}", "/closeonend:0"],
                             close_fds=True, creationflags=DETACHED)
     # Ensure the freshly opened window surfaces above Hermes (Windows-only path).
     pid = getattr(proc, "pid", None)

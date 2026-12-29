@@ -464,6 +464,15 @@ def discard(payload: dict = Body(...)) -> dict[str, Any]:
 # split is what lets a posix host answer these routes without importing pywin32.
 
 
+# Repo-level TortoiseGit dialog commands: each takes ``/path:<work tree>`` and opens its
+# own window (Show Log, check-for-modifications...). ``diff`` is not here — it needs a
+# FILE path and has its own /tgit door. Every name was checked against TortoiseGit's
+# automation table (tgit-automation.html).
+TGIT_COMMANDS = frozenset({
+    "log", "repostatus", "revisiongraph", "fetch", "pull", "rebase", "stashsave", "settings",
+})
+
+
 def launch_tgit_diff(repo: str, path: str, cwd: str) -> dict[str, Any]:
     """Open TortoiseGit's diff window for one tracked working-tree file."""
     if os.name != "nt":
@@ -476,15 +485,35 @@ def launch_tgit_diff(repo: str, path: str, cwd: str) -> dict[str, Any]:
         raise gitops.GitOpsError(f"untracked file, no diff to show: {path}")
     bridge = _bridge()
     exe = bridge.tgit_exe()
-    bridge.spawn_diff(exe, target)
+    bridge.spawn_tgit(exe, "diff", target)
     return {"launched": True, "exe": exe, "path": target}
 
 
 @router.post("/tgit")
 def tgit(payload: dict = Body(...)) -> dict[str, Any]:
-    """Launch TortoiseGit's diff window. Any error here means the UI falls back to ``/diff``."""
+    """Launch TortoiseGit's diff window for one file (POST only)."""
     return _envelope(launch_tgit_diff, payload.get("repo") or ".", payload.get("path") or "",
                      _base(payload.get("cwd")))
+
+
+def launch_tgit_command(repo: str, command: str, cwd: str) -> dict[str, Any]:
+    """Open one TortoiseGit dialog for the repository root (Show Log and friends)."""
+    if os.name != "nt":
+        raise gitops.GitOpsError("TortoiseGit is a Windows-only client")
+    if command not in TGIT_COMMANDS:
+        raise gitops.GitOpsError(f"unsupported TortoiseGit command: {command!r}")
+    top = gitops.resolve_repo(repo, cwd)
+    bridge = _bridge()
+    exe = bridge.tgit_exe()
+    bridge.spawn_tgit(exe, command, os.path.normpath(top))
+    return {"launched": True, "exe": exe, "command": command, "path": top}
+
+
+@router.post("/tgit-command")
+def tgit_command(payload: dict = Body(...)) -> dict[str, Any]:
+    """Launch one whitelisted TortoiseGit dialog at the repo root (POST only)."""
+    return _envelope(launch_tgit_command, payload.get("repo") or ".",
+                     str(payload.get("command") or ""), _base(payload.get("cwd")))
 
 
 def launch_editor(repo: str, path: str, cwd: str, editor: str = "auto") -> dict[str, Any]:
