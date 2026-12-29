@@ -8959,6 +8959,15 @@ function tabsChecks() {
     get parentElement() {
       return this.parentNode && this.parentNode.nodeType === 1 ? this.parentNode : null
     }
+    get isConnected() {
+      let node = this
+
+      while (node.parentNode) {
+        node = node.parentNode
+      }
+
+      return node.tagName === 'HTML'
+    }
     get nextElementSibling() {
       if (!this.parentNode) {
         return null
@@ -8976,6 +8985,32 @@ function tabsChecks() {
 
       child.parentNode = this
       this.children.push(child)
+
+      return child
+    }
+    /** DOM insertBefore(node, null) appends — the shipped code relies on that. */
+    insertBefore(child, anchor) {
+      if (child === anchor) {
+        return child
+      }
+
+      if (child.parentNode) {
+        child.remove()
+      }
+
+      child.parentNode = this
+
+      if (anchor === null || anchor === undefined) {
+        this.children.push(child)
+      } else {
+        const i = this.children.indexOf(anchor)
+
+        if (i === -1) {
+          throw new Error('insertBefore anchor is not a child of this node')
+        }
+
+        this.children.splice(i, 0, child)
+      }
 
       return child
     }
@@ -9431,6 +9466,143 @@ function tabsChecks() {
       strip.querySelector(`[${api.BTN_ATTR}]`) === null &&
         doc.getElementById(api.STYLE_ID) === null &&
         observer.connected === false
+    )
+  }
+
+  // ── Portal conversation bar: the strip is followed by core's own trailing chrome
+  // ── (drag square + chat-bar tools), so the button rides the zone header ────
+  {
+    const { doc, root, bodyEl } = makeDoc()
+
+    root.setAttribute('data-shell', 'portal')
+
+    const header = new FakeNode('div')
+
+    header.setAttribute('data-panel-header', '')
+    const tools = new FakeNode('div')
+
+    tools.setAttribute('data-slot', 'portal-chat-bar-tools')
+    const strip = makeStrip(
+      makeTab({ paneId: 'workspace', active: true }),
+      makeTab({ paneId: 'session-tile:active', active: true }),
+      makeTab({ paneId: 'session-tile:idle', active: false })
+    )
+    const drag = new FakeNode('div')
+
+    drag.setAttribute('data-window-drag-handle', 'portal')
+    header.appendChild(strip)
+    header.appendChild(drag)
+    header.appendChild(tools)
+    bodyEl.appendChild(header)
+
+    const obs = makeObserverClass()
+    const api = makeModule(doc, obs.FakeObserver)
+
+    api.plugin.register(disposeRec().ctx)
+
+    const btn = header.querySelector(`[${api.BTN_ATTR}]`)
+
+    check(
+      'portal: the action rides the zone header instead of the strip it closes',
+      Boolean(btn) && btn.parentNode === header && strip.querySelector(`[${api.BTN_ATTR}]`) === null
+    )
+    check(
+      'portal: the button sits in front of the right-hand button row, right after the drag square',
+      Boolean(btn) &&
+        header.children.indexOf(btn) === header.children.indexOf(tools) - 1 &&
+        header.children[header.children.indexOf(btn) - 1] === drag
+    )
+
+    btn?.click()
+    const idleTab = strip.querySelectorAll('[data-tree-tab]').find(tab => tab.getAttribute('data-tree-tab') === 'session-tile:idle')
+
+    check(
+      'portal: the header-hosted button still closes only its own strip idle tab',
+      Boolean(idleTab) && idleTab.closeBtn?.closed === 1,
+      `idle=${idleTab?.closeBtn?.closed}`
+    )
+
+    // A header mutation (React appending a tool) repaints, and the order guard
+    // returns the button to the slot in front of the right-hand row.
+    const extra = new FakeNode('button')
+
+    header.appendChild(extra)
+    obs.list[0].cb([{ type: 'childList', target: header, addedNodes: [extra] }])
+
+    check(
+      'portal: a header mutation repaints and returns the button to its slot',
+      Boolean(btn) &&
+        header.children.indexOf(btn) === header.children.indexOf(tools) - 1 &&
+        btn.nextElementSibling === tools
+    )
+
+    // The strip unmounts while the header stays: the orphan must not linger.
+    strip.remove()
+    api.paint()
+    check(
+      'portal: a button whose strip unmounted is swept off the header',
+      header.querySelector(`[${api.BTN_ATTR}]`) === null
+    )
+  }
+
+  // ── Classic / no shell marker: the strip ends the header, the button stays in it
+  {
+    const { doc, bodyEl } = makeDoc()
+    const header = new FakeNode('div')
+
+    header.setAttribute('data-panel-header', '')
+    const strip = makeStrip(
+      makeTab({ paneId: 'workspace', active: true }),
+      makeTab({ paneId: 'session-tile:idle', active: false })
+    )
+    const drag = new FakeNode('div')
+
+    drag.setAttribute('data-window-drag-handle', '')
+    header.appendChild(strip)
+    header.appendChild(drag)
+    bodyEl.appendChild(header)
+
+    const api = makeModule(doc, makeObserverClass().FakeObserver)
+
+    api.plugin.register(disposeRec().ctx)
+    const btn = strip.querySelector(`[${api.BTN_ATTR}]`)
+
+    check(
+      'classic: the button stays the strip last child, never the header end',
+      Boolean(btn) && btn.parentNode === strip && header.children[header.children.length - 1] === drag
+    )
+  }
+
+  // ── Portal, no drag square in the header (a split pane / narrow header):
+  // ── the button still lands right in front of the right-hand button row ───
+  {
+    const { doc, root, bodyEl } = makeDoc()
+
+    root.setAttribute('data-shell', 'portal')
+
+    const header = new FakeNode('div')
+
+    header.setAttribute('data-panel-header', '')
+    const tools = new FakeNode('div')
+
+    tools.setAttribute('data-slot', 'portal-chat-bar-tools')
+    const strip = makeStrip(
+      makeTab({ paneId: 'workspace', active: true }),
+      makeTab({ paneId: 'session-tile:idle', active: false })
+    )
+
+    header.appendChild(strip)
+    header.appendChild(tools)
+    bodyEl.appendChild(header)
+
+    const api = makeModule(doc, makeObserverClass().FakeObserver)
+
+    api.plugin.register(disposeRec().ctx)
+    const btn = header.querySelector(`[${api.BTN_ATTR}]`)
+
+    check(
+      'portal without a drag square: the button still sits immediately before the right-hand row',
+      Boolean(btn) && btn.parentNode === header && btn.nextElementSibling === tools
     )
   }
 

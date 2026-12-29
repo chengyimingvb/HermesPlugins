@@ -22,9 +22,16 @@
  *
  * The button appears while its strip holds at least one inactive closeable
  * conversation tab, and is greyed out (disabled) while every one of them is
- * busy; it is kept the strip's LAST child: React may drop or reorder foreign
+ * busy; it is kept its container's LAST child: React may drop or reorder foreign
  * children on a commit, the observer puts it back, and the order guard stops
  * the loop.
+ *
+ * Its container is the strip itself, except in the Portal shell on a zone whose
+ * strip is followed by chrome of its own (the conversation bar: the 48px window-
+ * drag square, then the chat-bar buttons). There the button rides the zone's
+ * panel header, in the slot right in front of the first right-hand button, so it
+ * sits beside that row instead of stopping 48px short of it; a header-hosted
+ * button that outlives its strip is swept on the next paint.
  *
  * No core edit. Disable the module's switch to restore the stock strip.
  */
@@ -40,6 +47,10 @@ const STYLE_ID = 'veneer-tabs-css'
 /** Marks the injected button; also the stylesheet's selector. */
 const BTN_ATTR = 'data-veneer-tabs'
 const STRIP_SEL = '[data-zone-tabstrip]'
+/** The zone's header row: the container the strip sits in (PaneTabStrip is its child). */
+const HEADER_SEL = '[data-panel-header]'
+/** Core's 48px window-drag square, the header child that follows the strip. */
+const DRAG_HANDLE_ATTR = 'data-window-drag-handle'
 const TAB_SEL = '[data-tree-tab]'
 const CLOSE_SEL = '[data-slot="pane-tab-close"] button'
 /** Portal shell: the tab lead's live/unread mark carries the resolved dot state. */
@@ -293,6 +304,10 @@ function closeTargets(root) {
 
 // ── button ────────────────────────────────────────────────────────────────
 
+/** Which strip an injected button acts on: a header-hosted button no longer
+ *  sits inside its strip, so `closest` cannot find it at click time. */
+const btnOwner = new WeakMap()
+
 function createButton() {
   const btn = document.createElement('button')
   btn.type = 'button'
@@ -308,7 +323,8 @@ function createButton() {
     event.preventDefault()
     event.stopPropagation()
     const strip =
-      typeof btn.closest === 'function' ? btn.closest(STRIP_SEL) : btn.parentNode && btn.parentNode.closest?.(STRIP_SEL)
+      btnOwner.get(btn) ||
+      (typeof btn.closest === 'function' ? btn.closest(STRIP_SEL) : btn.parentNode && btn.parentNode.closest?.(STRIP_SEL))
     closeTargets(strip || btn.parentNode || document)
   })
 
@@ -333,10 +349,49 @@ function syncButtonText(btn) {
   }
 }
 
-/** Keep the button as the strip's LAST child — right of tabs, `+` and trailing. */
-function placeButton(strip, btn) {
-  if (btn.parentNode !== strip || btn.nextElementSibling !== null) {
-    strip.appendChild(btn)
+/**
+ * Where the button rides: the strip itself, or — in the Portal shell — the zone
+ * header hosting the strip. There the strip is followed by core's own chrome:
+ * the 48px window-drag square, then the chat bar's right-hand buttons — so a
+ * strip-hosted button stops 48px short of that button row. The header slot right
+ * in FRONT of the first right-hand button puts it beside them. Every other
+ * strip ends its header (the side panel's tools ride the strip's own trailing).
+ */
+function containerFor(strip) {
+  const root = typeof document !== 'undefined' && document.documentElement ? document.documentElement : null
+  const portal = Boolean(root && typeof root.getAttribute === 'function' && root.getAttribute('data-shell') === 'portal')
+
+  if (!portal || !strip || typeof strip.closest !== 'function') {
+    return strip
+  }
+
+  return strip.closest(HEADER_SEL) || strip
+}
+
+/** The header child the button sits in front of: the first one after the strip
+ *  that is neither the window-drag square nor the button itself.
+ *  Null when the strip ends the header (append). */
+function anchorFor(strip, btn) {
+  const skip = node =>
+    typeof node.hasAttribute === 'function' &&
+    (node.hasAttribute(DRAG_HANDLE_ATTR) || node.hasAttribute(BTN_ATTR))
+  let node = strip ? strip.nextElementSibling : null
+
+  while (node && (node === btn || skip(node))) {
+    node = node.nextElementSibling
+  }
+
+  return node || null
+}
+
+/** Hold the button in front of the right-hand button row (or last in the strip). */
+function placeButton(container, btn, strip) {
+  btnOwner.set(btn, strip)
+
+  const anchor = container === strip ? null : anchorFor(strip, btn)
+
+  if (btn.parentNode !== container || btn.nextElementSibling !== anchor) {
+    container.insertBefore(btn, anchor)
   }
 }
 
@@ -366,7 +421,8 @@ function paint() {
 
   for (const strip of document.querySelectorAll(STRIP_SEL)) {
     const inactive = inactiveSessionTabs(strip)
-    const existing = typeof strip.querySelector === 'function' ? strip.querySelector(`[${BTN_ATTR}]`) : null
+    const container = containerFor(strip)
+    const existing = typeof container.querySelector === 'function' ? container.querySelector(`[${BTN_ATTR}]`) : null
 
     if (!inactive.length) {
       if (existing) {
@@ -382,7 +438,17 @@ function paint() {
       btn,
       inactive.some(entry => !entry.busy)
     )
-    placeButton(strip, btn)
+    placeButton(container, btn, strip)
+  }
+
+  // A header-hosted button outlives the strip it acts on when that strip unmounts.
+  for (const btn of document.querySelectorAll(`[${BTN_ATTR}]`)) {
+    const strip = btnOwner.get(btn)
+
+    if (strip === undefined || (typeof strip.isConnected === 'boolean' && !strip.isConnected)) {
+      btnOwner.delete(btn)
+      btn.remove()
+    }
   }
 }
 
@@ -405,7 +471,10 @@ function insideStrip(node) {
 
   const el = node.nodeType === 1 ? node : node.parentElement
 
-  return Boolean(el && typeof el.closest === 'function' && el.closest(STRIP_SEL))
+  // The zone header counts too: in the Portal shell the button rides it.
+  return Boolean(
+    el && typeof el.closest === 'function' && (el.closest(STRIP_SEL) || el.closest(HEADER_SEL))
+  )
 }
 
 function bringsStrip(node) {
@@ -444,7 +513,7 @@ export default {
   id: ID,
   name: 'Tab close others',
   description:
-    'Adds a button at the end of the chat tab strip that closes every inactive conversation tab, skipping tabs that are running or waiting for input.',
+    'Adds a close-other-tabs button at the right end of the chat tab strip that closes every inactive conversation tab, skipping tabs that are running or waiting for input.',
   messages: MESSAGES,
   register(ctx) {
     if (ctx.i18n) {

@@ -1,5 +1,5 @@
 name: veneer
-version: "0.3.1"
+version: "0.3.2"
 description: >-
   One appearance bundle for the Hermes desktop UI plus three tools, assembled
   from seven factory-scoped modules (bubble-layout, bubble-process,
@@ -39,7 +39,10 @@ description: >-
   tabs adds a close-other-chat-tabs button at the end of a chat tab strip
   that closes every inactive conversation tab, skipping tabs that are running
   or waiting for input (shown while the strip holds an inactive conversation
-  tab, greyed out while all of them are busy); commands injects a bolt button
+  tab, greyed out while all of them are busy; in the Portal shell it rides the
+  zone header right in front of the chat bar's right-hand button row (after the
+  48px drag square), so it sits beside the first of them instead of stopping
+  short of the row); commands injects a bolt button
   right of the composer + (DOM seam: the SDK composer.leading render seam would
   force the Portal two-row layout) that opens a same-width command panel above
   the input — outside the composer card, as the composer-above strip's own row
