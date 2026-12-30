@@ -548,6 +548,7 @@ const MESSAGES = {
       log: '日志',
       logTip: '用 TortoiseGit 显示日志',
       menu: 'TortoiseGit',
+      menuLabel: '···',
       repostatus: '版本库状态…',
       revisiongraph: '修订图…',
       fetch: '抓取…',
@@ -753,6 +754,7 @@ const MESSAGES = {
       log: 'Log',
       logTip: 'Show log in TortoiseGit',
       menu: 'TortoiseGit',
+      menuLabel: '···',
       repostatus: 'Check for modifications…',
       revisiongraph: 'Revision graph…',
       fetch: 'Fetch…',
@@ -3134,16 +3136,17 @@ function GitPane() {
               fileBusy ? jsx('span', { style: MUTED, children: ' …' }) : null
             ]
           }),
-          jsx('div', { className: 'flex min-w-0 flex-1', children: jsxs(DropdownMenu, { children: [
+          jsx('div', { className: 'flex shrink-0', children: jsxs(DropdownMenu, { children: [
             jsx(DropdownMenuTrigger, {
               asChild: true,
               children: jsx(Button, {
                 size: 'sm', variant: 'secondary',
-                className: 'flex-1 min-w-0',
+                className: 'min-w-0',
                 'aria-label': t('tgit.menu'),
+                title: t('tgit.menu'),
                 disabled: !repoReady,
                 children: [
-                  jsx('span', { className: 'truncate', children: t('tgit.menu') }),
+                  jsx('span', { className: 'truncate', children: t('tgit.menuLabel') }),
                   jsx(Codicon, { name: 'chevron-down', size: '0.7rem' })
                 ]
               })

@@ -49,7 +49,7 @@ Git Ops 将仓库操作放在 Hermes 右侧的 Git 面板中，并向 Agent 提�
 ## TortoiseGit 界面命令
 
 - 工具栏 **日志** 打开 TortoiseGit 的 Show Log（`/command:log`，作用在所选仓库根目录）。
-- **TortoiseGit** 下拉菜单打开版本库状态、修订图、抓取、拉取、变基、暂存改动和 TortoiseGit 设置。这些都是仓库级对话框，不改写仓库；取消即无副作用。后端只接受白名单里的命令名。
+- **···** 下拉菜单（悬停提示 TortoiseGit）打开版本库状态、修订图、抓取、拉取、变基、暂存改动和 TortoiseGit 设置。这些都是仓库级对话框，不改写仓库；取消即无副作用。后端只接受白名单里的命令名。
 - 仅在 Windows 且本机装有 TortoiseGit 时可用；未安装时面板提示失败原因。对话框在运行桌面端的计算机上打开，SSH 远程后端不会在本地弹窗。
 
 ## Agent 工具
