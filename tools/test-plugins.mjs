@@ -12195,6 +12195,58 @@ async function gitopsFixRegressionChecks() {
     source.includes('invalidateFiles(payload.repo)\n        const prev = $gitChange.get()') &&
     source.includes('if (change.seq === seenChange.current) return') &&
     source.includes('if (!repo || !paneVisible) return'))
+  // The agent commits from its shell (terminal / execute_code), which emits no
+  // plugin.<id>.* frame: a finished repo-touching tool pokes the change edge instead, so
+  // the pane stops waiting out the poll's 12x backoff cap.
+  check('a repo-touching agent tool pokes the change edge, throttled',
+    source.includes("on('tool.complete', (event) => {") &&
+      source.includes("if (typeof payload.name === 'string' && REPO_TOOLS.has(payload.name)) pokeRepoChange()") &&
+      source.includes("const REPO_TOOLS = new Set(['terminal', 'execute_code', 'write_file', 'patch', 'tool_call', 'delegate_task'])") &&
+      source.includes('if (toolPokeTimer) return'))
+  {
+    const start = source.indexOf('const TOOL_POKE_MS')
+    const end = start < 0 ? -1 : source.indexOf('\n}\n', source.indexOf('function pokeRepoChange()', start))
+    const block = start < 0 || end < 0 ? '' : source.slice(start, end + 3)
+    if (!block) {
+      fail('could not extract the tool-poke throttle from the plugin source')
+    } else {
+      try {
+        const clock = { now: 100000 }
+        const timers = []
+        const $gitChange = { state: { seq: 0, kind: '', repo: '' },
+          get() { return this.state }, set(v) { this.state = v } }
+        const scopedTimeout = (fn, ms) => { timers.push({ fn, ms }); return () => {} }
+        const poke = new Function('$gitChange', 'scopedTimeout', 'Date',
+          `${block}\n; return pokeRepoChange`)($gitChange, scopedTimeout, { now: () => clock.now })
+        poke()
+        check('a tool completion pokes at once when the window is clear',
+          $gitChange.state.seq === 1 && $gitChange.state.kind === 'tool' && $gitChange.state.repo === ''
+            && timers.length === 0, `seq=${$gitChange.state.seq} timers=${timers.length}`)
+        clock.now += 500
+        poke()
+        poke()
+        check('completions inside the window coalesce into ONE trailing poke',
+          $gitChange.state.seq === 1 && timers.length === 1 && timers[0].ms === 1500,
+          `seq=${$gitChange.state.seq} timers=${JSON.stringify(timers.map((t) => t.ms))}`)
+        clock.now += 1500
+        timers[0].fn()
+        check('the trailing poke lands once the window elapses',
+          $gitChange.state.seq === 2, `seq=${$gitChange.state.seq}`)
+        clock.now += 100
+        poke()
+        check('the trailing poke re-arms the window for the next call',
+          $gitChange.state.seq === 2 && timers.length === 2 && timers[1].ms === 1900,
+          `seq=${$gitChange.state.seq} ms=${timers[1] && timers[1].ms}`)
+        clock.now += 1900
+        poke()
+        check('a call after the window pokes at once, not on a timer',
+          $gitChange.state.seq === 3 && timers.length === 2,
+          `seq=${$gitChange.state.seq} timers=${timers.length}`)
+      } catch (error) {
+        fail(`the tool-poke harness did not evaluate: ${error.message}`)
+      }
+    }
+  }
   check('loadFiles drops superseded answers and shares an in-flight listing per key',
     source.includes('if (mine !== filesSeq.current) return') &&
       source.includes('const pending = filePending.get(key)') &&

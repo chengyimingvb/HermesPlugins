@@ -1,5 +1,5 @@
 name: git-ops
-version: "0.35.1"
+version: "0.35.2"
 description: >-
   Git pane and ten agent tools: repo discovery, status, diff, log, commit, push, pull, discard,
   conflict recovery, branch and remote switching, file search and editor open.

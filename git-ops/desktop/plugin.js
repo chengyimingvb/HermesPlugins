@@ -350,6 +350,37 @@ const scopedTimeout = (fn, ms) => {
   return () => clearTimeout(id)
 }
 
+// ── agent tool edge ──────────────────────────────────────────────────────
+// The agent commits from its shell (terminal / execute_code), not through git-ops' own
+// tools, so no plugin.<id>.* frame exists for that work and the pane would wait out its
+// poll backoff (up to 12x pollSeconds, a minute). Every tool.complete still reaches the
+// window, so a finished tool that can touch a work tree pokes the same change edge. One
+// poke per TOOL_POKE_MS with a trailing one for a burst's last call: a shell-heavy turn
+// does not spawn a status read per tool call.
+const TOOL_POKE_MS = 2000
+const REPO_TOOLS = new Set(['terminal', 'execute_code', 'write_file', 'patch', 'tool_call', 'delegate_task'])
+let toolPokeAt = 0
+let toolPokeTimer = null
+const bumpChange = (kind) => {
+  const prev = $gitChange.get()
+  $gitChange.set({ seq: prev.seq + 1, kind, repo: '' })
+}
+function pokeRepoChange() {
+  const now = Date.now()
+  const wait = TOOL_POKE_MS - (now - toolPokeAt)
+  if (wait <= 0) {
+    toolPokeAt = now
+    bumpChange('tool')
+    return
+  }
+  if (toolPokeTimer) return
+  toolPokeTimer = scopedTimeout(() => {
+    toolPokeTimer = null
+    toolPokeAt = Date.now()
+    bumpChange('tool')
+  }, wait)
+}
+
 // ── repo file index cache ────────────────────────────────────────────────
 // Listings are shared across callers. A suffix edit changes the cache key.
 // A Git event invalidates all suffix variants for the affected work tree.
@@ -3727,6 +3758,14 @@ export default {
         pokeCodingBar()
       })
     }
+    // Tools that write the work tree outside git-ops' own doors (the agent's shell, a
+    // script, a file edit) leave no plugin.<id>.* frame: poke the pane's change edge so a
+    // commit made through `terminal` refreshes now instead of at the poll's backoff cap.
+    on('tool.complete', (event) => {
+      if (!event || event.replayed) return
+      const payload = event.payload || {}
+      if (typeof payload.name === 'string' && REPO_TOOLS.has(payload.name)) pokeRepoChange()
+    })
 
     ctx.register({
       id: 'pane',
