@@ -1528,6 +1528,21 @@ async function gitopsBrowserChecks() {
       record = { editor: 'vim' }
       check('an unknown editor choice falls back to the default', prefs.readPrefs().editor === prefs.PREF_DEFAULTS.editor, prefs.readPrefs().editor)
 
+      // 点击变更行的首选方式同样是封闭集合：存了什么就只能走那三个门之一。
+      record = {}
+      check('the row-click choice defaults to TortoiseGit',
+        prefs.readPrefs().changeClick === 'tgit', prefs.readPrefs().changeClick)
+      record = { changeClick: 'diff' }
+      check('a saved row-click choice is read back', prefs.readPrefs().changeClick === 'diff', prefs.readPrefs().changeClick)
+      record = { changeClick: 'bogus' }
+      check('an unknown row-click choice falls back to the default',
+        prefs.readPrefs().changeClick === prefs.PREF_DEFAULTS.changeClick, prefs.readPrefs().changeClick)
+      record = {}
+      check('savePrefs keeps a valid row-click choice', prefs.savePrefs({ changeClick: 'editor' }).changeClick === 'editor')
+      check('savePrefs rejects an unknown row-click choice',
+        prefs.savePrefs({ changeClick: 'nope' }).changeClick === prefs.PREF_DEFAULTS.changeClick,
+        String(prefs.savePrefs({ changeClick: 'nope' }).changeClick))
+
       // `savePrefs` merges over the stored record: one field in must not wipe the rest.
       record = {}
       atomValue = {}
@@ -7556,7 +7571,7 @@ function veneerChecks() {
       'chat-switch fade 220 ms, offset 0, ease-out',
       'commands injects a bolt button right of the composer +',
       'opens a same-width command panel above the input',
-      'default 执行, 修复, 旁问, 计划, 评审, 审查, 精简, 复盘, 盘点 plus 继续, 问答, 修改, 初始化, 后台, 提交并推送'
+      'default 执行, 修复, 旁问, 计划, 评审, 审查, 精简, 复盘, 盘点 plus 继续, 确认问题, 问答, 修改, 初始化, 后台, 提交并推送'
     ]
     const text = desc.join(' ').replace(/\s+/g, ' ')
     const missingDefaults = expectedPhrases.filter(phrase => !text.includes(phrase))
@@ -7958,8 +7973,8 @@ async function quickCommandsChecks() {
 
   check('module id + pref key are the stable names', api.ID === 'quick-commands' && api.PREF_KEY === 'prefs')
   check(
-    'default commands are the trimmed 15, each with a palette colour and no category field',
-    api.PREF_DEFAULTS.commands.length === 15 &&
+    'default commands are the trimmed 16, each with a palette colour and no category field',
+    api.PREF_DEFAULTS.commands.length === 16 &&
       ['执行', '修复'].every(label =>
         api.PREF_DEFAULTS.commands.some(command => command.label === label)
       ) &&
@@ -7986,6 +8001,12 @@ async function quickCommandsChecks() {
       api.PREF_DEFAULTS.commands.some(command => command.label === '修改' && command.prompt === '按下面说的修改：') &&
       api.PREF_DEFAULTS.commands.some(
         command => command.label === '继续' && command.prompt === '继续。' && command.color === 'neutral'
+      ) &&
+      api.PREF_DEFAULTS.commands.some(
+        command => command.label === '确认问题' &&
+          command.prompt === '逐条核验 reviewer 给出的意见是否真的存在，给出证据，不成立就说明；只确认，不要修改。' &&
+          command.color === 'debug' &&
+          !command.skill
       ) &&
       api.PREF_DEFAULTS.commands.some(
         command =>
@@ -12192,8 +12213,96 @@ async function gitopsFixRegressionChecks() {
   check('a pending row says it is loading and a failed one reports the reason',
     source.includes("children: r.pending ? '…' : r.error ? t('git.unreadable')") &&
       source.includes('? { ...r, pending: false, error: err.message }'))
-  check('an untracked row skips the TortoiseGit probe',
-    source.includes("for (const route of code === '??' ? ['/open', '/vscode'] : ['/tgit', '/open', '/vscode']) {"))
+  // 点击变更行：首选方式由设置决定，其余按 TortoiseGit → 编辑器 → 面板内 diff 回退。
+  {
+    const start = source.indexOf('  const openItem = useCallback(async (path, code) => {')
+    const endMark = '\n  }, [repo, base, browserSuffixes, prefs.editor, prefs.changeClick, openDiff])\n'
+    const end = start < 0 ? -1 : source.indexOf(endMark, start)
+    const decl = start < 0 || end < 0 ? null : source.slice(start, end + endMark.length)
+    if (!decl) {
+      fail('could not extract openItem from the plugin source')
+    } else {
+      try {
+        const mkOpen = new Function(
+          'repo', 'base', 'browserSuffixes', 'prefs', 'isDeletedCode', 'isBrowserFile',
+          'openWithSystem', 'openDiff', 'api', 'console', 'useCallback',
+          `${decl}\n; return openItem`
+        )
+        const make = (prefs, failRoutes = []) => {
+          const st = { routes: [], diffs: [] }
+          const open = mkOpen(
+            'C:/w/repo', 'C:/w/repo', [], prefs,
+            (codePart) => String(codePart || '').includes('D'),
+            () => false,
+            async () => false,
+            async (path, untracked) => { st.diffs.push([path, untracked]) },
+            async (route) => {
+              st.routes.push(route)
+              if (failRoutes.includes(route)) throw new Error('404 not found')
+              return { ok: true }
+            },
+            { warn() {} },
+            (fn) => fn
+          )
+          return { st, open }
+        }
+
+        const a = make({ changeClick: 'tgit', editor: 'auto' })
+        await a.open('a.txt', '.M')
+        check('the default row click still tries TortoiseGit first',
+          a.st.routes.join(',') === '/tgit' && a.st.diffs.length === 0,
+          `routes=${a.st.routes} diffs=${JSON.stringify(a.st.diffs)}`)
+
+        const b = make({ changeClick: 'diff', editor: 'auto' })
+        await b.open('a.txt', '.M')
+        check('choosing the in-pane diff skips TortoiseGit and the editor entirely',
+          b.st.routes.length === 0 && b.st.diffs.length === 1 && b.st.diffs[0][1] === false,
+          `routes=${b.st.routes} diffs=${JSON.stringify(b.st.diffs)}`)
+
+        const c = make({ changeClick: 'editor', editor: 'auto' })
+        await c.open('a.txt', '.M')
+        check('choosing the editor opens /open first',
+          c.st.routes.join(',') === '/open' && c.st.diffs.length === 0, `routes=${c.st.routes}`)
+
+        const d = make({ changeClick: 'editor', editor: 'auto' }, ['/open', '/vscode', '/tgit'])
+        await d.open('a.txt', '.M')
+        check('an editor that refuses falls back to TortoiseGit, then the in-pane diff',
+          d.st.routes.join(',') === '/open,/vscode,/tgit' && d.st.diffs.length === 1,
+          `routes=${d.st.routes} diffs=${JSON.stringify(d.st.diffs)}`)
+
+        const e = make({ changeClick: 'diff', editor: 'auto' })
+        await e.open('b.txt', '??')
+        check('an untracked row opens its diff directly when diff is first',
+          e.st.diffs.length === 1 && e.st.diffs[0][1] === true, JSON.stringify(e.st.diffs))
+
+        const f = make({ changeClick: 'editor', editor: 'auto' }, ['/open', '/vscode', '/tgit'])
+        await f.open('b.txt', '??')
+        check('a failing untracked click never probes TortoiseGit',
+          f.st.routes.join(',') === '/open,/vscode' && f.st.diffs.length === 1 && f.st.diffs[0][1] === true,
+          `routes=${f.st.routes} diffs=${JSON.stringify(f.st.diffs)}`)
+
+        const g = make({ changeClick: 'tgit', editor: 'auto' }, ['/tgit', '/open', '/vscode'])
+        await g.open('a.txt', '.M')
+        check('every door refusing ends in the in-pane diff',
+          g.st.routes.join(',') === '/tgit,/open,/vscode' && g.st.diffs.length === 1,
+          `routes=${g.st.routes} diffs=${JSON.stringify(g.st.diffs)}`)
+      } catch (error) {
+        fail(`openItem harness did not evaluate: ${error.message}`)
+      }
+    }
+  }
+  check('the settings page edits the row-click choice',
+    source.includes('draft.changeClick') && source.includes('ROW_CLICK_CHOICES.map('))
+  {
+    const enAt = source.indexOf('\n  en: {')
+    const zh = enAt < 0 ? '' : source.slice(source.indexOf('  zh: {'), enAt)
+    const en = enAt < 0 ? '' : source.slice(enAt)
+    for (const [label, bundle] of [['zh', zh], ['en', en]]) {
+      check(`the ${label} bundle carries every row-click label`,
+        ['rowClickLabel', 'rowClickHint', 'rowClickTgit', 'rowClickDiff', 'rowClickEditor']
+          .every((key) => new RegExp(`\\b${key}:`).test(bundle)))
+    }
+  }
   check('both lists are memoised against parent re-renders',
     source.includes('const FileList = memo(function FileList(') &&
       source.includes('const SearchList = memo(function SearchList(') &&

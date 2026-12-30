@@ -41,9 +41,9 @@ Git Ops 将仓库操作放在 Hermes 右侧的 Git 面板中，并向 Agent 提�
 ## 文件搜索和打开方式
 
 - 搜索面板支持相对路径关键词和后缀过滤，例如 `.py`、`*.py`。默认忽略 `.meta`。未过滤时按目录展开，过滤后显示相对路径。列表会剔除已删除且未重建的文件。
-- 点击变更行依次尝试 TortoiseGit、编辑器、面板内差异。未跟踪文件跳过 TortoiseGit。点击文件树中的文件会打开编辑器。
+- 点击变更行先试设置里的首选打开方式，再按 TortoiseGit → 编辑器 → 面板内差异依次回退，默认首选 TortoiseGit。未跟踪文件跳过 TortoiseGit。点击文件树中的文件会打开编辑器。
 - 默认点击 `.html` 或 `.htm` 时优先在浏览器打开。行末按钮可复制相对路径，或使用系统关联程序打开文件和目录。已删除的文件没有系统打开按钮。
-- **Settings → Plugins → Git Ops** 可设置 Winc、VS Code 或 Visual Studio，配置后缀到编辑器的映射、浏览器后缀、忽略后缀、轮询间隔和扫描深度。自动模式优先 Winc。指定编辑器不可用时可回退到 VS Code。
+- **Settings → Plugins → Git Ops** 可设置点击变更行的首选打开方式（TortoiseGit、面板内 diff 或编辑器），以及 Winc、VS Code 或 Visual Studio 编辑器，配置后缀到编辑器的映射、浏览器后缀、忽略后缀、轮询间隔和扫描深度。自动模式优先 Winc。指定编辑器不可用时可回退到 VS Code。
 - 系统打开和浏览器操作在运行桌面端的计算机执行。通过 SSH 使用远程后端时，本机可能没有对应文件。
 
 ## TortoiseGit 界面命令

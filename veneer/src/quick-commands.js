@@ -299,6 +299,7 @@ const DEFAULT_COMMANDS = [
   { label: '计划', prompt: '', color: 'plan', skill: 'plan' },
   { label: '评审', prompt: '', color: 'plan', skill: 'requesting-code-review' },
   { label: '审查', prompt: '', color: 'plan', skill: 'review' },
+  { label: '确认问题', prompt: '逐条核验 reviewer 给出的意见是否真的存在，给出证据，不成立就说明；只确认，不要修改。', color: 'debug' },
   { label: '精简', prompt: '', color: 'spec', skill: 'simplify-code' },
   { label: '复盘', prompt: '', color: 'spec', skill: 'refine' },
   { label: '盘点', prompt: '', color: 'spec', skill: 'codebase-inspection' },

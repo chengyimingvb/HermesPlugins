@@ -536,13 +536,13 @@ def launch_editor(repo: str, path: str, cwd: str, editor: str = "auto") -> dict[
     bridge = _bridge()
     if editor in ("auto", "winc"):
         winc = bridge.winc_exe()
-        # Winc's --launcher returns once its window is up, so the pid here is not the GUI's
-        # and only VS Code (``-g``, its gutter shows what changed) can be raised by pid.
         # A registered Winc that cannot start (corrupt, blocked by AV) is still no editor,
-        # so this door hands the file to VS Code rather than reporting a failure.
+        # so this door hands the file to VS Code rather than reporting a failure. The
+        # spawner schedules the raise: --launcher starts winc.exe as its child, which the
+        # raise finds as a descendant of the launcher pid.
         if winc:
             try:
-                bridge.spawn_editor(winc, ["--launcher", target], top, front=False)
+                bridge.spawn_editor(winc, ["--launcher", target], top)
                 return {"launched": True, "editor": "winc", "exe": winc, "path": target}
             except OSError:
                 pass
@@ -550,17 +550,17 @@ def launch_editor(repo: str, path: str, cwd: str, editor: str = "auto") -> dict[
         devenv = bridge.devenv_exe()
         # /edit opens the file in the instance that is already running (inside the solution
         # it has), and starts one when there is none. A cold start takes far longer than VS
-        # Code's, so the raise waits 30s for devenv's window instead of 2s.
+        # Code's, so the raise waits 30s for devenv's window instead of the default.
         if devenv:
             try:
-                bridge.spawn_editor(devenv, ["/edit", target], top, front=True,
+                bridge.spawn_editor(devenv, ["/edit", target], top,
                                     front_timeout=30.0)
                 return {"launched": True, "editor": "visualstudio", "exe": devenv,
                         "path": target}
             except OSError:
                 pass
     exe = bridge.code_exe()
-    bridge.spawn_editor(exe, ["-g", target], top, front=True)
+    bridge.spawn_editor(exe, ["-g", target], top)
     return {"launched": True, "editor": "vscode", "exe": exe, "path": target}
 
 

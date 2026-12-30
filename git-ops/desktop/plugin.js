@@ -131,7 +131,11 @@ const OPEN_EDITOR_CHOICES = EDITOR_CHOICES.filter((id) => id !== 'auto')
 // The dropdown's label keys, in EDITOR_CHOICES order — one map, so the menu and the stored
 // record can never disagree about which choice is listed or in effect.
 const EDITOR_LABELS = { auto: 'settings.editorAuto', winc: 'settings.editorWinc', vscode: 'settings.editorVscode', visualstudio: 'settings.editorVisualstudio' }
-const PREF_DEFAULTS = { ignoreSuffixes: '.meta', editor: 'auto', browserOpen: true, browserSuffixes: '.html, .htm', openWith: [], pollSeconds: 5, scanDepth: 6 }
+// 点击变更行首先尝试的打开方式（Settings ▸ Plugins ▸ Git Ops）；其余方式按
+// TortoiseGit → 编辑器 → 面板内 diff 的固定顺序回退。
+const ROW_CLICK_CHOICES = ['tgit', 'diff', 'editor']
+const ROW_CLICK_LABELS = { tgit: 'settings.rowClickTgit', diff: 'settings.rowClickDiff', editor: 'settings.rowClickEditor' }
+const PREF_DEFAULTS = { ignoreSuffixes: '.meta', editor: 'auto', changeClick: 'tgit', browserOpen: true, browserSuffixes: '.html, .htm', openWith: [], pollSeconds: 5, scanDepth: 6 }
 const POLL_MIN_S = 2
 const POLL_MAX_S = 120
 const DEPTH_MIN = 1
@@ -163,6 +167,7 @@ function readPrefs() {
       ? raw.ignoreSuffixes
       : PREF_DEFAULTS.ignoreSuffixes,
     editor: EDITOR_CHOICES.includes(raw.editor) ? raw.editor : PREF_DEFAULTS.editor,
+    changeClick: ROW_CLICK_CHOICES.includes(raw.changeClick) ? raw.changeClick : PREF_DEFAULTS.changeClick,
     browserOpen: typeof raw.browserOpen === 'boolean' ? raw.browserOpen : PREF_DEFAULTS.browserOpen,
     browserSuffixes: typeof raw.browserSuffixes === 'string'
       ? raw.browserSuffixes
@@ -187,6 +192,7 @@ function savePrefs(next) {
   const clean = {
     ignoreSuffixes: String(merged.ignoreSuffixes || ''),
     editor: EDITOR_CHOICES.includes(merged.editor) ? merged.editor : PREF_DEFAULTS.editor,
+    changeClick: ROW_CLICK_CHOICES.includes(merged.changeClick) ? merged.changeClick : PREF_DEFAULTS.changeClick,
     browserOpen: typeof merged.browserOpen === 'boolean' ? merged.browserOpen : PREF_DEFAULTS.browserOpen,
     browserSuffixes: String(merged.browserSuffixes || ''),
     openWith: normalizeOpenWithRules(merged.openWith),
@@ -590,6 +596,11 @@ const MESSAGES = {
       editorWinc: 'Winc',
       editorVscode: 'VS Code',
       editorVisualstudio: 'Visual Studio',
+      rowClickLabel: '点击变更行首先打开',
+      rowClickHint: '先试所选方式，失败后按 TortoiseGit → 编辑器 → 面板内 diff 的顺序回退；未跟踪文件跳过 TortoiseGit',
+      rowClickTgit: 'TortoiseGit',
+      rowClickDiff: '面板内 diff',
+      rowClickEditor: '编辑器',
       ignoreLabel: '忽略的后缀（逗号分隔）',
       ignoreHint: '文件搜索里隐藏这些后缀，如 .meta 用于 Unity 工程',
       browserToggle: '点击时用浏览器打开',
@@ -788,6 +799,11 @@ const MESSAGES = {
       editorWinc: 'Winc',
       editorVscode: 'VS Code',
       editorVisualstudio: 'Visual Studio',
+      rowClickLabel: 'First door when clicking a changed row',
+      rowClickHint: 'Tries this first, then falls back in the order TortoiseGit → editor → in-pane diff; untracked rows skip TortoiseGit',
+      rowClickTgit: 'TortoiseGit',
+      rowClickDiff: 'In-pane diff',
+      rowClickEditor: 'Editor',
       ignoreLabel: 'Ignored suffixes (comma separated)',
       ignoreHint: 'Hidden from file search, e.g. .meta for Unity projects',
       browserToggle: 'Open in the browser on click',
@@ -2736,28 +2752,38 @@ function GitPane() {
     if (!await openWithSystem(repo, path)) toast(t('toast.openWithFailed', path), 'error')
   }, [repo, base, prefs.openWith, t, toast])
 
-  // Row click: TortoiseGit's own window → the file in the chosen editor → the in-pane
-  // dialog. Any /tgit failure falls through (not installed, a path it
-  // refuses, a transient backend error), and a binary has no text diff at all, so the
-  // editor is the door that always has the file itself to show.
+  // Row click: the door chosen in Settings ▸ Plugins ▸ Git Ops first (the default is
+  // TortoiseGit's own window), then the remaining doors in their fixed order — TortoiseGit
+  // → the file in the chosen editor → the in-pane dialog. Any /tgit failure falls through
+  // (not installed, a path it refuses, a transient backend error), and a binary has no text
+  // diff at all, so the editor is the door that always has the file itself to show.
   // A page goes to the browser first: it renders, and the editor adds nothing there. The one
   // exception is a deleted row (`code` carries a 'D' in its XY pair) — there is no file to hand
   // over, so its deletion diff stays the answer. An untracked row ('??') is known to have no
-  // index entry, which is exactly what /tgit probes for: skipping it there saves the round
-  // trip plus the git spawn behind that refusal.
+  // index entry, which is exactly what /tgit probes for: it never enters that chain.
   const openItem = useCallback(async (path, code) => {
     if (!repo) return
     if (!isDeletedCode(code) && isBrowserFile(path, browserSuffixes) && await openWithSystem(repo, path)) return
-    for (const route of code === '??' ? ['/open', '/vscode'] : ['/tgit', '/open', '/vscode']) {
-      try {
-        await api(route, { repo, path, cwd: base || repo, editor: prefs.editor })
+    const untracked = code === '??'
+    const chain = []
+    for (const door of [prefs.changeClick, 'tgit', 'editor', 'diff']) {
+      if (!chain.includes(door) && !(untracked && door === 'tgit')) chain.push(door)
+    }
+    for (const door of chain) {
+      if (door === 'diff') {
+        await openDiff(path, untracked)
         return
-      } catch (err) {
-        console.warn(`[git-ops] ${route} unavailable:`, err.message)
+      }
+      for (const route of door === 'editor' ? ['/open', '/vscode'] : ['/tgit']) {
+        try {
+          await api(route, { repo, path, cwd: base || repo, editor: prefs.editor })
+          return
+        } catch (err) {
+          console.warn(`[git-ops] ${route} unavailable:`, err.message)
+        }
       }
     }
-    await openDiff(path, code === '??')
-  }, [repo, base, browserSuffixes, prefs.editor, openDiff])
+  }, [repo, base, browserSuffixes, prefs.editor, prefs.changeClick, openDiff])
 
   // TortoiseGit 仓库级对话框（日志/版本库状态/修订图…）：/tgit-command 在仓库根上启
   // `/command:<name>`。失败只提示，不回退到面板内窗口——这是本地 GUI 而非 git 操作。
@@ -3467,6 +3493,37 @@ function SettingsPage() {
           })
         ] }),
         jsx('span', { className: 'text-xs', style: MUTED, children: t('settings.editorHint') })
+      ] }),
+      jsxs('div', { className: 'flex flex-col gap-1', children: [
+        jsx('span', { className: 'text-xs font-medium', children: t('settings.rowClickLabel') }),
+        jsxs(DropdownMenu, { children: [
+          jsx(DropdownMenuTrigger, {
+            asChild: true,
+            children: jsx(Button, {
+              size: 'sm',
+              variant: 'secondary',
+              className: 'min-w-40 justify-between',
+              children: [
+                jsx('span', { children: t(ROW_CLICK_LABELS[draft.changeClick] || ROW_CLICK_LABELS.tgit) }),
+                jsx(Codicon, { name: 'chevron-down', size: '0.7rem' })
+              ]
+            })
+          }),
+          jsx(DropdownMenuContent, {
+            align: 'start',
+            className: 'min-w-44',
+            children: ROW_CLICK_CHOICES.map((id) => jsxs(DropdownMenuItem, {
+              onSelect: () => setDraft((prev) => ({ ...prev, changeClick: id })),
+              children: [
+                jsx('span', { className: 'flex-1 truncate', children: t(ROW_CLICK_LABELS[id]) }),
+                id === draft.changeClick
+                  ? jsx(Codicon, { name: 'check', size: '0.75rem', className: 'text-(--ui-text-tertiary)' })
+                  : null
+              ]
+            }, id))
+          })
+        ] }),
+        jsx('span', { className: 'text-xs', style: MUTED, children: t('settings.rowClickHint') })
       ] }),
       jsxs('div', { className: 'flex flex-col gap-1', children: [
         jsx('span', { className: 'text-xs font-medium', children: t('settings.openWithLabel') }),

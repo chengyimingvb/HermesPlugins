@@ -49,8 +49,8 @@ description: >-
   (DOM seam; no render slot exists outside the card; chips wrap into 2, 3… rows
   when a row fills up, the dock row growing with them, and a close button at the right,
   rising in over 140 ms and off under prefers-reduced-motion; default 执行,
-  修复, 旁问, 计划, 评审, 审查, 精简, 复盘, 盘点 plus 继续, 问答, 修改, 初始化, 后台,
-  提交并推送)
+  修复, 旁问, 计划, 评审, 审查, 精简, 复盘, 盘点 plus 继续, 确认问题, 问答, 修改,
+  初始化, 后台, 提交并推送)
   and appends the picked command's chip token (its own label, quoted when it
   holds whitespace, plus a trailing space) as a new paragraph of the composer
   whose button opened it (host.composer.getDraft -> setDraft: session id, or

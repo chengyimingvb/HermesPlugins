@@ -444,13 +444,15 @@ def main() -> int:
 
         raised = []
         raise_timeouts = []
+        raise_names = []
 
-        def record(pid, timeout=2.0):
+        def record(pid, timeout=bridge.RAISE_TIMEOUT, names=(), preexisting=()):
             raised.append(pid)
             raise_timeouts.append(timeout)
+            raise_names.append(tuple(names))
 
-        real_raise, real_os = bridge.raise_window_to_front, bridge.os
-        bridge.raise_window_to_front = record
+        real_raise, real_os = bridge._start_raise, bridge.os
+        bridge._start_raise = record
         bridge.subprocess = FakeSubprocess
         bridge.tgit_exe = lambda: r"C:\Program Files\TortoiseGit\bin\TortoiseGitProc.exe"
         try:
@@ -462,6 +464,9 @@ def main() -> int:
                   len(args) == 4 and args[1] == "/command:diff" and args[2].startswith("/path:")
                   and args[2].lower().replace("\\", "/").endswith("readme.txt"), args)
             check("POST /tgit raises the window it opened", raised == [4242], raised)
+            check("the TortoiseGit raise names TortoiseGitMerge, the window's real owner",
+                  "tortoisegitmerge.exe" in raise_names[-1] and raise_timeouts[-1] == 10.0,
+                  f"names={raise_names} timeout={raise_timeouts}")
             check("GET /tgit is gone (no side effect on prefetch)",
                   client.get(f"{BASE}/tgit", params={"repo": ".", "path": "readme.txt"}).status_code == 405)
 
@@ -525,8 +530,9 @@ def main() -> int:
                   len(args) == 3 and args[1] == "--launcher"
                   and os.path.isabs(args[2])
                   and args[2].lower().replace("\\", "/").endswith("readme.txt"), args)
-            check("POST /open spawns exactly one editor and does not raise Winc's pid",
-                  len(calls) == 1 and raised == [], f"calls={calls} raised={raised}")
+            check("POST /open also schedules a raise for Winc (the launcher's child owns the window)",
+                  len(calls) == 1 and raised == [4242] and raise_names[-1] == ("winc.exe",),
+                  f"calls={calls} raised={raised} names={raise_names}")
 
             # Settings ▸ Plugins ▸ Open files with: an explicit VS Code choice must skip the
             # Winc probe entirely, or that setting only pretends to be honoured.
@@ -564,7 +570,8 @@ def main() -> int:
             # A cold Visual Studio builds its window far later than VS Code: the raise has to
             # poll longer, or a first-open lands behind Hermes.
             check("POST /open waits longer for devenv's cold window than for VS Code's",
-                  raise_timeouts == [30.0], raise_timeouts)
+                  raise_timeouts == [30.0] and raise_names[-1] == ("devenv.exe",),
+                  f"{raise_timeouts} {raise_names}")
 
             # No Visual Studio on this machine is no dead end: same door, VS Code.
             calls.clear()
@@ -636,6 +643,9 @@ def main() -> int:
                   and os.path.isabs(args[2])
                   and args[2].lower().replace("\\", "/").endswith("readme.txt"), args)
             check("POST /open raises the VS Code window it opened", raised == [4242], raised)
+            check("the VS Code raise waits the cold-start timeout and names the executable",
+                  raise_timeouts[-1] == 10.0 and raise_names[-1] == ("code.exe",),
+                  f"{raise_timeouts} {raise_names}")
 
             # A Winc that is installed but cannot start (corrupt, blocked by AV) is still
             # no editor: the same door must hand the file to VS Code, not report a failure.
@@ -701,19 +711,77 @@ def main() -> int:
                     return getattr(os, item)
 
             calls.clear()
+            raised.clear()
             bridge.os = _PosixOs()
             bridge.winc_exe = lambda: None
             bridge.code_exe = lambda: "/usr/bin/code"
-            bridge.raise_window_to_front = lambda pid: (
-                _ for _ in ()).throw(ModuleNotFoundError("No module named win32gui"))
+            # A real _start_raise, not the recording stub: on posix it must schedule nothing.
+            bridge._start_raise = real_raise
             r = {}
             try:
                 r = client.post(f"{BASE}/open",
                                 json={"repo": ".", "path": "readme.txt", "cwd": work}).json()
             finally:
-                bridge.os, bridge.raise_window_to_front = real_os, record
-            check("POST /open on posix reports the launch without the win32 helper",
-                  r.get("ok") and r["data"]["launched"] and len(calls) == 1, r)
+                bridge.os, bridge._start_raise = real_os, record
+            check("POST /open on posix reports the launch without scheduling a raise",
+                  r.get("ok") and r["data"]["launched"] and len(calls) == 1 and raised == [], r)
+
+            # 窗口归属（实测根因）：raise 按启动 pid 找窗口会在三种情况下落空，_target_window
+            # 必须覆盖它们；纯函数注入进程表与窗口列表即可验证，不弹任何窗口。
+            pick = bridge._target_window
+            # TortoiseGitProc (100) 已退出，diff 窗口在它启动的 TortoiseGitMerge (200) 下。
+            table = {100: (1, "tortoisegitproc.exe"), 200: (100, "tortoisegitmerge.exe"),
+                     500: (1, "other.exe")}
+            check("a window of the launch's child process is picked after the launcher exits",
+                  pick(100, ("tortoisegitproc.exe", "tortoisegitmerge.exe"), table,
+                       [(900, 500), (200, 100)]) == 200)
+            # VS Code 复用已运行实例：新进程 (300) 已退出且无子进程，窗口属于旧的 Code.exe (400)。
+            table2 = {400: (1, "code.exe"), 500: (1, "other.exe")}
+            check("an exited launcher falls back to the running instance of the same exe",
+                  pick(300, ("code.exe",), table2, [(900, 500), (800, 400)],
+                       frozenset({800})) == 800)
+            check("an exited launcher never raises a window of another executable",
+                  pick(300, ("code.exe",), table2, [(900, 500)]) is None)
+            # 复用实例的第二个 Code.exe 实测会活着（IPC 客户端）而不建窗口：当同 exe 的旧窗口在
+            # 启动前就可见时，经过 settle 就选它；没到 settle 或窗口是启动后新建的另说。
+            table3 = {300: (1, "code.exe"), 400: (1, "code.exe")}
+            check("a still-running launcher does not fall back to a pre-existing window too early",
+                  pick(300, ("code.exe",), table3, [(800, 400)], frozenset({800}), False) is None)
+            check("a still-running launcher settles for the pre-existing same-exe window once ready",
+                  pick(300, ("code.exe",), table3, [(800, 400)], frozenset({800}), True) == 800)
+            check("a still-running launcher still matches its own window before settling",
+                  pick(300, ("code.exe",), table3, [(800, 400), (700, 300)], frozenset({800}),
+                       False) == 700)
+            check("a same-exe window created after the spawn counts immediately",
+                  pick(300, ("code.exe",), table3, [(800, 400)], frozenset(), False) == 800)
+
+            # 唤醒在工作线程里等窗口：HTTP 请求不能为冷启动的等待买单。
+            import threading as _threading
+            import time as _time
+            started = _threading.Event()
+            release = _threading.Event()
+            seen_threads = []
+            real_foreground_raise = bridge.raise_window_to_front
+
+            def slow_raise(pid, timeout=0, names=(), preexisting=()):
+                seen_threads.append(_threading.current_thread().name)
+                started.set()
+                release.wait(2)
+
+            bridge.raise_window_to_front = slow_raise
+            try:
+                t0 = _time.time()
+                real_raise(4242, 1.0, ("code.exe",))
+                elapsed = _time.time() - t0
+                started_before_return = elapsed < 0.5
+            finally:
+                release.set()
+                bridge.raise_window_to_front = real_foreground_raise
+            check("_start_raise returns before the raise worker finishes",
+                  started_before_return and started.wait(2), f"elapsed={elapsed:.2f}")
+            check("_start_raise runs the raise on a background thread",
+                  bool(seen_threads) and seen_threads[0] != _threading.current_thread().name,
+                  seen_threads)
 
             # The resolver must take the installer's own registration, never a `code`
             # from PATH: a VS Code fork (Qoder, Cursor) usually owns that name.
@@ -919,7 +987,7 @@ def main() -> int:
             bridge.subprocess, bridge.tgit_exe, bridge.code_exe = real_subprocess, real_exe, real_code
             bridge.winc_exe = real_winc
             bridge.devenv_exe = real_devenv
-            bridge.raise_window_to_front, bridge.os = real_raise, real_os
+            bridge._start_raise, bridge.os = real_raise, real_os
         # Hermes 项目下拉：GET /projects 与桌面侧栏同源 —— 调 core 自己的侧栏项目树
         # （get_profiles_projects_tree，即 GET /api/profiles/projects/tree 的处理函数），
         # 聚合所有 profile 的声明项目 + 会话派生的自动项目，按文件夹合并；这里把它 stub 掉，
