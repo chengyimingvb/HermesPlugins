@@ -8049,6 +8049,7 @@ async function quickCommandsChecks() {
     'settings.skillHint',
     ...api.CHIP_COLOR_KEYS.map(key => `settings.colors.${key}`),
     'button.save',
+    'button.fill',
     'button.reset',
     'toast.saved'
   ]
@@ -8078,7 +8079,7 @@ async function quickCommandsChecks() {
     Array.isArray(api.readPrefsFrom({ commands: [] }).commands) && api.readPrefsFrom({ commands: [] }).commands.length === 0
   )
   check(
-    'a stored record from before the empty-prompt defaults is migrated once: shipped bound prompts clear, user edits stay',
+    'a stored record from before the empty-prompt defaults is migrated once: shipped bound prompts clear, user edits stay, missing shipped defaults are added',
     (() => {
       const legacy = api.readPrefsFrom({
         commands: [
@@ -8092,16 +8093,43 @@ async function quickCommandsChecks() {
       })
 
       return (
-        legacy.promptDefaults === 2 &&
+        legacy.promptDefaults === 3 &&
         JSON.stringify(legacy.commands.map(command => [command.label, command.prompt])) ===
           JSON.stringify([
+            ['执行', '执行'],
+            ['继续', '继续。'],
             ['修复', ''],
+            ['旁问', ''],
             ['计划', ''],
             ['评审', '评审一下当前改动，重点看并发。'],
+            ['审查', ''],
+            ['确认问题', '逐条核验 reviewer 给出的意见是否真的存在，给出证据，不成立就说明；只确认，不要修改。'],
+            ['精简', ''],
+            ['复盘', ''],
             ['盘点', '盘点这个仓库的代码量与依赖。'],
             ['问答', '只读回答，不做修改：'],
+            ['修改', '按下面说的修改：'],
+            ['初始化', ''],
+            ['后台', ''],
+            ['提交并推送', '提交并推送当前对话修改/增加/删除的文件。'],
             ['自定义', '自定提示。']
           ])
+      )
+    })()
+  )
+  check(
+    'a marked record also gains the defaults shipped since (审查 / 确认问题) once',
+    (() => {
+      const upgraded = api.readPrefsFrom({
+        promptDefaults: 2,
+        commands: [{ label: '修复', prompt: '', color: 'debug', skill: 'systematic-debugging' }]
+      })
+
+      return (
+        upgraded.promptDefaults === 3 &&
+        upgraded.commands.length === 16 &&
+        upgraded.commands.some(command => command.label === '审查' && command.skill === 'review') &&
+        upgraded.commands.some(command => command.label === '确认问题' && !command.skill)
       )
     })()
   )
@@ -8109,17 +8137,18 @@ async function quickCommandsChecks() {
     'a stamped record is never migrated again, even if a legacy prompt is typed back in',
     (() => {
       const typed = api.readPrefsFrom({
-        promptDefaults: 2,
+        promptDefaults: 3,
         commands: [{ label: '修复', prompt: '修复这个问题。', color: 'debug', skill: 'systematic-debugging' }]
       })
 
-      return typed.promptDefaults === 2 && typed.commands[0].prompt === '修复这个问题。'
+      return typed.promptDefaults === 3 && typed.commands[0].prompt === '修复这个问题。'
     })()
   )
   check(
     'invalid rows are dropped, valid ones trimmed, unknown colours fall back to neutral',
     JSON.stringify(
       api.readPrefsFrom({
+        promptDefaults: 3,
         commands: [
           { label: ' A ', prompt: ' P ', category: ' 分组 ', color: 'blue' },
           { label: '', prompt: 'x' },
@@ -8138,6 +8167,7 @@ async function quickCommandsChecks() {
     'duplicate labels drop the later row, stored name fields are ignored, chip tokens quote whitespace labels',
     JSON.stringify(
       api.readPrefsFrom({
+        promptDefaults: 3,
         commands: [
           { label: '执行', name: 'exec', prompt: '执行' },
           { label: '修复', prompt: '修复。' },
@@ -8585,7 +8615,7 @@ async function quickCommandsChecks() {
   check(
     'savePrefs writes normalized commands into the namespaced prefs record',
     JSON.stringify(storageData.prefs) ===
-      JSON.stringify({ commands: [{ label: '执行', prompt: '按方案执行', color: 'neutral', skill: '' }], promptDefaults: 2 }) &&
+      JSON.stringify({ commands: [{ label: '执行', prompt: '按方案执行', color: 'neutral', skill: '' }], promptDefaults: 3 }) &&
       JSON.stringify(saved) === JSON.stringify(storageData.prefs)
   )
   check('savePrefs({}) keeps the stored commands instead of wiping them', api.savePrefs({}).commands.length === 1)
@@ -8705,6 +8735,35 @@ async function quickCommandsChecks() {
       settingsButton(settingsTree, 'commands.settings.edit').length === 2
   )
 
+  // 补齐默认: the shipped defaults the list lacks come in, user rows stay.
+  api.savePrefs({
+    commands: [
+      { label: '甲', prompt: '提示 A', color: 'ask' },
+      { label: '修复', prompt: '我的修复提示', color: 'debug', skill: 'systematic-debugging' },
+      { label: '乙', prompt: '提示 B', color: 'debug', skill: 'git-ops' }
+    ]
+  })
+  settingsCells = []
+  settingsTree = renderSettings()
+  check(
+    'settings page offers a 补齐默认 button next to 保存 / 恢复默认',
+    settingsButton(settingsTree, 'commands.button.fill').length === 1 &&
+      settingsButton(settingsTree, 'commands.button.save').length === 1 &&
+      settingsButton(settingsTree, 'commands.button.reset').length === 1
+  )
+  settingsButton(settingsTree, 'commands.button.fill')[0].props.onClick()
+  const filled = api.readPrefsFrom(storageData.prefs).commands
+  check(
+    '补齐默认 adds the shipped defaults the list lacks, keeps a same-named row as edited, custom rows last',
+    filled.length === 18 &&
+      filled.map(command => command.label).join(',') ===
+        api.PREF_DEFAULTS.commands.map(command => command.label).join(',') + ',甲,乙' &&
+      filled.find(command => command.label === '修复').prompt === '我的修复提示' &&
+      filled.some(command => command.label === '审查' && command.skill === 'review') &&
+      filled.some(command => command.label === '确认问题' && !command.skill) &&
+      filled.find(command => command.label === '乙').skill === 'git-ops'
+  )
+
   // ── skill binding: coercion, catalog parse, hoist on send, tooltip ───────
   check(
     'the skill field is coerced: padding and leading slashes dropped, whitespace rejected, clamped',
@@ -8723,6 +8782,7 @@ async function quickCommandsChecks() {
         Boolean(bare) && bare.prompt === '' && bare.skill === 'docx' &&
         api.normalizeCommand({ label: 'C', prompt: '', skill: '' }) === null &&
         api.readPrefsFrom({
+          promptDefaults: 3,
           commands: [{ label: 'D', prompt: '', skill: 'docx' }, { label: 'E', prompt: '', skill: '' }]
         }).commands.length === 1
       )

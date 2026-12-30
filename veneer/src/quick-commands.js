@@ -57,9 +57,12 @@
  * reader coerces every field (label, prompt, palette colour, skill): a
  * hand-edited record cannot poison the panel, and an empty list is
  * a real value ("no commands"), never a fallback to the defaults. A record
- * without the `promptDefaults` stamp is migrated once: rows still carrying a
- * shipped skill-bound default's exact skill + prompt lose that prompt, while
- * rows the user edited keep theirs.
+ * stamped by an older build is migrated once: rows still carrying a shipped
+ * skill-bound default's exact skill + prompt lose that prompt, then the
+ * shipped defaults the record predates (a label it does not hold yet) are
+ * added in DEFAULT_COMMANDS order — rows the user edited or added keep
+ * their own fields and follow at the end. The settings page's 补齐默认 button
+ * runs that same top-up on the edited list on demand (nothing removed).
  *
  * Plain ESM; only react / react/jsx-runtime / @hermes/plugin-sdk resolve.
  */
@@ -345,7 +348,7 @@ const MESSAGES = {
         background: 'Background（品红）'
       }
     },
-    button: { save: '保存', reset: '恢复默认' },
+    button: { save: '保存', fill: '补齐默认', reset: '恢复默认' },
     toast: { saved: '已保存' }
   },
   en: {
@@ -377,7 +380,7 @@ const MESSAGES = {
         background: 'Background (magenta)'
       }
     },
-    button: { save: 'Save', reset: 'Reset' },
+    button: { save: 'Save', fill: 'Add missing defaults', reset: 'Reset' },
     toast: { saved: 'Saved' }
   }
 }
@@ -524,8 +527,9 @@ const LEGACY_BOUND_PROMPTS = {
 }
 
 /** Stored-prefs version stamped into the record: 2 = skill-bound defaults carry
- *  an empty prompt and the legacy paired prompts have been cleared. */
-const PROMPT_DEFAULTS_VERSION = 2
+ *  an empty prompt and the legacy paired prompts have been cleared; 3 = the
+ *  shipped defaults the record predates have been added. */
+const PROMPT_DEFAULTS_VERSION = 3
 
 /** One-shot migration: clear the prompt of a row that still holds a legacy
  *  default (label + skill + prompt all as shipped). */
@@ -539,13 +543,38 @@ function migrateBoundPrompts(commands) {
   })
 }
 
+/** One-shot migration: add every shipped default a saved record predates. A
+ *  row with the same label stays as the user left it, in DEFAULT_COMMANDS
+ *  order; the rows of the user's own follow at the end. */
+function migrateAddedDefaults(commands) {
+  // An empty list is a real value ("no commands") — never refilled.
+  if (!commands.length) {
+    return commands
+  }
+
+  const kept = new Map(commands.map(command => [command.label, command]))
+  const shippedLabels = new Set(PREF_DEFAULTS.commands.map(command => command.label))
+  const merged = PREF_DEFAULTS.commands.map(command => kept.get(command.label) || { ...command })
+
+  for (const command of commands) {
+    if (!shippedLabels.has(command.label)) {
+      merged.push(command)
+    }
+  }
+
+  return merged.slice(0, MAX_COMMANDS)
+}
+
+function migrateRecord(commands) {
+  return migrateAddedDefaults(migrateBoundPrompts(commands))
+}
+
 function readPrefsFrom(raw) {
   const source = raw && typeof raw === 'object' ? raw : {}
   const commands = normalizeCommands(source.commands)
 
   return {
-    commands:
-      source.promptDefaults === PROMPT_DEFAULTS_VERSION ? commands : migrateBoundPrompts(commands),
+    commands: source.promptDefaults === PROMPT_DEFAULTS_VERSION ? commands : migrateRecord(commands),
     promptDefaults: PROMPT_DEFAULTS_VERSION
   }
 }
@@ -1597,6 +1626,15 @@ function SettingsPage() {
               host.notify({ kind: 'success', message: t('toast.saved') })
             },
             children: t('button.save')
+          }),
+          jsx(Button, {
+            size: 'sm',
+            variant: 'secondary',
+            onClick: () => {
+              setDraft(savePrefs({ ...draft, commands: migrateAddedDefaults(draft.commands) }))
+              setEditing(null)
+            },
+            children: t('button.fill')
           }),
           jsx(Button, {
             size: 'sm',
