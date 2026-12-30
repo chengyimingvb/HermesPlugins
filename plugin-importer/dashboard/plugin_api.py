@@ -42,10 +42,6 @@ _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _WINDOWS_DEVICE = re.compile(r"^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|CLOCK\$|COM[0-9¹²³]|LPT[0-9¹²³])(?:\..*)?$", re.IGNORECASE)
 _SKIP_DIRS = frozenset({"tests", "__pycache__", "node_modules", ".git", ".venv", ".mypy_cache", ".pytest_cache"})
 _SKIP_DIRS_NORMCASE = frozenset(os.path.normcase(s) for s in _SKIP_DIRS)
-# Python 3.12+ exposes Path.is_junction / os.path.isjunction; 3.11 has neither. Probed
-# once at import so tests can simulate a 3.11 interpreter by flipping these off.
-_HAS_PATH_IS_JUNCTION = callable(getattr(Path, "is_junction", None))
-_HAS_OS_ISJUNCTION = callable(getattr(os.path, "isjunction", None))
 _FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 _MARKER = ".hermes-package.json"
 _SWAP_LOCKS: WeakValueDictionary[str, threading.RLock] = WeakValueDictionary()
@@ -136,9 +132,8 @@ def _pop_home(token) -> None:
 
 
 def _valid_name(raw: object) -> str:
-    name = str(raw or "").strip()
-    if (not name or not _NAME_RE.fullmatch(name) or name.endswith(".")
-            or name.upper() in ("CON", "PRN", "AUX", "NUL") or _WINDOWS_DEVICE.match(name)):
+    name = raw.strip() if isinstance(raw, str) else ""
+    if not _NAME_RE.fullmatch(name) or name.endswith(".") or _WINDOWS_DEVICE.match(name):
         raise ValueError(f"无效的插件名: {raw!r}")
     return name
 
@@ -156,37 +151,29 @@ def _parse_manifest(text: str) -> dict[str, Any]:
 
         safe_load = _yaml.safe_load
     data = safe_load(text)
-    return data if isinstance(data, dict) else {}
+    if not isinstance(data, dict):
+        raise ValueError("plugin.yaml 顶层必须是键值映射")
+    return data
+
+
+def _entry_mode(info: os.stat_result) -> int:
+    # NTFS junctions can look like ordinary directories. The reparse bit is
+    # available even on Python 3.11 and already cached on Windows DirEntry.
+    if getattr(info, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT:
+        return stat.S_IFLNK
+    return info.st_mode
+
+
+def _path_mode(path: Path) -> int:
+    """Classify in one no-follow lookup. Unreadable paths must not look absent."""
+    try:
+        return _entry_mode(os.lstat(path))
+    except FileNotFoundError:
+        return 0
 
 
 def _is_reparse_link(path: Path) -> bool:
-    """True for a symlink or a Windows directory junction (reparse point).
-
-    ``Path.is_symlink()`` is False for an NTFS junction, so checking only symlinks let
-    a junction carry an outside directory into the scan/copy path. ``Path.is_junction``
-    and ``os.path.isjunction`` only exist on Python 3.12+; on 3.11 + Windows fall back
-    to the reparse-point attribute from ``os.lstat`` (available since Python 3.5).
-    """
-    try:
-        if path.is_symlink():
-            return True
-        if _HAS_PATH_IS_JUNCTION and path.is_junction():
-            return True
-        if _HAS_OS_ISJUNCTION and os.path.isjunction(path):
-            return True
-    except OSError:
-        # Fall through to lstat: a transient error on is_symlink must not hide a
-        # real directory from the scan, and a Windows reparse point is still
-        # visible on the file attributes.
-        pass
-    if os.name == "nt":
-        try:
-            attrs = getattr(os.lstat(path), "st_file_attributes", 0)
-        except OSError:
-            return False
-        if attrs & _FILE_ATTRIBUTE_REPARSE_POINT:
-            return True
-    return False
+    return stat.S_ISLNK(_path_mode(path))
 
 
 def _is_skipped_dir(name: str, skip: frozenset[str]) -> bool:
@@ -200,15 +187,20 @@ def _is_skipped_dir(name: str, skip: frozenset[str]) -> bool:
     return os.path.normcase(name) in {os.path.normcase(s) for s in skip}
 
 
-def _check_target(home: Path, target: Path) -> None:
-    """Never follow a link below a trusted home when reading or replacing a package."""
+def _check_target(home: Path, target: Path) -> int:
+    """Reject linked homes and descendants; return the final no-follow mode."""
     current = home
+    mode = _path_mode(current)
+    if stat.S_ISLNK(mode):
+        raise ValueError(f"目标路径包含链接: {current}")
     for part in target.relative_to(home).parts:
         if part == "..":
             raise ValueError(f"目标路径越界: {target}")
         current /= part
-        if _is_reparse_link(current):
+        mode = _path_mode(current)
+        if stat.S_ISLNK(mode):
             raise ValueError(f"目标路径包含链接: {current}")
+    return mode
 
 
 def _collect_files(src: Path, skip: frozenset[str], *, destination: bool = False,
@@ -216,28 +208,28 @@ def _collect_files(src: Path, skip: frozenset[str], *, destination: bool = False
     """Scan without following links. An incomplete scan must never drive a replacement."""
     found: list[tuple[str, Path]] = []
     reserved = os.path.normcase(reserved) if reserved else None
-    pending = [src]
+    pending = [(src, "")]
     while pending:
-        base = pending.pop()
+        base, prefix = pending.pop()
         # Unlike os.walk's default behaviour, scandir propagates unreadable directories.
         # DirEntry also caches Windows file attributes, including the junction bit.
         with os.scandir(base) as entries:
             children = sorted(entries, key=lambda entry: entry.name)
         for entry in children:
             path = base / entry.name
-            rel = path.relative_to(src).as_posix()
+            rel = prefix + entry.name
             if reserved and os.path.normcase(rel) == reserved:
                 continue
-            info = entry.stat(follow_symlinks=False)
-            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT:
+            mode = _entry_mode(entry.stat(follow_symlinks=False))
+            if stat.S_ISLNK(mode):
                 if destination:
                     raise ValueError(f"目标目录包含链接: {path}")
                 logger.warning("skip link %s", path)
                 continue
-            if stat.S_ISDIR(info.st_mode):
+            if stat.S_ISDIR(mode):
                 if not _is_skipped_dir(entry.name, skip):
-                    pending.append(path)
-            elif stat.S_ISREG(info.st_mode):
+                    pending.append((path, rel + "/"))
+            elif stat.S_ISREG(mode):
                 found.append((rel, path))
     return found
 
@@ -305,9 +297,12 @@ def _sync_dir(src: Path, dst: Path, *, skip: frozenset[str] = frozenset(),
         swapped = False
         rolled_back = False
         try:
+            created = {stage}
             for rel, source in files:
                 target = stage / rel
-                target.parent.mkdir(parents=True, exist_ok=True)
+                if target.parent not in created:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    created.add(target.parent)
                 shutil.copyfile(source, target)
             for name in preserve:
                 kept = dst / name
@@ -319,9 +314,15 @@ def _sync_dir(src: Path, dst: Path, *, skip: frozenset[str] = frozenset(),
             try:
                 os.rename(stage, dst)
                 swapped = True
-            except OSError:
-                if moved_old and not dst.exists():
-                    os.rename(backup, dst)
+            except OSError as swap_error:
+                if moved_old:
+                    try:
+                        if dst.exists():
+                            raise FileExistsError(f"目标已被占用: {dst}")
+                        os.rename(backup, dst)
+                    except OSError as rollback_error:
+                        raise OSError(f"换入失败 ({swap_error})，还原失败 ({rollback_error})，"
+                                      f"原副本保留在 {backup}") from rollback_error
                     rolled_back = True
                 raise
         except BaseException:
@@ -340,7 +341,11 @@ def _sync_dir(src: Path, dst: Path, *, skip: frozenset[str] = frozenset(),
 
 def _package_desktop_target(marker: Path, name: str, root: Path) -> Path | None:
     """``.hermes-package.json`` 指向的包内 ``desktop/`` 目录（仅当它是 ``<root>/.../plugins/<name>/desktop``）。"""
-    _check_target(root, marker)
+    mode = _check_target(root, marker)
+    if not mode:
+        return None
+    if not stat.S_ISREG(mode):
+        raise ValueError(f"{_MARKER} 不是普通文件: {marker}")
     try:
         info = json.loads(marker.read_text(encoding="utf-8-sig"))
     except FileNotFoundError:
@@ -352,26 +357,9 @@ def _package_desktop_target(marker: Path, name: str, root: Path) -> Path | None:
     if (candidate is None or not candidate.is_absolute() or not candidate.is_relative_to(root)
             or Path(*candidate.relative_to(root).parts[-3:]) != Path("plugins") / name / "desktop"):
         raise ValueError(f"{_MARKER} 的 source 不是本机插件包目录: {source!r}")
-    _check_target(root, candidate)
-    if not candidate.is_dir():
+    if not stat.S_ISDIR(_check_target(root, candidate)):
         raise ValueError(f"{_MARKER} 的 source 目录不存在: {candidate}")
     return candidate
-
-
-def _python_targets(name: str, active: Path, root: Path,
-                    selected: list[tuple[str, Path]] | None) -> list[tuple[str, Path]]:
-    """Python 半边的目标 ``[(profile 名, profile home)]``。
-
-    ``selected`` 给出时就是勾选的那些 profile（只装这些）；否则沿用旧行为：当前 profile，
-    外加默认根下已有同名包时同步更新一份。
-    """
-    if selected:
-        return list(selected)
-    targets = [(_home_label(active), active)]
-    root_pkg = root / "plugins" / name
-    if root_pkg.resolve(strict=False) != (active / "plugins" / name).resolve(strict=False) and root_pkg.exists():
-        targets.append(("default", root))
-    return targets
 
 
 def _import_one(src: Path, name: str, active: Path, root: Path, desktop_root: Path,
@@ -380,11 +368,9 @@ def _import_one(src: Path, name: str, active: Path, root: Path, desktop_root: Pa
     desktop_dir = src / "desktop"
     plugin_js = desktop_dir / "plugin.js"
     init_py = src / "__init__.py"
-    # A linked half (symlink or Windows junction) is not accepted either (README
-    # promises links are never followed); check the link BEFORE is_dir()/is_file().
-    has_desktop = (not _is_reparse_link(desktop_dir) and desktop_dir.is_dir()
-                   and not _is_reparse_link(plugin_js) and plugin_js.is_file())
-    has_python = not _is_reparse_link(init_py) and init_py.is_file()
+    # Never descend into a linked desktop/ to probe plugin.js.
+    has_desktop = stat.S_ISDIR(_path_mode(desktop_dir)) and stat.S_ISREG(_path_mode(plugin_js))
+    has_python = stat.S_ISREG(_path_mode(init_py))
     if not has_desktop and not has_python:
         item["notes"].append("既没有 desktop/plugin.js 也没有 __init__.py，已跳过")
         return item
@@ -422,12 +408,24 @@ def _import_one(src: Path, name: str, active: Path, root: Path, desktop_root: Pa
         skipped_targets: list[str] = []
         python_files = None
         source_root = src.resolve()
-        for label, home in _python_targets(name, active, root, selected):
+        # Legacy requests also refresh an existing default package. Delay its
+        # existence check until every component has been checked for links.
+        targets = selected or [(_home_label(active), active)]
+        if not selected and active != root:
+            targets.append(("default", root))
+        for label, home in targets:
             t = home / "plugins" / name
+            existed = False
             try:
-                _check_target(home, t)
-                existed = t.is_dir()
-                if source_root == t.resolve():
+                # A named home may itself be a junction, or sit below a linked
+                # profiles/ directory. Start at the shared root when possible.
+                mode = _check_target(root if home.is_relative_to(root) else home, t)
+                if not mode and not selected and home != active:
+                    continue
+                if mode and not stat.S_ISDIR(mode):
+                    raise NotADirectoryError(f"目标不是目录: {t}")
+                existed = bool(mode)
+                if existed and source_root == t.resolve():
                     skipped_targets.append(str(t))
                     report.append({"name": label, "target": str(t), "copied": False, "files": 0,
                                    "existed": existed, "inPlace": True})
@@ -445,7 +443,7 @@ def _import_one(src: Path, name: str, active: Path, root: Path, desktop_root: Pa
                                "existed": existed, "inPlace": False})
             except Exception as exc:  # noqa: BLE001 - one profile must not abort the rest
                 report.append({"name": label, "target": str(t), "copied": False, "files": 0,
-                               "existed": False, "inPlace": False,
+                               "existed": existed, "inPlace": False,
                                "error": f"{type(exc).__name__}: {exc}"})
                 item["notes"].append(f"Python 半边写入 {label} 失败: {type(exc).__name__}: {exc}")
         if report:
@@ -471,27 +469,22 @@ def _import_directory(directory: Path, active: Path, root: Path,
     ignored: list[str] = []
     errors: list[dict[str, str]] = []
 
-    # Symlinked/junction top-level directories are never followed (untrusted input);
-    # check the link BEFORE is_dir() so the target directory is never touched.
-    candidates = [p for p in directory.iterdir() if not _is_reparse_link(p)]
     found: list[Path] = []
-    for path in candidates:
-        try:
-            if path.is_dir():
-                found.append(path)
-        except OSError as exc:
-            errors.append({"dir": path.name, "error": f"{type(exc).__name__}: {exc}"})
+    with os.scandir(directory) as children:
+        for child in children:
+            if child.name.startswith(".") or _is_skipped_dir(child.name, _SKIP_DIRS):
+                continue
+            try:
+                if stat.S_ISDIR(_entry_mode(child.stat(follow_symlinks=False))):
+                    found.append(directory / child.name)
+            except OSError as exc:
+                errors.append({"dir": child.name, "error": f"{type(exc).__name__}: {exc}"})
     entries = sorted(found, key=lambda p: (p.name.lower(), p.name))
     seen: dict[str, str] = {}
     for entry in entries:
-        # Hidden and junk folder names are not plugins, even if they carry a plugin.yaml.
-        if entry.name.startswith(".") or _is_skipped_dir(entry.name, _SKIP_DIRS):
-            continue
         manifest_path = entry / "plugin.yaml"
         try:
-            manifest = (_read_manifest(entry)
-                        if (not _is_reparse_link(manifest_path) and manifest_path.is_file())
-                        else None)
+            manifest = _read_manifest(entry) if stat.S_ISREG(_path_mode(manifest_path)) else None
         except OSError as exc:
             errors.append({"dir": entry.name, "error": f"plugin.yaml 读取失败: {type(exc).__name__}: {exc}"})
             continue
@@ -502,7 +495,7 @@ def _import_directory(directory: Path, active: Path, root: Path,
             ignored.append(entry.name)
             continue
         try:
-            name = _valid_name(manifest.get("name") or entry.name)
+            name = _valid_name(manifest.get("name", entry.name))
         except ValueError as exc:
             errors.append({"dir": entry.name, "error": str(exc)})
             continue

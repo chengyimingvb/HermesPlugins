@@ -12,6 +12,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 PLUGIN_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PLUGIN_DIR))
@@ -622,7 +623,51 @@ class GitOpsTests(unittest.TestCase):
             gitops._run = real
         self.assertIn("ci-reuse.txt", out["files"])
         self.assertFalse([a for a in calls if "--name-only" in a], calls)
-        self.assertEqual([a[0] for a in calls], ["status", "diff", "diff", "log"], calls)
+        self.assertEqual([a[0] for a in calls], ["status", "log"], calls)
+
+    def test_commit_info_reads_only_selected_diff_columns(self):
+        """只有暂存、只有工作区和两者并存时，分别读取相应列，保留两段内容。"""
+        repo = self.fx.root / "prompt-columns"
+        run("init", "-b", "main", str(repo), env=self.fx.env)
+        self.fx.write(repo, "tracked", "index content\n")
+        run("add", "tracked", cwd=repo, env=self.fx.env)
+        model = FakeLlm()
+        with patch.object(gitops, "_run", wraps=gitops._run) as calls:
+            gitops.commit_info(".", ["tracked"], str(repo), model)
+            diffs = [c.args[0] for c in calls.call_args_list if c.args[0][0] == "diff"]
+            self.assertEqual(len(diffs), 1)
+            self.assertIn("--cached", diffs[0])
+            self.assertIn("+index content", model.prompt)
+        self.fx.write(repo, "tracked", "worktree content\n")
+        gitops.commit_info(".", ["tracked"], str(repo), model)
+        self.assertIn("+index content", model.prompt)
+        self.assertIn("+worktree content", model.prompt)
+        run("commit", "-m", "feat: initial commit", cwd=repo, env=self.fx.env)
+        with patch.object(gitops, "_run", wraps=gitops._run) as calls:
+            gitops.commit_info(".", ["tracked"], str(repo), model)
+            diffs = [c.args[0] for c in calls.call_args_list if c.args[0][0] == "diff"]
+            self.assertEqual(len(diffs), 1)
+            self.assertNotIn("--cached", diffs[0])
+            self.assertIn("+worktree content", model.prompt)
+
+    def test_commit_prompt_bounds_large_selections_without_losing_result_paths(self):
+        """截断模型输入时，后续批次不再启动 diff，返回值仍有完整文件列表。"""
+        names = ["ghp_" + "a" * 30] + [f"dir/item-{i:04d}.txt" for i in range(2000)]
+        files = [{"code": "MM", "path": name} for name in names]
+        model = FakeLlm()
+        history = subprocess.CompletedProcess([], 0, "long history" * 2000, "")
+        with (patch.object(gitops, "_ok", return_value="x" * 50000) as diff,
+              patch.object(gitops, "PATH_ARG_BUDGET", 512),
+              patch.object(gitops, "_run", return_value=history),
+              patch.object(gitops.os.path, "lexists", return_value=True)):
+            result = gitops._describe(str(self.fx.work), names, model, files)
+        self.assertEqual(diff.call_count, 1)
+        self.assertTrue(result["truncated"])
+        self.assertEqual(result["files"], names)
+        self.assertNotIn(names[0], model.prompt)
+        self.assertIn("more files", model.prompt)
+        self.assertLess(len(model.prompt), gitops.DIFF_BUDGET + gitops.PROMPT_FILES_BUDGET
+                        + gitops.PROMPT_HISTORY_BUDGET + 200)
 
     def test_commit_info_still_names_a_tracked_change(self):
         """复用 status 的清单不能丢已跟踪改动：两条 diff 之外仍有名字。"""
@@ -718,8 +763,39 @@ class GitOpsTests(unittest.TestCase):
         lib = next(r for r in listing["repos"] if r["path"].endswith("work/subs/lib"))
         self.assertEqual(lib["kind"], "submodule")
         self.assertTrue(lib["parent"].endswith("work"), lib)
-        without = gitops.scan([str(self.fx.work)], 6, False)
+        with patch.object(gitops, "_probe", wraps=gitops._probe) as probes:
+            without = gitops.scan([str(self.fx.work)], 6, False)
+        self.assertEqual(probes.call_count, 1)
         self.assertEqual([r["kind"] for r in without["repos"]], ["main"])
+
+    def test_scan_resolves_relative_roots_and_deduplicates_nested_walks(self):
+        """重复根只走一次，内层根从自身起算深度；depth=0 不枚举目录。"""
+        cwd = str(self.fx.root)
+        with patch.object(gitops.os, "walk", wraps=os.walk) as walks:
+            out = gitops.scan(["work", "work/.", "work/subs"], 1, probe=False, fresh=True, cwd=cwd)
+        self.assertEqual(walks.call_count, 2)
+        self.assertEqual([Path(item["path"]).name for item in out["repos"]], ["work", "lib"])
+        with patch.object(gitops.os, "walk", side_effect=AssertionError("walked at depth 0")):
+            listing = gitops.scan(["work"], 0, probe=False, fresh=True, cwd=cwd)
+        self.assertEqual([Path(item["path"]).name for item in listing["repos"]], ["work"])
+        with patch.object(gitops, "pull", return_value={}) as pull:
+            gitops.pull_many(["work"], cwd, depth=0)
+            self.assertEqual(Path(pull.call_args.args[0]), self.fx.work)
+            for bad in ("work", [""], [], [None]):
+                with self.assertRaises(gitops.GitOpsError):
+                    gitops.pull_many(bad, cwd)
+            self.assertEqual(pull.call_count, 1)
+
+    def test_vanished_workspace_never_resolves_to_its_cached_parent(self):
+        folder = self.fx.work / "gone-cwd"
+        folder.mkdir()
+        self.assertEqual(Path(gitops.resolve_repo(".", str(folder))), self.fx.work)
+        folder.rmdir()
+        with self.assertRaises(gitops.GitOpsError):
+            gitops.resolve_repo(".", str(folder))
+        with patch.object(gitops, "_scan_cached", side_effect=AssertionError("unexpected scan")):
+            with self.assertRaises(gitops.GitOpsError):
+                gitops.resolve_repo(str(folder), str(self.fx.root))
 
     def test_scan_from_subdir_finds_owning_repo(self):
         deep = self.fx.work / "subs"
@@ -808,7 +884,6 @@ class GitOpsTests(unittest.TestCase):
 
     def test_long_paths_batch_by_size_as_well_as_count(self):
         """不足 200 个长文件名也可能超出 Windows 命令行上限。"""
-        from unittest.mock import patch
         repo = self.fx.root / "long-selection"
         run("init", "-b", "main", str(repo), env=self.fx.env)
         names = [f"item {i:03d}-" + "x" * 80 + ".txt" for i in range(12)]
@@ -1786,6 +1861,11 @@ class GitOpsTests(unittest.TestCase):
         resources = json.loads(calls["git_repos"]["handler"]({}))
         self.assertTrue(resources["ok"], resources)
         self.assertGreaterEqual(resources["data"]["count"], 1)
+        for tool, args in (("git_repos", {"depth": "bad"}), ("git_log", {"limit": "bad"}),
+                           ("git_pull", {"roots": []}), ("git_pull", {"roots": ["."], "depth": "bad"})):
+            refusal = json.loads(calls[tool]["handler"](args))
+            self.assertFalse(refusal["ok"], refusal)
+            self.assertTrue(refusal["error"])
 
     def test_pull_many_ordering_and_status(self):
         out = gitops.pull_many([str(self.fx.root)], str(self.fx.root), "ff", False)
@@ -2551,6 +2631,9 @@ class GitOpsTests(unittest.TestCase):
             gitops.pull(".", str(two), "rebase")  # leaves the rebase half-done
 
         self.assertEqual(gitops.status(".", str(two))["operation"], "rebase")
+        diff = gitops.text_diff(".", ["f.txt"], str(two))
+        self.assertEqual(diff["files"], ["f.txt"])
+        self.assertIn("<<<<<<<", diff["diff"])
         for verb in (lambda: gitops.commit(".", ["f.txt"], "feat: 冲突里提交", str(two)),
                      lambda: gitops.push(".", str(two)),
                      lambda: gitops.pull(".", str(two), "ff"),
@@ -3181,16 +3264,32 @@ class GitOpsTests(unittest.TestCase):
         finally:
             shutil.rmtree(root, ignore_errors=True)
 
-    def test_quoted_diff_paths_decode_utf8_octal(self):
-        """git 把非 ASCII 路径 quote 成八进制：files 列表必须还原成 UTF-8，不能留下乱码。"""
-        quoted = (
-            'diff --git "a/\\346\\226\\207\\344\\273\\266.txt" "b/\\346\\226\\207\\344\\273\\266.txt"\n'
-            '--- "a/\\346\\226\\207\\344\\273\\266.txt"\n'
-            '+++ "b/\\346\\226\\207\\344\\273\\266.txt"\n'
-        )
-        self.assertEqual(gitops._names_from_diff(quoted), ["文件.txt"])
-        self.assertEqual(gitops._unquote_git_path('"b/\\346\\226\\207\\344\\273\\266.txt"'),
-                         "b/文件.txt")
+    def test_text_diff_uses_git_paths_for_mixed_binary_rename_and_patch_lines(self):
+        """文件名由 Git 输出，中文、纯重命名、二进制和貌似文件头的正文都不会误判。"""
+        repo = self.fx.root / "mixed-diff"
+        run("init", "-b", "main", str(repo), env=self.fx.env)
+        self.fx.write(repo, "文件.txt", "original\n")
+        self.fx.write(repo, "old", "rename me\n")
+        self.fx.write(repo, "a and b.bin", "\0before")
+        run("add", "文件.txt", "old", "a and b.bin", cwd=repo, env=self.fx.env)
+        run("commit", "-m", "feat: original files", cwd=repo, env=self.fx.env)
+        run("mv", "old", "new name", cwd=repo, env=self.fx.env)
+        self.fx.write(repo, "文件.txt", "++ b/phantom\n")
+        self.fx.write(repo, "a and b.bin", "\0after")
+        run("add", "文件.txt", "a and b.bin", cwd=repo, env=self.fx.env)
+        self.assertEqual(gitops.text_diff(".", [], str(repo))["files"], [])
+        with patch.object(gitops, "_run", wraps=gitops._run) as calls:
+            result = gitops.text_diff(".", [], str(repo), staged=True)
+        self.assertEqual(calls.call_count, 1)
+        self.assertEqual(set(result["files"]), {"文件.txt", "new name", "a and b.bin"})
+        self.assertEqual(result["diff"], run("diff", "--cached", cwd=repo, env=self.fx.env).stdout)
+        self.assertIn("+++ b/phantom", result["diff"])
+        with (patch.object(gitops, "PATH_ARG_BUDGET", 12),
+              patch.object(gitops, "DIFF_BUDGET", 40)):
+            clipped = gitops.text_diff(".", ["文件.txt", "a and b.bin"], str(repo), staged=True)
+        self.assertEqual(clipped["files"], ["文件.txt", "a and b.bin"])
+        self.assertEqual(len(clipped["diff"]), 40)
+        self.assertTrue(clipped["truncated"])
 
     def test_pull_resolves_a_remote_name_that_contains_a_slash(self):
         """upstream 为 foo/bar/main 时必须 fetch foo/bar，不能猜成 foo；旁边一个坏远端也不能拖死 pull。"""

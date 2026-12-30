@@ -379,6 +379,9 @@ export default {
         return
       }
 
+      // pushState does not fire a navigation event. Only poll the URL while
+      // waiting. The observer already reports pane, tab and toast changes.
+      let lastRoute = session.route
       const tick = () => {
         routeFrame = 0
 
@@ -386,7 +389,11 @@ export default {
           return
         }
 
-        watch()
+        const current = locationKey()
+        if (current !== lastRoute || !observer || typeof MutationObserver !== 'function') {
+          lastRoute = current
+          watch()
+        }
 
         if (session && session.clicked) {
           routeFrame = requestAnimationFrame(tick)
@@ -935,9 +942,7 @@ export default {
     }
 
     /** Once the real tab exists, it takes the selected look; the ghost steps aside. */
-    const ensureFront = () => {
-      const tab = landedTab()
-
+    const ensureFront = tab => {
       if (!tab || typeof tab.setAttribute !== 'function') {
         return
       }
@@ -1179,22 +1184,6 @@ export default {
       }
     }
 
-    const tabLanded = () => {
-      if (!session || !session.seen) {
-        return false
-      }
-
-      for (const tab of columnTabNodes()) {
-        const id = String(tab.getAttribute('data-tree-tab') || '')
-
-        if (id.indexOf(SESSION_PREFIX) === 0 && !session.seen.has(id)) {
-          return true
-        }
-      }
-
-      return false
-    }
-
     /** A session-tile the click had not already seen: the new chat's own pane. */
     const isNewSessionPane = id =>
       Boolean(session && session.seen && id && id.indexOf(SESSION_PREFIX) === 0 && !session.seen.has(id))
@@ -1275,7 +1264,7 @@ export default {
         return true
       }
 
-      return tabLanded()
+      return Boolean(landedTab())
     }
 
     const startClick = (btn, sel, event) => {
@@ -1531,8 +1520,9 @@ export default {
       // The real tab can land in the strip before the pane fronts: it takes
       // the selected look, the ghost steps aside, and the cover stays until
       // the new chat is the visible surface.
-      if (tabLanded()) {
-        ensureFront()
+      const tab = landedTab()
+      if (tab) {
+        ensureFront(tab)
       } else {
         ensureGhost()
       }
@@ -1543,8 +1533,12 @@ export default {
     const newchatWatch = {
       subtree: true,
       childList: true,
+      elementsOnly: true,
       attributes: true,
-      attributeFilter: ['data-shell', 'data-zone-pane', 'data-pane-hidden', 'data-session-anchor', 'data-session-switching', 'data-active', 'aria-selected']
+      attributeFilter: [
+        'data-shell', 'data-zone-pane', 'data-pane-hidden', 'data-session-anchor', 'data-session-switching',
+        'data-active', 'data-tree-tab', 'data-chat-unfocused', 'aria-selected', 'aria-current', 'role'
+      ]
     }
 
     if (typeof ctx.observeMutations === 'function') {

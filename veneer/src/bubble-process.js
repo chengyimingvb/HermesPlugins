@@ -1589,7 +1589,7 @@ export default {
       typeof document === 'undefined'
         ? null
         : typeof ctx.observeMutations === 'function'
-          ? { disconnect: ctx.observeMutations(onMutations, { childList: true, subtree: true }) }
+          ? { disconnect: ctx.observeMutations(onMutations, { childList: true, subtree: true, elementsOnly: true }) }
           : typeof MutationObserver !== 'undefined'
             ? new MutationObserver(onMutations)
             : null

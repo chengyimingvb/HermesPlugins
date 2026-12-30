@@ -327,8 +327,11 @@ def repos(roots: str = Query("", description="Comma-separated roots"),
           fresh: bool = Query(False, description="Walk the roots now, not the memo"),
           probe: bool = Query(True, description="False lists repos before reading any status"),
           cwd: str = Query("")) -> dict[str, Any]:
-    root_list = [r.strip() for r in roots.split(",") if r.strip()] or [_base(cwd)]
-    return _reading("scan", lambda: gitops.scan(root_list, depth, submodules, fresh=fresh, probe=probe))
+    # The pane passes its one workspace as both roots and cwd. A comma in its
+    # directory name is part of that path, even if the directory has disappeared.
+    root_list = ["."] if roots == cwd else [r.strip() for r in roots.split(",") if r.strip()]
+    return _reading("scan", lambda: gitops.scan(root_list or ["."], depth, submodules,
+                                               fresh=fresh, probe=probe, cwd=_base(cwd)))
 
 
 @router.get("/status")
@@ -390,7 +393,7 @@ def pull(payload: dict = Body(...)) -> dict[str, Any]:
     mode = payload.get("mode") or "ff"
     submodules = bool(payload.get("submodules", True))
     cwd = _base(payload.get("cwd"))
-    if payload.get("roots"):
+    if payload.get("roots") is not None:
         def _pull_many():
             value = 6 if payload.get("depth") is None else payload["depth"]
             try:

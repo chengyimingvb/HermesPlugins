@@ -54,6 +54,8 @@ SCAN_CACHE_MAX = 32
 # inside the window is not seen until it expires — pass a path to skip the scan entirely.
 SCAN_CACHE_TTL = 30.0
 DIFF_BUDGET = 12000
+PROMPT_FILES_BUDGET = 3000
+PROMPT_HISTORY_BUDGET = 3000
 VALID_TYPES = ("feat", "fix", "docs", "style", "refactor", "perf", "test",
                "build", "ci", "chore", "revert")
 HEADER_RE = re.compile(r"^(%s)(\([^)]+\))?!?: \S" % "|".join(VALID_TYPES))
@@ -593,7 +595,7 @@ def _toplevel_cache_ok(path: str, cached: str) -> bool:
     and listed the new work tree as an untracked folder. Walk from ``path`` up to the
     cached root: a closer ``.git`` means the cache is stale.
     """
-    if not cached or not _has_git_marker(cached):
+    if not cached or not os.path.isdir(path) or not _has_git_marker(cached):
         return False
     own = _work_tree_root(path)
     if own:
@@ -658,9 +660,15 @@ def _git_dir(top: str) -> Optional[Path]:
 def _scan_roots(roots: Iterable[str], depth: int = 6) -> list[str]:
     """Every .git (dir or file) under each root, pruned of heavy dirs."""
     hits: list[str] = []
+    roots = [os.path.abspath(os.path.expanduser(root)) for root in roots]
+    explicit = {os.path.normcase(root) for root in roots}
     for root in roots:
-        root = os.path.abspath(os.path.expanduser(root))
+        _check_deadline("the repository scan")
         if not os.path.isdir(root):
+            continue
+        if depth == 0:
+            if _has_git_marker(root):
+                hits.append(root)
             continue
         base_depth = root.rstrip("/\\").count(os.sep)
         for dirpath, dirnames, filenames in os.walk(root, topdown=True):
@@ -671,10 +679,14 @@ def _scan_roots(roots: Iterable[str], depth: int = 6) -> list[str]:
             # levels below the root is in range, and used to be pruned before it was seen.
             if ".git" in dirnames or ".git" in filenames:
                 hits.append(dirpath)
-            if dirpath.count(os.sep) - base_depth >= depth:
+            if dirpath != root and dirpath.count(os.sep) - base_depth >= depth:
                 dirnames[:] = []
                 continue
             dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+            # A nested explicit root will be walked with its own full depth.
+            if len(explicit) > 1:
+                dirnames[:] = [d for d in dirnames
+                               if os.path.normcase(os.path.join(dirpath, d)) not in explicit]
     return hits
 
 
@@ -756,12 +768,23 @@ def _unprobed(top: str) -> dict:
 
 
 def scan(roots: Optional[list[str]], depth: int = 6, submodules: bool = True,
-         workers: int = SCAN_WORKERS, fresh: bool = False, probe: bool = True) -> dict:
+         workers: int = SCAN_WORKERS, fresh: bool = False, probe: bool = True,
+         cwd: Optional[str] = None) -> dict:
     """``probe=False`` answers the list from disk alone: each row carries ``pending`` and the
     caller fills its branch/dirty in with its own status read, so a big tree paints at once."""
-    roots = [os.path.abspath(os.path.expanduser(r)) for r in (roots or [])]
     if not roots:
         raise GitOpsError("no roots to scan")
+    # Batch pull uses this same entry point. Never iterate a malformed string one
+    # character at a time (a lone slash would expand the scan to the volume root).
+    if not isinstance(roots, (list, tuple)):
+        raise GitOpsError("roots must be a list of directories")
+    unique = {}
+    for root in roots:
+        if not isinstance(root, (str, os.PathLike)) or not str(root).strip() or "\0" in str(root):
+            raise GitOpsError("roots must contain non-empty directory names")
+        path = os.path.abspath(os.path.join(cwd or "", os.path.expanduser(root)))
+        unique.setdefault(os.path.normcase(path), path)
+    roots = list(unique.values())
     depth = max(0, min(int(depth), MAX_SCAN_DEPTH))  # one clamp, every caller
     tops: dict[str, str] = {}
 
@@ -779,6 +802,9 @@ def scan(roots: Optional[list[str]], depth: int = 6, submodules: bool = True,
         except GitOpsError:
             continue
     ordered = sorted(tops.values())
+    if not submodules:
+        # Excluded submodules can be the most expensive status calls in a workspace.
+        ordered = [top for top in ordered if _kind(top)["kind"] != "submodule"]
     scope = getattr(_DEADLINE, "scope", None)
     if not probe:
         probed = [_unprobed(t) for t in ordered]
@@ -787,9 +813,7 @@ def scan(roots: Optional[list[str]], depth: int = 6, submodules: bool = True,
     else:
         with ThreadPoolExecutor(max_workers=max(1, min(workers, len(ordered)))) as pool:
             probed = list(pool.map(_with_scope(scope, _probe), ordered))
-    items = [item for item in probed
-             if item and (submodules or item["kind"] != "submodule")]
-    return {"roots": roots, "count": len(items), "repos": items}
+    return {"roots": roots, "count": len(probed), "repos": probed}
 
 
 def resolve_repo(repo: Optional[str], cwd: str) -> str:
@@ -799,6 +823,8 @@ def resolve_repo(repo: Optional[str], cwd: str) -> str:
     candidate = repo if os.path.isabs(repo) else os.path.join(cwd, repo)
     if os.path.exists(candidate):
         return toplevel(os.path.abspath(candidate))
+    if os.path.isabs(repo):
+        raise GitOpsError(f"repo not found: {repo}")
     wanted = repo.replace("\\", "/").strip("/")
     scan_root = os.path.abspath(os.path.expanduser(cwd))
     matches = [p for p in _scan_cached([scan_root], MAX_SCAN_DEPTH)
@@ -2004,71 +2030,78 @@ def _untracked_text(top: str, path: str, limit: int) -> Optional[str]:
     return None if "\x00" in content else content
 
 
-def _diff_output(repo: str, args: list[str], paths: list[str]) -> str:
-    """A full diff when no paths were specified, otherwise only the selected batches."""
+def _diff_batches(paths: list[str]) -> Iterable[list[str]]:
+    """Path arguments for each batch, or one unrestricted diff without a selection."""
     if not paths:
-        return _ok(repo, *args)
-    return "".join(_ok(repo, *args, "--", *batch) for batch in _path_batches(paths, max_count=0))
+        yield []
+        return
+    for batch in _path_batches(paths, max_count=0):
+        yield ["--", *batch]
 
 
 def _diff(repo: str, paths: list[str],
           files: Optional[list[dict]] = None) -> tuple[str, list[str], bool]:
     """Every change the selected paths carry — staged, unstaged (edits and deletions), untracked.
 
-    ``-z`` throughout: splitting ``--name-only`` output on whitespace turns ``my file.txt``
-    into two paths and silently drops its body from the diff handed to the model.
-
-    ``files`` is the status the caller already read: status names every staged, unstaged and
-    untracked path, so the two ``--name-only`` probes — 2 of the 5 processes this used to
-    spend — answer a question that was just answered. Without it the names come from git.
+    Status already names the files, even when the body is clipped. Its two columns also
+    tell us which diff commands to skip, including both for wholly untracked selections.
     """
     pick = _scope_index(paths)
-    chunks = []
-    for base in (["diff", "--cached"], ["diff"]):
-        chunk = _diff_output(repo, base, paths)
-        if chunk.strip():
-            chunks.append(chunk)
-    tracked = "\n".join(chunks)
-    if files is None:
-        named = []
-        for base in (["diff", "--cached"], ["diff"]):
-            names = _diff_output(repo, base + ["--name-only", "-z"], paths)
-            named += [p for p in names.split("\0") if p]
-        untracked = [p for p in _run(["ls-files", "--others", "--exclude-standard", "-z"],
-                                     cwd=repo).stdout.split("\0")
-                     if p and (not paths or _in_any_scope(p, pick))]
-    else:
-        named = [p for entry in files if entry["code"] != "!!"
-                 for p in (entry["path"], entry.get("from", ""))
-                 if p and (not paths or _in_any_scope(p, pick))]
-        untracked = [entry["path"] for entry in files if entry["code"] == "??"
-                     and (not paths or _in_any_scope(entry["path"], pick))]
-    body = tracked[:int(DIFF_BUDGET * 0.75)]
-    truncated = len(tracked) > len(body)
+    named = {}
+    untracked = []
+    staged = unstaged = False
+    entries = _dirty(repo) if files is None else files
+    for entry in entries:
+        code = entry["code"]
+        if code == "!!":
+            continue
+        for path in (entry["path"], entry.get("from")):
+            if not path or (paths and not _in_any_scope(path, pick)):
+                continue
+            named[path] = None
+            if code == "??":
+                untracked.append(path)
+            else:
+                staged |= code[0] != "."
+                unstaged |= code[1] != "."
+    body = ""
+    truncated = False
+    limit = DIFF_BUDGET * 3 // 4 if untracked else DIFF_BUDGET
+    for needed, base in ((staged, ["diff", "--cached"]), (unstaged, ["diff"])):
+        if not needed or truncated:
+            continue
+        for batch in _diff_batches(paths):
+            chunk = _ok(repo, *base, *batch)
+            room = limit - len(body)
+            body += chunk[:room]
+            if len(chunk) > room:
+                truncated = True
+                break
     room = DIFF_BUDGET - len(body)
     for path in untracked[:10]:
-        content = _untracked_text(repo, path, 4001)
-        if content is None:
-            continue
-        if len(content) > 4000:
-            truncated = True
-        piece = f"\n--- new file: {path}\n{content[:4000]}"
-        if len(piece) > room:
+        header = f"\n--- new file: {path}\n"
+        if len(header) >= room:
             truncated = True
             break
+        take = min(4000, room - len(header))
+        content = _untracked_text(repo, path, take + 1)
+        if content is None:
+            continue
+        if len(content) > take:
+            truncated = True
+        piece = header + content[:take]
         body += piece
         room -= len(piece)
     if len(untracked) > 10:
         truncated = True
-    return body, list(dict.fromkeys(named + untracked)), truncated
+    return body, list(named), truncated
 
 
 def file_diff(top: str, path: str, untracked: bool = False) -> tuple[str, bool]:
     """One path's net change against HEAD, in ONE git call — the pane's per-row click.
 
-    ``_diff`` runs four diff invocations because commit-message generation wants staged and
-    unstaged bodies separately; a viewer only needs the net change, and ``diff HEAD`` already
-    folds staged into unstaged. ``untracked`` comes from the porcelain code the pane already
+    A viewer only needs the net change, so ``diff HEAD`` folds staged into unstaged.
+    ``untracked`` comes from the porcelain code the pane already
     holds: an untracked path has no diff at all, so read the file instead of asking git.
     """
     if not untracked:
@@ -2094,6 +2127,17 @@ def commit_info(repo: str, paths: list[str], cwd: str, llm) -> dict:
     return _describe(resolve_repo(repo, cwd), paths, llm)
 
 
+def _prompt_files(files: list[str]) -> tuple[str, bool]:
+    """Keep the complete paths in the result, but bound the model's metadata."""
+    room = PROMPT_FILES_BUDGET
+    for i, name in enumerate(files):
+        room -= len(name) + (2 if i else 0)
+        if room < 0:
+            prefix = ", ".join(files[:i])
+            return f"{prefix} … ({len(files) - i} more files)", True
+    return ", ".join(files) or "(unknown)", False
+
+
 def _describe(top: str, paths: list[str], llm, status: Optional[list[dict]] = None) -> dict:
     # ONE status: it validates the selection AND names every path the diff covers, so
     # ``_diff`` needs neither of its two ``--name-only`` probes. ``status`` is a status the
@@ -2110,8 +2154,14 @@ def _describe(top: str, paths: list[str], llm, status: Optional[list[dict]] = No
     # unborn HEAD reads as an empty history instead of failing the first commit's message.
     log = _run(["log", "-20", "--oneline", "--no-decorate"], cwd=top, timeout=20)
     history = log.stdout.strip() if log.returncode == 0 else ""
+    filenames, names_clipped = _prompt_files(files)
+    filenames, name_hits = _redact(filenames)
     history, history_hits = _redact(history)
-    redactions += history_hits
+    if len(history) > PROMPT_HISTORY_BUDGET:
+        history = history[:PROMPT_HISTORY_BUDGET] + "…"
+        truncated = True
+    truncated |= names_clipped
+    redactions += history_hits + name_hits
     instructions = (
         "Write one Git commit message for the diff below.\n"
         "Format: '<type>(<scope>): <subject>' then a blank line then an optional body wrapped at 72 chars.\n"
@@ -2123,7 +2173,7 @@ def _describe(top: str, paths: list[str], llm, status: Optional[list[dict]] = No
         "Output only the message, no code fences, no commentary."
     )
     prompt = (f"Recent history (language/style reference):\n{history or '(empty repo)'}\n\n"
-              f"Files: {', '.join(files) or '(unknown)'}\n\nDiff:\n{diff}")
+              f"Files: {filenames}\n\nDiff:\n{diff}")
     result = llm.complete([
         {"role": "system", "content": instructions},
         {"role": "user", "content": prompt},
@@ -2158,74 +2208,59 @@ def is_tracked(top: str, path: str) -> bool:
                 timeout=20).returncode == 0
 
 
-def _unquote_git_path(raw: str) -> str:
-    """Decode a path from unified-diff headers (git C-style quoting when needed).
+def _patch_header(text: str) -> tuple[list[str], Optional[int]]:
+    """Paths and patch offset from git diff --raw -z --patch.
 
-    Git quotes non-ASCII bytes as octal (`\\346\\226\\207`). ``unicode_escape`` turns those
-    into Latin-1 code points, so the bytes have to be recovered before UTF-8 decoding —
-    otherwise ``文件.txt`` becomes mojibake and ``_names_from_diff`` never falls back.
+    The raw table ends with a double NUL. Even a binary file, a mode change or
+    a pure rename has a record. Match Git's --name-only choice for copies and
+    renames (the destination), without guessing from user-controlled patch lines.
     """
-    text = raw.strip()
-    if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
-        inner = text[1:-1]
-        try:
-            decoded = bytes(inner, "utf-8").decode("unicode_escape")
-            return decoded.encode("latin-1").decode("utf-8")
-        except Exception:  # noqa: BLE001 - keep the raw token if it is not a C string
-            return inner
-    return text
-
-
-def _strip_diff_prefix(path: str) -> str:
-    if path.startswith("a/") or path.startswith("b/"):
-        return path[2:]
-    return path
-
-
-def _names_from_diff(text: str) -> list[str]:
-    """File names from one unified diff, in first-seen order.
-
-    ``+++`` / ``---`` headers name every text change; a binary file has no those
-    lines, so ``Binary files a/X and b/Y differ`` fills the gap. Parsing the body
-    we already paid for saves the second ``--name-only`` process.
-    """
-    names: list[str] = []
-    seen: set[str] = set()
-    old = ""
-
-    def add(path: str) -> None:
-        if path and path not in seen:
-            seen.add(path)
-            names.append(path)
-
-    for line in text.split("\n"):
-        if line.startswith("--- "):
-            path = _unquote_git_path(line[4:])
-            old = "" if path == "/dev/null" else _strip_diff_prefix(path)
-        elif line.startswith("+++ "):
-            path = _unquote_git_path(line[4:])
-            add(old if path == "/dev/null" else _strip_diff_prefix(path))
-        elif line.startswith("Binary files ") and line.endswith(" differ"):
-            body = line[len("Binary files "):-len(" differ")]
-            left, _, right = body.partition(" and ")
-            pick = right if right and right != "/dev/null" else left
-            add(_strip_diff_prefix(_unquote_git_path(pick)))
-    return names
+    if not text:
+        return [], 0
+    end = text.find("\0\0")
+    if end < 0 and not text.endswith("\0"):
+        raise GitOpsError("git diff returned an incomplete raw header")
+    offset = end + 2 if end >= 0 else None
+    fields = iter(text[:end].split("\0"))
+    names = []
+    for record in fields:
+        # Combined (unmerged) records suppress their own patch under --raw, even
+        # when the other files in the same batch have a normal patch section.
+        if record.startswith("::"):
+            offset = None
+        status = record.rsplit(" ", 1)[-1]
+        name = next(fields, "")
+        if status.startswith(("R", "C")):
+            name = next(fields, "")
+        if not record.startswith(":") or not name:
+            raise GitOpsError("git diff returned an invalid raw record")
+        names.append(name)
+    return names, offset
 
 
 def text_diff(repo: str, paths: Optional[list[str]] = None, cwd: str = ".",
               staged: bool = False) -> dict:
-    """The unified diff of the selected paths (work tree, or the index when ``staged``)."""
+    """The unified diff of the selected paths (work tree, or the index when staged)."""
     top = resolve_repo(repo, cwd)
     paths = _guard_paths(paths) if paths else []
-    base = ["diff", "--cached"] if staged else ["diff"]
-    text = _diff_output(top, base, paths)
-    names = _names_from_diff(text)
-    if not names and text.strip():
-        names = [p for p in _diff_output(top, base + ["--name-only", "-z"], paths).split("\0") if p]
-    body = text[:DIFF_BUDGET]
-    return {"path": top, "files": names, "diff": body,
-            "truncated": len(text) > len(body), "staged": staged}
+    base = ["diff", "--patch", "--no-color"]
+    if staged:
+        base.append("--cached")
+    names = {}
+    body = ""
+    truncated = False
+    for batch in _diff_batches(paths):
+        chunk = _ok(top, *base, "--raw", "-z", *batch)
+        files, start = _patch_header(chunk)
+        names.update(dict.fromkeys(files))
+        if start is None:
+            chunk = _ok(top, *base, *batch)
+            start = 0
+        end = start + DIFF_BUDGET - len(body)
+        body += chunk[start:end]
+        truncated |= len(chunk) > end
+    return {"path": top, "files": list(names), "diff": body,
+            "truncated": truncated, "staged": staged}
 
 
 def log(repo: str, limit: int = 20, cwd: str = ".") -> dict:
@@ -2872,7 +2907,7 @@ def pull_many(roots: list[str], cwd: str, mode: str = "ff", submodules: bool = T
     """
     # Reuse scan's disk-only mode so its depth bounds (including 0) apply here too.
     with _muted():
-        listing = scan(roots, depth, probe=False)["repos"]
+        listing = scan(roots, depth, probe=False, cwd=cwd)["repos"]
     subs = {r["path"] for r in listing if r["kind"] == "submodule"}
     waves = (sorted(r["path"] for r in listing if r["kind"] == "main"), sorted(subs))
     outer = getattr(_TRACE, "entries", None)  # the calling thread's collector, if traced()

@@ -9,7 +9,6 @@
  *
  * Deterministic: the same sources always produce the same bytes (LF only).
  */
-import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -97,16 +96,6 @@ function wrapModule(file, factoryName) {
   return {
     imports,
     code: `// ── module: ${file.replace(/\.js$/, '')} (factory scope) ───────────────\nfunction ${factoryName}() {\n${wrapped.trimEnd()}\n}\n`
-  }
-}
-
-/** Concatenation does not parse JS. Check the final ESM before writing either copy. */
-export function checkVeneer(output) {
-  const result = spawnSync(process.execPath, ['--input-type=module', '--check'], {
-    input: output, encoding: 'utf8', windowsHide: true
-  })
-  if (result.error || result.status !== 0) {
-    throw result.error || new Error(`veneer syntax check failed: ${result.stderr}`)
   }
 }
 

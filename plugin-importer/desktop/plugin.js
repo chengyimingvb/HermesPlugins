@@ -47,7 +47,7 @@ const MESSAGES = {
       profilesFallback: '兼容模式会安装到当前 Profile，并同步更新默认目录中已有的同名包',
       profileCurrent: '当前'
     },
-    button: { browse: '选择目录…', picking: '选择中…', import: '导入全部插件', all: '全选', current: '仅当前' },
+    button: { browse: '选择目录…', picking: '选择中…', import: '导入全部插件', all: '全选', current: '仅当前', retry: '重新读取 Profile' },
     picker: { title: '选择插件目录' },
     status: {
       importing: '导入中…',
@@ -91,7 +91,7 @@ const MESSAGES = {
       profilesFallback: 'Compatibility mode installs to the current profile and updates any existing copy in the default profile',
       profileCurrent: 'current'
     },
-    button: { browse: 'Choose folder…', picking: 'Choosing…', import: 'Import all plugins', all: 'Select all', current: 'Current only' },
+    button: { browse: 'Choose folder…', picking: 'Choosing…', import: 'Import all plugins', all: 'Select all', current: 'Current only', retry: 'Reload profiles' },
     picker: { title: 'Choose plugin directory' },
     status: {
       importing: 'Importing…',
@@ -220,6 +220,7 @@ function ResultView({ result }) {
   const ignored = Array.isArray(result.ignored) ? result.ignored : []
   const enable = result.enable && typeof result.enable === 'object' ? result.enable : null
   const failed = enable && Array.isArray(enable.failed) ? enable.failed : []
+  const needsReload = enable && (enable.reload_needed ?? (Array.isArray(enable.enabled) && enable.enabled.length > 0))
   const decisions = readDecisions()
   const { count, failures } = importSummary(result)
   const rows = items.map(item => {
@@ -255,8 +256,10 @@ function ResultView({ result }) {
 
   return jsxs('div', {
     className: 'flex flex-col gap-2 pt-1',
+    style: { overflowWrap: 'anywhere' },
     children: [
       jsx('div', {
+        role: 'status',
         className: 'text-xs',
         style: failures ? ERROR_STYLE : MUTED,
         children: `${result.directory} — ${failures ? t('status.doneWithErrors', count, failures) : t('status.done', count)}`
@@ -269,7 +272,7 @@ function ResultView({ result }) {
             children: `${t('result.enableFailed')}: ${failed.map(f => `${f.profile ? f.profile + ' · ' : ''}${f.name} (${f.error})`).join('; ')}`
           })
         : null,
-      enable && enable.reload_needed !== false && Array.isArray(enable.enabled) && enable.enabled.length > 0 && !enable.gateway_reloaded
+      needsReload && !enable.gateway_reloaded
         ? jsx('div', {
             className: 'text-xs',
             style: MUTED,
@@ -303,7 +306,10 @@ function SettingsPage() {
   const [profiles, setProfiles] = useState([])
   const [profilesLoaded, setProfilesLoaded] = useState(false)
   const [profilesError, setProfilesError] = useState('')
+  const [profileAttempt, setProfileAttempt] = useState(0)
   const [picked, setPicked] = useState([])
+  // Clicks can arrive before React publishes the disabled buttons.
+  const actionPending = useRef(false)
   // A settings page unmounts when the user navigates away — a late answer must not
   // set state or notify from a dead instance. Setup re-arms the flag for StrictMode.
   const alive = useRef(true)
@@ -319,11 +325,11 @@ function SettingsPage() {
     let cancelled = false
 
     const load = async () => {
-      if (!restDoor) {
-        return
-      }
-
       try {
+        if (!restDoor) {
+          throw new Error('backend not ready')
+        }
+
         const res = await restDoor('/profiles', { method: 'GET', timeoutMs: 30000 })
 
         if (cancelled || !alive.current) {
@@ -334,10 +340,12 @@ function SettingsPage() {
           throw new Error((res && res.error) || 'request failed')
         }
 
-        const list = Array.isArray(res.data && res.data.profiles) ? res.data.profiles : []
+        const list = Array.isArray(res.data?.profiles)
+          ? res.data.profiles.filter(p => typeof p?.name === 'string' && p.name.trim())
+          : []
 
         setProfiles(list)
-        setPicked(list.map(p => p && p.name).filter(Boolean))
+        setPicked(list.map(p => p.name))
       } catch (e) {
         if (!cancelled && alive.current) {
           setProfilesError(e && e.message ? e.message : String(e))
@@ -354,18 +362,30 @@ function SettingsPage() {
     return () => {
       cancelled = true
     }
-  }, [])
+  }, [profileAttempt])
 
   // 列表还没回来时不当作「后端不支持」：等它落地再决定带不带 profiles。
   const profilesPending = !profilesLoaded && !profilesError
   const activeProfile = profiles.find(profile => profile.active)
+  const needsProfile = profilesLoaded && !profilesError && picked.length === 0
+
+  const retryProfiles = () => {
+    if (actionPending.current || profilesPending) {
+      return
+    }
+
+    setProfilesLoaded(false)
+    setProfilesError('')
+    setError('')
+    setProfileAttempt(value => value + 1)
+  }
 
   const toggleProfile = name => {
     setPicked(prev => (prev.includes(name) ? prev.filter(n => n !== name) : [...prev, name]))
   }
 
   const pick = async () => {
-    if (busy || picking) {
+    if (busy || picking || actionPending.current) {
       return
     }
 
@@ -375,6 +395,7 @@ function SettingsPage() {
       return
     }
 
+    actionPending.current = true
     setPicking(true)
     setError('')
 
@@ -402,6 +423,7 @@ function SettingsPage() {
         setError(`${t('error.pickFailed')}: ${e && e.message ? e.message : e}`)
       }
     } finally {
+      actionPending.current = false
       if (alive.current) {
         setPicking(false)
       }
@@ -417,16 +439,15 @@ function SettingsPage() {
       return
     }
 
-    if (busy || picking || profilesPending) {
+    if (busy || picking || profilesPending || actionPending.current) {
       return
     }
 
-    if (profilesLoaded && !profilesError && picked.length === 0) {
-      setError(t('error.noProfile'))
-
+    if (needsProfile) {
       return
     }
 
+    actionPending.current = true
     setBusy(true)
     setError('')
     setResult(null)
@@ -458,15 +479,20 @@ function SettingsPage() {
       setResult(data)
       rememberDirectory(directory)
 
-      host.notify({
-        kind: failures ? 'warning' : 'success',
-        message: failures ? t('status.doneWithErrors', count, failures) : t('status.done', count)
-      })
+      try {
+        await host.notify?.({
+          kind: failures ? 'warning' : 'success',
+          message: failures ? t('status.doneWithErrors', count, failures) : t('status.done', count)
+        })
+      } catch {
+        // The result is already visible and the import has completed.
+      }
     } catch (e) {
       if (alive.current) {
         setError(`${t('error.failed')}: ${e && e.message ? e.message : e}`)
       }
     } finally {
+      actionPending.current = false
       if (alive.current) {
         setBusy(false)
       }
@@ -485,6 +511,7 @@ function SettingsPage() {
             className: 'flex gap-2',
             children: [
               jsx(Input, {
+                'aria-label': t('settings.dirLabel'),
                 value: dir,
                 placeholder: t('settings.dirPlaceholder'),
                 disabled: busy || picking,
@@ -509,6 +536,13 @@ function SettingsPage() {
             className: 'flex flex-wrap items-center gap-2',
             children: [
               jsx('span', { className: 'text-xs font-medium', children: t('settings.profilesLabel') }),
+              profilesLoaded && profiles.length === 0 ? jsx(Button, {
+                size: 'sm',
+                variant: 'secondary',
+                disabled: busy || picking,
+                onClick: retryProfiles,
+                children: t('button.retry')
+              }) : null,
               profiles.length > 1 ? jsx(Button, {
                 size: 'sm',
                 variant: 'secondary',
@@ -575,12 +609,14 @@ function SettingsPage() {
         className: 'flex gap-2 pt-1',
         children: jsx(Button, {
           size: 'sm',
-          disabled: busy || picking || !dir.trim() || profilesPending,
+          disabled: busy || picking || !dir.trim() || profilesPending || needsProfile,
           onClick: run,
           children: busy ? t('status.importing') : t('button.import')
         })
       }),
-      error ? jsx('div', { className: 'text-xs', style: ERROR_STYLE, children: error }) : null,
+      error || (needsProfile && profiles.length > 0)
+        ? jsx('div', { role: 'alert', className: 'text-xs', style: ERROR_STYLE, children: error || t('error.noProfile') })
+        : null,
       result ? jsx(ResultView, { result }) : null
     ]
   })

@@ -6,12 +6,13 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
-import { buildVeneer, checkVeneer, VENEER_DIR } from './veneer-bundle.mjs'
+import { buildVeneer, VENEER_DIR } from './veneer-bundle.mjs'
+import { checkDesktop } from './check-desktop.mjs'
 
 const target = path.join(VENEER_DIR, 'desktop', 'plugin.js')
 const output = buildVeneer()
 
-checkVeneer(output)
+checkDesktop('veneer', output)
 const changed = !fs.existsSync(target) || fs.readFileSync(target, 'utf8') !== output
 if (changed) {
   fs.mkdirSync(path.dirname(target), { recursive: true })

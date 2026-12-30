@@ -70,6 +70,14 @@ async function testWatch() {
       && fs.existsSync(path.join(local, 'extra', 'new.py')), 'watch did not recover or detect new directories')
     write(added, 'value = 2')
     await until(() => read(path.join(local, 'extra', 'new.py')) === 'value = 2', 'new directory was not watched')
+    const entry = path.join(alpha, 'desktop', 'plugin.js')
+    const installed = path.join(managed, 'desktop', 'plugin.js')
+    const lastGood = read(installed)
+    write(entry, 'export default {')
+    await until(() => log.includes('alpha syntax check failed'), 'invalid entry was not detected')
+    assert.equal(read(installed), lastGood)
+    write(entry, 'export default { fixed: true }')
+    await until(() => read(installed) === read(entry), 'watch did not recover from an invalid entry')
     console.log('  PASS watch follows Python and new directories, handles concurrent edits and recovers from a broken build')
   } finally {
     if (child.exitCode === null) {
@@ -82,7 +90,7 @@ async function testWatch() {
 
 try {
   fs.mkdirSync(path.dirname(cli), { recursive: true })
-  for (const name of ['sync-desktop-plugins.mjs', 'veneer-bundle.mjs']) {
+  for (const name of ['sync-desktop-plugins.mjs', 'veneer-bundle.mjs', 'check-desktop.mjs']) {
     fs.copyFileSync(new URL(name, import.meta.url), path.join(repo, 'tools', name))
   }
   write(path.join(alpha, 'desktop', 'plugin.js'), 'desktop-1')
@@ -120,6 +128,25 @@ try {
   }
   assert.doesNotMatch(run(args), /synced /)
   console.log('  PASS shared desktop marker, separate profile package, ignored folders and no-op re-import')
+
+  const entry = path.join(alpha, 'desktop', 'plugin.js')
+  write(path.join(alpha, 'dashboard', 'plugin_api.py'), 'code = 99')
+  for (const [input, error] of [
+    ['', /empty desktop/],
+    ['export default {', /syntax check failed/],
+    ["  import './local.js'", /unsupported desktop imports: .\/local.js/],
+    ["export { fn } from 'node:fs'", /unsupported desktop imports: node:fs/]
+  ]) {
+    write(entry, input)
+    assert.match(run(args, false), error)
+    for (const target of [managed, local]) {
+      assert.equal(read(path.join(target, 'desktop', 'plugin.js')), 'desktop-2')
+      assert.equal(read(path.join(target, 'dashboard', 'plugin_api.py')), 'code = 1')
+    }
+  }
+  write(entry, 'desktop-2')
+  write(path.join(alpha, 'dashboard', 'plugin_api.py'), 'code = 1')
+  console.log('  PASS invalid entries and unsupported imports leave desktop and backend copies intact')
 
   const outside = path.join(sandbox, 'other', 'plugins', 'alpha', 'desktop')
   write(path.join(outside, 'plugin.js'), 'protected')

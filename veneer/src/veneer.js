@@ -306,6 +306,17 @@ function createMutationHub() {
   const subscribers = new Set()
   let observer = null
 
+  const hasElement = nodes => {
+    for (const node of nodes || []) {
+      if (node.nodeType === 1) {
+        return true
+      }
+    }
+    return false
+  }
+  const structural = record =>
+    record.type !== 'childList' || hasElement(record.addedNodes) || hasElement(record.removedNodes)
+
   const dispatch = records => {
     const first = records[0]
 
@@ -317,6 +328,7 @@ function createMutationHub() {
     // or class changes). Share that array and skip unrelated modules entirely.
     const uniform = records.length === 1 ||
       records.every(record => record.type === first.type && record.attributeName === first.attributeName)
+    let elementRecords
 
     for (const sub of [...subscribers]) {
       if (!subscribers.has(sub) || (uniform && !sub.accepts(first))) {
@@ -324,7 +336,14 @@ function createMutationHub() {
       }
 
       try {
-        const batch = uniform ? records : records.filter(sub.accepts)
+        // Streaming text swaps and timer ticks cannot move a button, panel or
+        // chat surface. Filter once for all structural observers, even when
+        // text and element changes arrive in the same commit.
+        if (sub.elementsOnly && !elementRecords) {
+          elementRecords = records.every(structural) ? records : records.filter(structural)
+        }
+        const source = sub.elementsOnly ? elementRecords : records
+        const batch = uniform ? source : source.filter(sub.accepts)
 
         if (batch.length) {
           sub.callback(batch)
@@ -374,7 +393,7 @@ function createMutationHub() {
       const accepts = record => record.type === 'childList'
         ? childList
         : attributes && record.type === 'attributes' && (!filter || filter.has(record.attributeName))
-      const sub = { callback, childList, attributes, filter, accepts }
+      const sub = { callback, childList, attributes, filter, accepts, elementsOnly: Boolean(options.elementsOnly) }
       subscribers.add(sub)
       observe()
 

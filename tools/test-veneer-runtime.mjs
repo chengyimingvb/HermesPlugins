@@ -5,13 +5,16 @@ import { setImmediate as flush } from 'node:timers/promises'
 
 const bundle = readFileSync(new URL('../veneer/desktop/plugin.js', import.meta.url), 'utf8')
 const shell = bundle.slice(bundle.indexOf('// ── veneer shell')).replace('export default {', 'const plugin = {')
-const load = new Function('atom', 'host', 'document', 'MutationObserver', 'COMPOSER_AREAS',
-  shell + '\nreturn { plugin, saveSwitches, createMutationHub, createModuleScope }')
+const load = new Function('atom', 'host', 'document', 'MutationObserver', 'COMPOSER_AREAS', 'ui',
+  'const { Button, jsx, jsxs, useEffect, usePluginI18n, useState, useValue } = ui || {}\n' +
+  'const { window, requestAnimationFrame, cancelAnimationFrame } = ui || {}\n' +
+  shell + '\nreturn { plugin, saveSwitches, createMutationHub, createModuleScope, createQuickCommandsModule }')
 
 function atom(value) {
   const listeners = new Set()
   return {
     get: () => value,
+    get listenerCount() { return listeners.size },
     set(next) {
       value = next
       listeners.forEach(listener => listener(next))
@@ -62,6 +65,15 @@ console.log('\n[logic] veneer · shared observer, scoped cleanup and asynchronou
   assert.deepEqual(calls.splice(0), [['layout', child], ['fade', fade], ['attributes', style, fade]])
   all()
   assert.deepEqual(observer.options.attributeFilter, ['data-session-switching'])
+  listen('structure', { childList: true, attributes: true, attributeFilter: ['class'], elementsOnly: true })
+  const timer = { type: 'childList', addedNodes: [{ nodeType: 3 }], removedNodes: [{ nodeType: 3 }] }
+  const removal = { type: 'childList', addedNodes: [], removedNodes: [{ nodeType: 1 }] }
+  observer.deliver(timer, fade, style, removal, timer)
+  assert.deepEqual(calls.splice(0), [
+    ['layout', timer, removal, timer], ['fade', fade], ['structure', style, removal]
+  ], 'structural subscribers skip text replacements in mixed batches while retaining attributes and removals')
+  observer.deliver(timer)
+  assert.deepEqual(calls.splice(0), [['layout', timer]])
   hub.dispose()
 
   const cleanups = []
@@ -84,6 +96,7 @@ function element() {
   return {
     children: [], attrs: {}, isConnected: true,
     addEventListener(name, fn) { this[name] = fn },
+    hasAttribute(name) { return name in this.attrs },
     getAttribute(name) { return this.attrs[name] },
     setAttribute(name, value) { this.attrs[name] = value },
     removeAttribute(name) { delete this.attrs[name] },
@@ -100,6 +113,150 @@ function deferred() {
   let resolve
   const promise = new Promise(done => { resolve = done })
   return { promise, resolve }
+}
+
+{
+  let scans = 0
+  const newest = 'data-bubble-layout-newest'
+  const makeRoot = () => ({
+    ...element(), nodeType: 1,
+    closest(selector) { return selector.includes('aui_thread-content') ? this : null },
+    contains(node) { return this.children.includes(node) },
+    querySelectorAll() { scans++; return this.children }
+  })
+  const row = root => ({
+    ...element(), nodeType: 1, childElementCount: 0, attrs: { 'data-slot': 'aui_message-group' },
+    compareDocumentPosition(other) { return root.children.indexOf(other) > root.children.indexOf(this) ? 4 : 0 }
+  })
+  const left = makeRoot()
+  const right = makeRoot()
+  left.appendChild(row(left))
+  right.appendChild(row(right))
+  const document = {
+    head: element(), body: element(), getElementById: () => null, createElement: element,
+    querySelectorAll: selector => selector.includes('aui_thread-content') ? [left, right] : []
+  }
+  const switches = {
+    layout: true, process: false, sidebar: false, fade: false, newchat: false, tabs: true, commands: false
+  }
+  let dispose
+  const { plugin } = load(atom, {}, document, Observer)
+  const locale = atom('zh')
+  plugin.register({
+    storage: { get: key => key === 'switches' ? switches : undefined },
+    i18n: { onLocaleChange: fn => locale.subscribe(fn) },
+    onDispose(fn) { dispose = fn }
+  })
+  assert.equal(locale.listenerCount, 1)
+  const observer = Observer.current
+  const change = (target, addedNodes, removedNodes = []) => ({ type: 'childList', target, addedNodes, removedNodes })
+  assert.equal(scans, 2)
+  let walks = 0
+  const token = change({ nodeType: 1, closest() { walks++ } }, [{ nodeType: 3 }])
+  observer.deliver(...Array(100).fill(token))
+  assert.equal(walks, 0, 'streamed text does not walk tab ancestors')
+  const history = row(left)
+  left.children.unshift(history)
+  observer.deliver(change(left, [history]))
+  assert.ok(!(newest in history.attrs), 'prepending history must not animate an old message')
+  const tail = row(left)
+  left.appendChild(tail)
+  observer.deliver(change(left, [tail]), change(right, [], [{ nodeType: 1 }]))
+  assert.ok(newest in tail.attrs)
+  assert.ok(!(newest in right.children[0].attrs), 'an append in a different pane cannot replay this bubble')
+  const another = row(left)
+  left.children.unshift(another)
+  observer.deliver(change(left, [another]))
+  assert.ok(newest in tail.attrs && !(newest in another.attrs))
+  assert.equal(scans, 2, 'history, new messages and unrelated removals avoid additional full transcript scans')
+  dispose()
+  assert.equal(locale.listenerCount, 0)
+  console.log('  PASS history paging, split-pane animation isolation and incremental bubble updates')
+}
+
+{
+  let scans = 0
+  const document = {
+    documentElement: element(), head: element(), body: element(),
+    getElementById: () => null, createElement: element,
+    querySelectorAll() { scans++; return [] }
+  }
+  document.documentElement.setAttribute('data-shell', 'portal')
+  const entry = element()
+  entry.closest = selector => selector === 'button.portal-new-session-main' ? entry : null
+  const switches = {
+    layout: false, process: false, sidebar: false, fade: false, newchat: true, tabs: false, commands: false
+  }
+  const window = { location: { hash: '#/session/a' } }
+  let frame, dispose
+  const { plugin } = load(atom, {}, document, Observer, {}, {
+    window,
+    requestAnimationFrame(fn) { frame = fn; return 1 },
+    cancelAnimationFrame() { frame = null }
+  })
+  plugin.register({
+    storage: { get: key => key === 'switches' ? switches : undefined },
+    addEventListener(target, name, fn) { target[name] = fn; return () => { delete target[name] } },
+    setTimeout() { return () => {} },
+    onDispose(fn) { dispose = fn }
+  })
+  document.click({ target: entry })
+  assert.ok(entry.hasAttribute('data-veneer-nc-pending'))
+  const before = scans
+  for (let i = 0; i < 120; i++) frame()
+  assert.equal(scans, before, 'a slow session.create does not rescan the document on each frame')
+  window.location.hash = '#/session/b'
+  frame()
+  assert.ok(!entry.hasAttribute('data-veneer-nc-pending'), 'silent navigation still clears the old loading state')
+  document.click({ target: entry })
+  dispose()
+  assert.equal(frame, null)
+  assert.equal(document.body.children.length, 0)
+  assert.equal(document.click, undefined)
+  console.log('  PASS pending new-chat waits without repeated DOM scans and detects silent route changes')
+}
+
+{
+  // Drive the actual settings buttons so both automatic migration and explicit
+  // fill are checked through the same storage contract as the shipped plugin.
+  const save = (record, action, edited) => {
+    const jsx = (type, props) => ({ type, props })
+    const ui = {
+      jsx, jsxs: jsx, Button: 'button', useEffect() {}, usePluginI18n: () => key => key,
+      useValue: store => store.get(),
+      useState: init => [typeof init === 'function' ? edited ?? init() : init, () => {}]
+    }
+    const { createQuickCommandsModule } = load(atom, { notify() {} }, undefined, Observer, {}, ui)
+    const commands = createQuickCommandsModule()
+    let saved, dispose
+    commands.register({
+      storage: { get: () => record, set: (key, value) => { saved = value } },
+      onDispose(fn) { dispose = fn }
+    })
+    const buttons = commands.settings().props.children.at(-1).props.children
+    buttons.find(button => button.props.children === 'commands.button.' + action).props.onClick()
+    dispose()
+    return saved
+  }
+  const custom = Array.from({ length: 27 }, (_, i) => ({ label: '自定义' + i, prompt: '提示' + i }))
+  const fix = { label: '修复', skill: 'systematic-debugging', prompt: '修复这个问题。' }
+  const push = { label: '提交并推送', prompt: '只检查' }
+  const migrated = save({ promptDefaults: 2, commands: [...custom, fix, push] }, 'save')
+  assert.equal(migrated.commands.length, 30)
+  assert.deepEqual(migrated.commands.slice(0, 3).map(c => c.label), ['执行', '修复', '提交并推送'])
+  assert.equal(migrated.commands[1].prompt, fix.prompt, 'v2 has already migrated legacy prompts')
+  assert.equal(migrated.commands[2].prompt, push.prompt)
+  assert.deepEqual(migrated.commands.slice(3).map(c => c.label), custom.map(c => c.label))
+  assert.deepEqual(save(migrated, 'fill'), migrated, 'filling a full list never evicts a custom row')
+  const draft = { promptDefaults: 3, commands: [...custom, { label: '  执行  ', prompt: '保留我的修改' }] }
+  const filled = save(migrated, 'fill', draft)
+  assert.equal(filled.commands[0].prompt, '保留我的修改', 'normalize edited labels before merging defaults')
+  assert.equal(filled.commands.length, 30)
+  assert.deepEqual(save({ commands: [] }, 'save').commands, [])
+  assert.equal(save({ commands: [] }, 'fill').commands.length, 16, 'explicitly filling an empty list is allowed')
+  const future = { promptDefaults: 4, commands: [{ ...fix, color: 'ask' }] }
+  assert.deepEqual(save(future, 'save'), future, 'newer settings keep their version and skip old migrations')
+  console.log('  PASS versioned quick-command migration, capacity limits and explicit fill')
 }
 
 {
@@ -235,7 +392,8 @@ function deferred() {
     strip.children[0].children[0].children.find(node => node.textContent === label).click()
   }
   const observer = Observer.current
-  const typing = { type: 'childList', target: { closest: selector => selector.includes('composer-dock') },
+  let composerWalks = 0
+  const typing = { type: 'childList', target: { closest() { composerWalks++ } },
     addedNodes: [{ nodeType: 3 }] }
   open()
   assert.equal(listeners.size, 2)
@@ -244,6 +402,7 @@ function deferred() {
   observer.deliver(typing, { type: 'childList', removedNodes: [{ nodeType: 1, querySelector() { removedQueries++ } }] })
   await flush()
   assert.equal(listeners.size, 0, 'unmounting a whole dock releases its dismiss listeners')
+  assert.equal(composerWalks, 0, 'text changes avoid composer ancestor searches even in a mixed batch')
   assert.equal(removedQueries, 0)
   assert.equal(scans, 1, 'typing and removing detached trees need no additional composer scan')
   const mount = { type: 'childList', addedNodes: [{ nodeType: 1, matches: () => true }] }
@@ -251,6 +410,20 @@ function deferred() {
   observer.deliver(mount)
   await flush()
   assert.equal(scans, 2, 'same-turn composer mounts coalesce into a single scan')
+
+  open()
+  const staleChip = strip.children[0].children[0].children[0]
+  assert.equal(focused.listenerCount, 1)
+  focused.set('b')
+  assert.equal(strip.children.length, 0, 'switching sessions by keyboard dismisses the original panel')
+  assert.equal(focused.listenerCount, 0)
+  assert.equal(listeners.size, 0)
+  open()
+  staleChip.click()
+  await flush()
+  assert.equal(strip.children.length, 1, 'a detached chip cannot dismiss the next panel')
+  assert.equal(drafts.size, 0, 'a detached chip cannot write to a different draft')
+  focused.set('a')
 
   const stalled = deferred()
   const read = host.composer.getDraft
@@ -293,7 +466,13 @@ function deferred() {
   assert.equal(expand({ text: '@tool:计划' }).text, '/plan ', 'late catalog answer cannot overwrite a newer one')
   assert.equal(expand({ text: ('@tool:继续 \x60@tool:继续\x60 ').repeat(500) }).text,
     ('继续。 \x60@tool:继续\x60 ').repeat(500))
+  saveSwitches({ commands: false })
+  saveSwitches({ commands: true })
+  await flush()
+  assert.equal(expand({ text: '@tool:审查' }).text, '/review ', 'a previous catalog cannot reject a new binding')
+  open()
   dispose()
+  assert.equal(focused.listenerCount, 0)
   assert.equal(listeners.size, 0)
   assert.equal(expand, null)
   console.log('  PASS composer rescans, panel cleanup, queued writes, restarts and code spans')

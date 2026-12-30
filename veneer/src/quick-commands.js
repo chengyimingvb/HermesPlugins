@@ -336,7 +336,7 @@ const MESSAGES = {
       done: '完成',
       untitled: '未命名',
       remove: '删除',
-      limit: n => `最多 ${n} 条`,
+      limit: n => `最多 ${n} 条，补齐默认只使用剩余名额`,
       droppedHint: '标签显示的就是这里填的名称，名称须唯一；点击后输入框里出现同名标签，发送时标签替换为该条提示词。保存时名称为空、提示词与技能都为空、名称重复的行会被丢弃；面板按颜色分组横排（色板顺序），同色内按下方顺序。',
       colors: {
         neutral: '默认（Agent，无色）',
@@ -368,7 +368,7 @@ const MESSAGES = {
       done: 'Done',
       untitled: 'Untitled',
       remove: 'Remove',
-      limit: n => `Up to ${n}`,
+      limit: n => `Up to ${n}. Missing defaults only fill available slots.`,
       droppedHint: 'The chip shows this name, so names must be unique; picking one drops a chip by that name into the input and the prompt replaces it on send. Rows with an empty name, no prompt and no skill, or a duplicate name are dropped when saving; the panel groups the list below by colour (palette order), keeping this order inside one colour.',
       colors: {
         neutral: 'Default (Agent, no tint)',
@@ -462,7 +462,7 @@ function normalizeCommand(raw) {
     return null
   }
 
-  const label = typeof raw.label === 'string' ? labelText(raw.label).slice(0, LABEL_MAX) : ''
+  const label = typeof raw.label === 'string' ? labelText(raw.label).slice(0, LABEL_MAX).trimEnd() : ''
   const prompt = typeof raw.prompt === 'string' ? raw.prompt.trim().slice(0, PROMPT_MAX) : ''
   const skill = skillText(raw.skill)
   const rawColor = typeof raw.color === 'string' ? raw.color : ''
@@ -543,40 +543,41 @@ function migrateBoundPrompts(commands) {
   })
 }
 
-/** One-shot migration: add every shipped default a saved record predates. A
- *  row with the same label stays as the user left it, in DEFAULT_COMMANDS
- *  order; the rows of the user's own follow at the end. */
+/** Reserve a slot for every existing, normalized row before adding defaults.
+ *  Truncating the final list instead would silently drop custom commands. */
 function migrateAddedDefaults(commands) {
-  // An empty list is a real value ("no commands") — never refilled.
-  if (!commands.length) {
-    return commands
-  }
-
   const kept = new Map(commands.map(command => [command.label, command]))
-  const shippedLabels = new Set(PREF_DEFAULTS.commands.map(command => command.label))
-  const merged = PREF_DEFAULTS.commands.map(command => kept.get(command.label) || { ...command })
+  const merged = []
+  let available = MAX_COMMANDS - kept.size
 
-  for (const command of commands) {
-    if (!shippedLabels.has(command.label)) {
-      merged.push(command)
+  for (const command of PREF_DEFAULTS.commands) {
+    if (kept.has(command.label)) {
+      merged.push(kept.get(command.label))
+      kept.delete(command.label)
+    } else if (available > 0) {
+      merged.push({ ...command })
+      available--
     }
   }
 
-  return merged.slice(0, MAX_COMMANDS)
-}
-
-function migrateRecord(commands) {
-  return migrateAddedDefaults(migrateBoundPrompts(commands))
+  return [...merged, ...kept.values()]
 }
 
 function readPrefsFrom(raw) {
   const source = raw && typeof raw === 'object' ? raw : {}
-  const commands = normalizeCommands(source.commands)
+  const version = Number.isInteger(source.promptDefaults) ? source.promptDefaults : 0
+  let commands = normalizeCommands(source.commands)
 
-  return {
-    commands: source.promptDefaults === PROMPT_DEFAULTS_VERSION ? commands : migrateRecord(commands),
-    promptDefaults: PROMPT_DEFAULTS_VERSION
+  // A version 2 user may have deliberately typed the old prompt back in.
+  if (version < 2) {
+    commands = migrateBoundPrompts(commands)
   }
+
+  if (version < 3 && commands.length) {
+    commands = migrateAddedDefaults(commands)
+  }
+
+  return { commands, promptDefaults: Math.max(version, PROMPT_DEFAULTS_VERSION) }
 }
 
 function readPrefs() {
@@ -943,14 +944,17 @@ function draftWithToken(current, token) {
   return `${base}${sep}${token} `
 }
 
-function pickCommand(command, fallbackTarget) {
+function pickCommand(command, panel) {
   if (moduleDisposed) {
     return
   }
 
   const live = livePanel()
-  const target = focusedSession() || (live && live.target) || fallbackTarget || 'new'
+  if (!live || live.panel !== panel) {
+    return
+  }
 
+  const target = live.target
   closePanel()
 
   const token = chipToken(command && command.label)
@@ -1039,7 +1043,7 @@ function chipTooltip(command) {
 
 /** Build one panel element from the current prefs (plain DOM; labels/prompts
  *  go in as text/attributes, never as markup). */
-function buildPanel(target) {
+function buildPanel() {
   const panel = nodeElement('div', { [PANEL_ATTR]: '', role: 'region', 'aria-label': translate('menuLabel') })
   const lane = nodeElement('div', { 'data-veneer-qc-lane': '' })
   const current = $prefs.get()
@@ -1071,7 +1075,7 @@ function buildPanel(target) {
           event.stopPropagation()
         }
 
-        pickCommand(command, target)
+        pickCommand(command, panel)
       })
       lane.appendChild(chip)
     }
@@ -1153,6 +1157,16 @@ function startDismissWatch() {
 
   listen('keydown', onKey)
   listen('pointerdown', onPointer)
+  // A keyboard switch can reuse the same dock without an outside click.
+  // The old panel must never send a command into another conversation.
+  const focused = host?.state?.focusedSessionId
+  if (typeof focused?.subscribe === 'function') {
+    dismissOffs.push(focused.subscribe(() => {
+      if (activePanel && activePanel.target !== (focusedSession() || 'new')) {
+        closePanel()
+      }
+    }))
+  }
 }
 
 function closePanel() {
@@ -1194,7 +1208,7 @@ function openPanelFor(button, dock) {
   // A skill may have been installed/uninstalled since the last panel opened.
   refreshSkills()
 
-  const panel = buildPanel(target)
+  const panel = buildPanel()
 
   if (typeof strip.insertBefore === 'function') {
     strip.insertBefore(panel, strip.firstChild || null)
@@ -1374,7 +1388,7 @@ function startObserver() {
 
   try {
     if (ctxRef && typeof ctxRef.observeMutations === 'function') {
-      observer = { disconnect: ctxRef.observeMutations(onMutations, { childList: true, subtree: true }) }
+      observer = { disconnect: ctxRef.observeMutations(onMutations, { childList: true, subtree: true, elementsOnly: true }) }
       return
     }
 
@@ -1631,7 +1645,7 @@ function SettingsPage() {
             size: 'sm',
             variant: 'secondary',
             onClick: () => {
-              setDraft(savePrefs({ ...draft, commands: migrateAddedDefaults(draft.commands) }))
+              setDraft(savePrefs({ ...draft, commands: migrateAddedDefaults(normalizeCommands(draft.commands)) }))
               setEditing(null)
             },
             children: t('button.fill')
@@ -1755,6 +1769,7 @@ export default {
         scanQueued = null
         skillsInFlight = null
         skillsFetchedAt = 0
+        $skills.set({ loaded: false, items: [] })
 
         if (i18nOwner === ctx) {
           i18nOwner = null

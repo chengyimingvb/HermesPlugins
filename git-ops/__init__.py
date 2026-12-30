@@ -149,7 +149,8 @@ _TOOLS = [
                        "with 'error' on the entry. Start here for multi-repo work.",
         "parameters": {"type": "object", "properties": {
             "roots": {"type": "array", "items": {"type": "string"},
-                      "description": "Directories to scan. Omit to scan the session cwd."},
+                      "description": "Directories to scan, relative to the session cwd or absolute. "
+                                     "Omit to scan the session cwd."},
             "depth": {"type": "integer", "description": "Max depth below each root (default 6)."},
             "submodules": {"type": "boolean", "description": "Include submodule work trees (default true)."},
         }},
@@ -233,8 +234,8 @@ _TOOLS = [
             "remote": {"type": "string",
                        "description": "Remote name to pull from (default: the branch's upstream)."},
             "roots": {"type": "array", "items": {"type": "string"},
-                      "description": "Batch mode: pull every repo found under these roots, "
-                                     "one at a time, parents before their submodules."},
+                      "description": "Batch mode: pull every repo under these roots (relative to "
+                                     "session cwd or absolute), parents before their submodules."},
             "mode": {"type": "string", "enum": ["ff", "rebase"],
                      "description": "Default 'ff' (fast-forward only). 'rebase' also replays "
                                     "local commits when the branch has diverged."},
@@ -288,10 +289,10 @@ def register(ctx) -> None:
 
     def h_repos(args, **_kw):
         core = _gitops_hot()
-        roots = args.get("roots") or [cwd()]
-        depth = 6 if args.get("depth") is None else int(args.get("depth"))
+        roots = args.get("roots") or ["."]
+        depth = 6 if args.get("depth") is None else args["depth"]
         return core.envelope(core.scan, roots, depth,
-                             bool(args.get("submodules", True)))
+                             bool(args.get("submodules", True)), cwd=cwd())
 
     def h_status(args, **_kw):
         core = _gitops_hot()
@@ -304,7 +305,7 @@ def register(ctx) -> None:
 
     def h_log(args, **_kw):
         core = _gitops_hot()
-        limit = 20 if args.get("limit") is None else int(args.get("limit"))
+        limit = 20 if args.get("limit") is None else args["limit"]
         return core.envelope(core.log, args.get("repo") or ".", limit, cwd())
 
     def h_info(args, **_kw):
@@ -326,9 +327,9 @@ def register(ctx) -> None:
         core = _gitops_hot()
         mode = args.get("mode") or "ff"
         submodules = bool(args.get("submodules", True))
-        if args.get("roots"):
+        if args.get("roots") is not None:
             return _notifying(ctx, "pull", core.pull_many, args["roots"], cwd(), mode,
-                              submodules, 6 if args.get("depth") is None else int(args.get("depth")))
+                              submodules, 6 if args.get("depth") is None else args["depth"])
         return _notifying(ctx, "pull", core.pull, args.get("repo") or ".", cwd(), mode, submodules,
                           args.get("remote") or "")
 

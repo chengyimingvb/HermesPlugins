@@ -457,6 +457,7 @@ function stampNewest(root, previous, animate) {
  */
 const carriesGroup = node =>
   node.nodeType === 1 &&
+  node.isConnected !== false &&
   (node.getAttribute('data-slot') === 'aui_message-group' ||
     (node.childElementCount !== 0 && Boolean(node.querySelector(GROUP_SLOT))))
 
@@ -514,7 +515,7 @@ const lastGroupIn = node => {
 }
 
 /** Content roots touched by this batch: targets already inside one, or added roots. */
-const contentRootsOf = records => {
+const contentRootsOf = (records, mounted = new Set()) => {
   const roots = new Set()
 
   for (const record of records) {
@@ -530,18 +531,20 @@ const contentRootsOf = records => {
     }
 
     for (const node of record?.addedNodes || []) {
-      if (!node || node.nodeType !== 1) {
+      if (!node || node.nodeType !== 1 || node.isConnected === false) {
         continue
       }
 
       if (typeof node.matches === 'function' && node.matches(CONTENT_SLOT)) {
         roots.add(node)
+        mounted.add(node)
         continue
       }
 
       if (node.childElementCount !== 0 && typeof node.querySelectorAll === 'function') {
         for (const inner of node.querySelectorAll(CONTENT_SLOT)) {
           roots.add(inner)
+          mounted.add(inner)
         }
       }
     }
@@ -589,14 +592,12 @@ const addedNewestIn = (root, records) => {
  * still-attached root decides the new newest.
  */
 function groupBatchEffect(records) {
-  let added = false
   let touched = false
 
   for (const record of records) {
     for (const node of record.addedNodes || []) {
       if (carriesGroup(node)) {
-        touched = true
-        added = true
+        return { touched: true, added: true }
       }
     }
 
@@ -607,7 +608,7 @@ function groupBatchEffect(records) {
     }
   }
 
-  return { touched, added }
+  return { touched, added: false }
 }
 
 // ── settings page ─────────────────────────────────────────────────────────
@@ -868,16 +869,31 @@ export default {
               return
             }
 
-            for (const root of contentRootsOf(records)) {
+            const mounted = new Set()
+            for (const root of contentRootsOf(records, mounted)) {
+              if (root.isConnected === false) {
+                stamped.delete(root)
+                continue
+              }
+
               const previous = stamped.get(root) || null
 
               if (added) {
                 const candidate = addedNewestIn(root, records)
 
-                // An added group answers the newest directly (no full-transcript
-                // scan); a swapped/new root falls back to one scan of that root.
-                restamp(root, true, candidate || undefined)
-                continue
+                // Loading older history prepends groups. Keep the tail and its
+                // animation untouched while it still follows the added row.
+                if (candidate && previous && isElementIn(previous, root) &&
+                    (candidate.compareDocumentPosition?.(previous) & 4)) {
+                  continue
+                }
+
+                // An addition in another pane must not animate or rescan this
+                // one. A newly mounted root can be nested in a larger subtree.
+                if (candidate || mounted.has(root)) {
+                  restamp(root, true, candidate || undefined)
+                  continue
+                }
               }
 
               // Removal-only: never query removed subtrees. Keep the tracked
@@ -890,7 +906,7 @@ export default {
             }
           },
           document.documentElement || document.body,
-          { childList: true, subtree: true }
+          { childList: true, subtree: true, elementsOnly: true }
         )
       } else if (typeof observer.observe === 'function') {
         observer.observe(document.documentElement || document.body, { childList: true, subtree: true })

@@ -38,7 +38,8 @@ import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 
-import { buildVeneer, checkVeneer, MODULES, VENEER_DIR } from './veneer-bundle.mjs'
+import { buildVeneer, MODULES, VENEER_DIR } from './veneer-bundle.mjs'
+import { checkDesktop } from './check-desktop.mjs'
 
 const MARKER = '.hermes-package.json'
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -244,14 +245,15 @@ function rebuildVeneer() {
   const target = path.join(VENEER_DIR, 'desktop', 'plugin.js')
   const previous = inspect(REPO, target)
 
-  if (output !== builtVeneer) {
-    checkVeneer(output)
-  }
+  if (output !== builtVeneer) checkDesktop('veneer', output)
   if (!previous || fs.readFileSync(target, 'utf8') !== output) {
     replaceFile(target, output, previous)
   }
   builtVeneer = output
 }
+
+// In watch mode a backend-only edit need not start another parser process.
+const checkedEntries = new Map()
 
 /** Read each source once. Validate every target before replacing any installed file. */
 function syncOne(id) {
@@ -280,6 +282,14 @@ function syncOne(id) {
   const files = packages.length ? walk(from) : walk(path.join(from, 'desktop'), 'desktop')
   for (const file of files) {
     const bytes = fs.readFileSync(path.join(from, file))
+    if (file === 'desktop/plugin.js') {
+      if (id === 'veneer') {
+        if (!bytes.equals(Buffer.from(builtVeneer))) throw new Error('bundle changed during sync')
+      } else if (!checkedEntries.get(id)?.equals(bytes)) {
+        checkDesktop(id, bytes)
+        if (watch) checkedEntries.set(id, bytes)
+      }
+    }
     const plan = (group, relative) => {
       const target = path.join(group.dir, relative)
       const previous = inspect(hermesRoot, target)

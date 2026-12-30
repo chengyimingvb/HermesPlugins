@@ -542,6 +542,7 @@ export default {
     const tabsWatch = {
       subtree: true,
       childList: true,
+      elementsOnly: true,
       attributes: true,
       attributeFilter: ['data-active', 'data-state', 'role', 'class', 'aria-hidden', 'aria-selected']
     }
@@ -558,6 +559,7 @@ export default {
       observer.observe(document.documentElement || document.body, tabsWatch)
     }
 
+    const offLocale = ctx.i18n?.onLocaleChange?.(paint)
     paint()
 
     if (typeof ctx.onDispose === 'function') {
@@ -569,6 +571,9 @@ export default {
 
         observer?.disconnect()
         observer = null
+        if (typeof offLocale === 'function') {
+          offLocale()
+        }
 
         if (typeof document.querySelectorAll === 'function') {
           for (const btn of document.querySelectorAll(`[${BTN_ATTR}]`)) {

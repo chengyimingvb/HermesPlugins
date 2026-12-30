@@ -1,5 +1,5 @@
 name: plugin-importer
-version: 0.2.1
+version: 0.2.2
 description: >
   Import every local plugin in a chosen directory, both halves at once: scans
   each subdirectory that carries a plugin.yaml and copies the desktop half to

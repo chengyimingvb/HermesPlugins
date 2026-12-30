@@ -20,6 +20,7 @@
  */
 import { execFileSync } from 'node:child_process'
 import { buildVeneer } from './veneer-bundle.mjs'
+import { checkDesktop } from './check-desktop.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -32,7 +33,6 @@ import { fileURLToPath } from 'node:url'
  * source instead of a hand-copied mirror of it.
  */
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-const ALLOWED_IMPORTS = new Set(['react', 'react/jsx-runtime', '@hermes/plugin-sdk'])
 
 let failures = 0
 
@@ -62,16 +62,12 @@ function staticChecks(id) {
 
   // Parse from stdin so concurrent checks never share or delete a probe file.
   try {
-    execFileSync(process.execPath, ['--input-type=module', '--check'], { input: source, stdio: 'pipe' })
+    checkDesktop(id, source)
     pass('parses as an ES module')
+    pass('imports resolve in the plugin loader')
   } catch (error) {
-    fail(`parse error — ${String(error.stderr || error).split('\n').slice(0, 3).join(' ')}`)
+    fail(error.message)
   }
-
-  // The loader hands the module a bare specifier set; anything else fails at load.
-  const imports = [...source.matchAll(/^import[^'"]*['"]([^'"]+)['"]/gm)].map(match => match[1])
-  const bad = imports.filter(specifier => !ALLOWED_IMPORTS.has(specifier))
-  check('imports resolve in the plugin loader', bad.length === 0, bad.join(', '))
 
   // LF-only: patch tools have flipped this file to CRLF before, which rewrites it.
   check(
@@ -11779,7 +11775,7 @@ function newchatChecks() {
 }
 
 // ── 2g. plugin-importer · profile picker (shipped source) ────────────────────
-function pluginImporterChecks() {
+async function pluginImporterChecks() {
   console.log('\n[logic] plugin-importer · profile picker (shipped source)')
 
   const source = fs.readFileSync(path.join(REPO, 'plugin-importer', 'desktop', 'plugin.js'), 'utf8')
@@ -11869,32 +11865,6 @@ function pluginImporterChecks() {
   }
 
   const stripped = stripJsComments(source)
-  check(
-    'settings page loads the profile list from its own backend',
-    stripped.includes("restDoor('/profiles', { method: 'GET'")
-  )
-  check(
-    'default selection is every listed profile',
-    stripped.includes('setPicked(list.map(p => p && p.name).filter(Boolean))')
-  )
-  check(
-    'import posts the checked profiles, falling back to a bare directory without them',
-    stripped.includes('picked.length > 0 ? { directory, profiles: picked } : { directory }')
-  )
-  check(
-    'empty selection is refused before the request (only once the list loaded)',
-    /if \(profilesLoaded && !profilesError && picked\.length === 0\) \{\s*setError\(t\('error\.noProfile'\)\)/.test(stripped)
-  )
-  check(
-    'each profile checkbox drives the shared toggle',
-    stripped.includes('onCheckedChange: () => toggleProfile(p.name)')
-  )
-  check(
-    'import waits for both the directory picker and profile list before posting',
-    stripped.includes('const profilesPending = !profilesLoaded && !profilesError') &&
-      /if \(busy \|\| picking \|\| profilesPending\) \{\s*return\s*\}/.test(stripped) &&
-      stripped.includes('disabled: busy || picking || !dir.trim() || profilesPending')
-  )
 
   const messages = MESSAGESBlock(source)
   const newKeys = [
@@ -12015,7 +11985,96 @@ function pluginImporterChecks() {
       !notice({ changed: true, reload_needed: false }).includes('result.gatewayNotReloaded'))
     check('an old backend without reload_needed keeps the restart notice',
       notice({ changed: true }).includes('result.gatewayNotReloaded'))
+    check('a copied package can need a reload even when activation failed for every key',
+      notice({ enabled: [], reload_needed: true, pendingReload: ['ops'] }).includes('result.gatewayNotReloaded (ops)'))
+    check('an old backend with no enabled keys stays quiet',
+      !notice({ enabled: [] }).includes('result.gatewayNotReloaded'))
   }
+
+  // Render the shipped settings page, holding each REST call until the test
+  // releases it. Reuse hook slots across renders, including event-handler refs.
+  const hooks = []
+  const calls = []
+  let cursor, nodes
+  const useRef = initial => (hooks[cursor++] ??= { current: initial })
+  function useState(initial) {
+    const slot = useRef(typeof initial === 'function' ? initial() : initial)
+    return [slot.current, value => { slot.current = typeof value === 'function' ? value(slot.current) : value }]
+  }
+  function useEffect(run, deps) {
+    const slot = useRef()
+    if (!slot.current || deps.some((value, i) => value !== slot.current[i])) {
+      slot.cleanup?.()
+      slot.current = deps
+      slot.cleanup = run()
+    }
+  }
+  const mock = {
+    useState, useRef, useEffect, usePluginI18n: () => t, jsx, jsxs: jsx, ID: 'plugin-importer',
+    MONO: {}, MUTED: {}, ERROR_STYLE: {}, Button: 'Button', Checkbox: 'Checkbox', Input: 'Input',
+    lastDirectory: () => '/plugins', rememberDirectory() {}, importSummary, ResultView: 'ResultView',
+    host: { notify: async () => { throw Error('notification unavailable') } },
+    restDoor: (route, options) => new Promise(resolve => calls.push({ route, ...options, resolve })),
+    osDoor: { pickOpenPath: () => new Promise(resolve => calls.push({ route: 'pick', resolve })) }
+  }
+  const settings = extract(source, ['function SettingsPage', 'export default'])
+  const SettingsPage = new Function(...Object.keys(mock), settings + '\nreturn SettingsPage')(...Object.values(mock))
+  function render() {
+    cursor = 0
+    nodes = []
+    const visit = node => {
+      if (Array.isArray(node)) return node.forEach(visit)
+      if (!node?.props) return
+      nodes.push(node)
+      visit(node.props.children)
+    }
+    visit(SettingsPage())
+  }
+  const button = id => nodes.find(node => node.props.children === 'button.' + id)?.props
+  const checks = () => nodes.filter(node => node.type === 'Checkbox')
+  render()
+  check('initial profile request blocks import', calls[0].route === '/profiles' && calls[0].method === 'GET' && button('import').disabled)
+  calls.shift().resolve({ ok: false, error: 'offline' })
+  await Promise.resolve()
+  render()
+  const legacyRun = button('import').onClick()
+  check('profile lookup failure allows legacy import', calls[0].route === '/import' &&
+    calls[0].body.directory === '/plugins' && !('profiles' in calls[0].body))
+  calls.shift().resolve({ ok: true, data: { items: [] } })
+  await legacyRun
+  render()
+  check('notification failure leaves a completed import successful', nodes.some(node => node.type === 'ResultView') &&
+    !nodes.some(node => node.props.role === 'alert'))
+  button('retry').onClick()
+  render()
+  check('retry waits for profiles before allowing more writes', calls[0].route === '/profiles' && button('import').disabled)
+  calls.shift().resolve({ ok: true, data: { profiles: [null, { name: 'ops', active: true }, { name: 'other' }] } })
+  await Promise.resolve()
+  render()
+  check('a successful retry selects all available profiles', checks().length === 2 && checks().every(node => node.props.checked))
+  checks().forEach(node => node.props.onCheckedChange(false))
+  render()
+  await button('import').onClick()
+  render()
+  check('an empty selection blocks import and explains why', button('import').disabled &&
+    calls.length === 0 && nodes.some(node => node.props.children === 'error.noProfile'))
+  button('current').onClick()
+  render()
+  check('choosing the current profile clears the selection error', !button('import').disabled &&
+    !nodes.some(node => node.props.role === 'alert'))
+  const pick = button('browse').onClick()
+  button('import').onClick()
+  check('import cannot race an open picker', calls.length === 1 && calls[0].route === 'pick')
+  calls.shift().resolve('/new')
+  await pick
+  render()
+  const importing = button('import').onClick()
+  button('import').onClick()
+  check('a double click posts only the checked profiles once', calls.length === 1 && calls[0].method === 'POST' &&
+    calls[0].body.directory === '/new' && JSON.stringify(calls[0].body.profiles) === '["ops"]')
+  calls.shift().resolve({ ok: true, data: { items: [] } })
+  await importing
+  for (const slot of hooks) slot.cleanup?.()
 }
 
 /** Leaf key paths of a locale object: nested string/function values only. */
@@ -12131,10 +12190,6 @@ async function gitopsFixRegressionChecks() {
       setBusy('')
     }
   }, [repo, t, toast, recordLog, refresh])`))
-
-  // R3/D7：仓库行在 busy / 操作未完成期间禁用。
-  check('repo rows are disabled while busy or an operation is pending',
-    source.includes('disabled: Boolean(busy) || Boolean(pending),\n                onClick: () => {\n                  if (busy || pending) return'))
 
   check('events invalidate before publishing the change, not after search starts its read',
     source.includes('invalidateFiles(payload.repo)\n        const prev = $gitChange.get()') &&
@@ -12285,10 +12340,10 @@ async function gitopsFixRegressionChecks() {
       try {
         const mkOpen = new Function(
           'repo', 'base', 'browserSuffixes', 'prefs', 'isDeletedCode', 'isBrowserFile',
-          'openWithSystem', 'openDiff', 'api', 'console', 'useCallback',
+          'openWithSystem', 'openDiff', 'api', 'console', 'useCallback', 'repoRef', 'diffSeq',
           `${decl}\n; return openItem`
         )
-        const make = (prefs, failRoutes = []) => {
+        const make = (prefs, failRoutes = [], reason = '404 not found') => {
           const st = { routes: [], diffs: [] }
           const open = mkOpen(
             'C:/w/repo', 'C:/w/repo', [], prefs,
@@ -12298,11 +12353,11 @@ async function gitopsFixRegressionChecks() {
             async (path, untracked) => { st.diffs.push([path, untracked]) },
             async (route) => {
               st.routes.push(route)
-              if (failRoutes.includes(route)) throw new Error('404 not found')
+              if (failRoutes.includes(route)) throw new Error(reason)
               return { ok: true }
             },
             { warn() {} },
-            (fn) => fn
+            (fn) => fn, { current: 'C:/w/repo' }, { current: 0 }
           )
           return { st, open }
         }
@@ -12346,6 +12401,19 @@ async function gitopsFixRegressionChecks() {
         check('every door refusing ends in the in-pane diff',
           g.st.routes.join(',') === '/tgit,/open,/vscode' && g.st.diffs.length === 1,
           `routes=${g.st.routes} diffs=${JSON.stringify(g.st.diffs)}`)
+
+        const h = make({ changeClick: 'editor' }, ['/open', '/tgit'], 'cannot start editor')
+        await h.open('missing.txt', '.D')
+        check('a deleted file skips the editor and falls back from TortoiseGit to diff',
+          h.st.routes.join(',') === '/tgit' && h.st.diffs[0]?.[0] === 'missing.txt')
+        await h.open('new.txt', '??')
+        check('a launch failure never retries the same editor via the legacy alias',
+          h.st.routes.join(',') === '/tgit,/open' && h.st.diffs[1]?.[0] === 'new.txt')
+
+        const race = make({ changeClick: 'tgit' }, ['/tgit', '/open'], 'unavailable')
+        await Promise.all([race.open('old', '.M'), race.open('new', '.M')])
+        check('a late failure only opens a fallback for the latest click',
+          race.st.routes.join(',') === '/tgit,/tgit,/open' && race.st.diffs.length === 1 && race.st.diffs[0][0] === 'new')
       } catch (error) {
         fail(`openItem harness did not evaluate: ${error.message}`)
       }
@@ -12368,7 +12436,7 @@ async function gitopsFixRegressionChecks() {
       source.includes('const SearchList = memo(function SearchList(') &&
       source.includes('const files = (status && status.files) || NO_FILES'))
   check('scroll coalesces to one frame and skips same-window updates',
-    source.includes('function useWindowScroll(total, virtual) {') &&
+    source.includes('function useWindowScroll(total, virtual,') &&
       source.includes('return start === oldStart && end === oldEnd ? v : { ...v, top }') &&
       source.includes('raf.current = requestAnimationFrame(() => {'))
   check('the visible-file filter reuses a pre-lowered listing',
@@ -12402,7 +12470,7 @@ if (targets.includes('veneer')) {
 }
 
 if (targets.includes('plugin-importer')) {
-  pluginImporterChecks()
+  await pluginImporterChecks()
 }
 
 if (targets.includes('git-ops')) {

@@ -1,87 +1,23 @@
 name: veneer
-version: "0.3.2"
+version: "0.3.3"
 description: >-
-  One appearance bundle for the Hermes desktop UI plus three tools, assembled
-  from seven factory-scoped modules (bubble-layout, bubble-process,
-  sidebar-toolkit, chat-switch-fade, newchat, tabs, quick-commands). A single Veneer settings
-  page
-  (Settings ▸ Plugins ▸ Veneer) carries one switch per module with that
-  module's knobs right under its switch where it has any (tabs and newchat
-  have none):
-  turning one off disposes only that module's own observers, timers, styles
-  and registrations. The modules that store preferences (layout, process,
-  sidebar, fade, commands) each keep their own prefs field set and defaults under the
-  veneer plugin's storage, with a one-time fallback to the legacy standalone
-  plugin's stored prefs; tabs and newchat are stateless and have no legacy
-  standalone plugin key, commands has no legacy key either. Defaults:
-  bubble-layout tints the user bubble with 2% accent and adds a newest-turn
-  entry animation (260 ms, 10 px rise, snap easing; 0 turns it off);
-  bubble-process line height 16 px, gap 12 px, one neutral status line (no tool
-  names or commands), tool + reasoning rows hidden across the transcript and
-  the settled work line read-only (time only); sidebar-toolkit fold limit 5,
-  agent arc on, agent card shows the brand outline when expanded and keeps its
-  own 1px rule when collapsed (core's SVG stroke hidden),
-  project expand-collapse tween 180 ms linear, and Agent card
-  expand / collapse easing overrides (cubic-bezier(0.45, 0, 0.55, 1) and
-  ease-in, core timings unchanged); chat-switch fade 220 ms, offset 0, ease-out;
-  newchat makes a New chat click look like an instant switch: the sidebar
-  row, a project +, an empty project's row, an agent-card + or the tab-strip +
-  immediately selects a loading new chat (ghost tab takes the selected fill,
-  the old tab and sidebar row drop theirs) and covers the chat column the click
-  came from (opaque cover with a centred spinner, "Opening new chat…" pill;
-  another visible column stays interactive). The cover
-  stays while session.create or the new surface is still switching, and lifts
-  only when the new chat is actually on screen — a silently adopted tab is
-  not enough, so the previous conversation never flashes back. A strip + on
-  an untitled draft paints no cover; a Browser tab's + is not a New-chat
-  entry; a repeat click is swallowed; a failed create clears at once
-  (8 s cap);
-  tabs adds a close-other-chat-tabs button at the end of a chat tab strip
-  that closes every inactive conversation tab, skipping tabs that are running
-  or waiting for input (shown while the strip holds an inactive conversation
-  tab, greyed out while all of them are busy; in the Portal shell it rides the
-  zone header right in front of the chat bar's right-hand button row (after the
-  48px drag square), so it sits beside the first of them instead of stopping
-  short of the row); commands injects a bolt button
-  right of the composer + (DOM seam: the SDK composer.leading render seam would
-  force the Portal two-row layout) that opens a same-width command panel above
-  the input — outside the composer card, as the composer-above strip's own row
-  (DOM seam; no render slot exists outside the card; chips wrap into 2, 3… rows
-  when a row fills up, the dock row growing with them, and a close button at the right,
-  rising in over 140 ms and off under prefers-reduced-motion; default 执行,
-  修复, 旁问, 计划, 评审, 审查, 精简, 复盘, 盘点 plus 继续, 确认问题, 问答, 修改,
-  初始化, 后台, 提交并推送)
-  and appends the picked command's chip token (its own label, quoted when it
-  holds whitespace, plus a trailing space) as a new paragraph of the composer
-  whose button opened it (host.composer.getDraft -> setDraft: session id, or
-  'new' for a fresh draft; the space keeps typing after the chip from fusing
-  into another ref value): the token is a @tool: reference, so the core
-  composer hydrates it into a native ref chip whose text is the command's
-  label (no backend command, no ASCII alias), and a composer.middleware
-  contribution rewrites every @tool: ref whose value matches a configured
-  label to that command's prompt right before send. Labels are the chip
-  identity and must be unique (a duplicate row is dropped on save); the panel
-  shows each command as a tinted chip — label only, prompt on hover — colour
-  picked from the Cursor composer mode palette (Agent default / Ask green /
-  Plan yellow / Debug red / Spec cyan / Multitask purple / Background magenta;
-  old hue names map onto it), a command can also be bound to a slash action — a
-  skill or a built-in free-text command (commands.catalog's skill list plus the
-  gateway's _PROMPT_COMMANDS /plan /init /learn /moa /blueprint and the
-  free-text /btw /bg /refine /review, each only when the catalog lists it; picked in
-  the settings row, stored as the slug without its /; a prompt may be empty
-  when a binding is set — a bare /name invocation, and every skill-bound
-  DEFAULT ships with an empty prompt, editable in settings): the send-time middleware hoists /name (stacked /a /b, at most 5)
-  in front of the expanded text because the backend reads a skill or prompt
-  command slash only at the head of a message, adds no prefix when the message
-  already starts with /, and drops the binding (prompt still expands) when the
-  catalog no longer offers it; command list edited under its switch, an empty
-  list kept as empty).
-  The HUD band is left untouched
-  and the four appearance modules stay portal-scoped; newchat is portal-only;
-  tabs adds its button to the
-  chat tab strip in both shells, styled from each shell's tokens; commands
-  injects its button and renders its panel in both shells. No core
-  edit; disable the plugin to restore stock behaviour.
+  Customize the Hermes desktop with seven independent switches in
+  Settings ▸ Plugins ▸ Veneer. In Portal, bubble-layout tints the user bubble
+  with 2% accent and adds a newest-turn entry animation (260 ms, 10 px rise,
+  snap easing). A compact status line replaces tool and reasoning rows
+  (bubble-process line height 16 px, gap 12 px). The sidebar keeps the
+  first five chats per project and any active chats visible. Motion defaults
+  include a project expand-collapse tween 180 ms linear, Agent card easing
+  curves cubic-bezier(0.45, 0, 0.55, 1) and ease-in, and a short transition
+  between conversations (chat-switch fade 220 ms, offset 0, ease-out).
+  New chat shows a loading tab and covers only the originating pane.
+  In Portal and Classic, close other idle chats in the same tab strip.
+  Enabling quick commands injects a bolt button right of the composer +.
+  Clicking it opens a same-width command panel above the input for
+  customizable prompts, skills and slash commands.
+  The panel includes by default 执行, 修复, 旁问, 计划, 评审, 审查, 精简, 复盘, 盘点
+  plus 继续, 确认问题, 问答, 修改, 初始化, 后台, 提交并推送. Missing defaults
+  use available slots without replacing custom commands.
 author: CY
 license: MIT
 requires_hermes: ">=0.22.7"

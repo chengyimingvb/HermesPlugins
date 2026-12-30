@@ -70,6 +70,17 @@ def main() -> int:
               r.get("ok") and pending.get("work", {}).get("pending") is True
               and pending.get("lib", {}).get("kind") == "submodule", r)
 
+        comma = fx.root / "app, mobile"
+        run("init", "-b", "main", str(comma), env=fx.env)
+        r = client.get(f"{BASE}/repos", params={"roots": str(comma), "cwd": str(comma),
+                                               "probe": 0, "depth": 0}).json()
+        check("GET /repos treats a comma in the workspace as a literal path",
+              r.get("ok") and [Path(x["path"]) for x in r["data"]["repos"]] == [comma], r)
+        r = client.get(f"{BASE}/repos", params={"roots": "work,sub-work", "cwd": str(fx.root),
+                                               "probe": 0, "depth": 0}).json()
+        check("GET /repos resolves comma-separated relative roots against the workspace",
+              r.get("ok") and {Path(x["path"]) for x in r["data"]["repos"]} == {fx.work, fx.sub_work}, r)
+
         r = client.get(f"{BASE}/status", params={"repo": ".", "cwd": work}).json()
         check("GET /status branch", r["ok"] and r["data"]["branch"] == "main", r)
         check("GET /status carries the sig the pane skips renders with",
@@ -347,6 +358,10 @@ def main() -> int:
             r = {"ok": True, "error": "", "_raised": repr(exc)}
         check("POST /pull refuses a non-integer depth inside the envelope",
               r.get("ok") is False and "depth" in r.get("error", ""), r)
+        for roots in ([], "work", [""]):
+            r = client.post(f"{BASE}/pull", json={"roots": roots, "cwd": work}).json()
+            check(f"POST /pull rejects malformed roots {roots!r} without running git",
+                  r.get("ok") is False and "roots" in r.get("error", "") and not r.get("log"), r)
         r = client.post(f"{BASE}/pull", json={"roots": [work], "cwd": work, "depth": 0,
                                               "submodules": False}).json()
         check("POST /pull depth=0 only pulls the named root, not nested repositories",

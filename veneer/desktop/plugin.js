@@ -328,6 +328,17 @@ function createMutationHub() {
   const subscribers = new Set()
   let observer = null
 
+  const hasElement = nodes => {
+    for (const node of nodes || []) {
+      if (node.nodeType === 1) {
+        return true
+      }
+    }
+    return false
+  }
+  const structural = record =>
+    record.type !== 'childList' || hasElement(record.addedNodes) || hasElement(record.removedNodes)
+
   const dispatch = records => {
     const first = records[0]
 
@@ -339,6 +350,7 @@ function createMutationHub() {
     // or class changes). Share that array and skip unrelated modules entirely.
     const uniform = records.length === 1 ||
       records.every(record => record.type === first.type && record.attributeName === first.attributeName)
+    let elementRecords
 
     for (const sub of [...subscribers]) {
       if (!subscribers.has(sub) || (uniform && !sub.accepts(first))) {
@@ -346,7 +358,14 @@ function createMutationHub() {
       }
 
       try {
-        const batch = uniform ? records : records.filter(sub.accepts)
+        // Streaming text swaps and timer ticks cannot move a button, panel or
+        // chat surface. Filter once for all structural observers, even when
+        // text and element changes arrive in the same commit.
+        if (sub.elementsOnly && !elementRecords) {
+          elementRecords = records.every(structural) ? records : records.filter(structural)
+        }
+        const source = sub.elementsOnly ? elementRecords : records
+        const batch = uniform ? source : source.filter(sub.accepts)
 
         if (batch.length) {
           sub.callback(batch)
@@ -396,7 +415,7 @@ function createMutationHub() {
       const accepts = record => record.type === 'childList'
         ? childList
         : attributes && record.type === 'attributes' && (!filter || filter.has(record.attributeName))
-      const sub = { callback, childList, attributes, filter, accepts }
+      const sub = { callback, childList, attributes, filter, accepts, elementsOnly: Boolean(options.elementsOnly) }
       subscribers.add(sub)
       observe()
 
@@ -1096,6 +1115,7 @@ function stampNewest(root, previous, animate) {
  */
 const carriesGroup = node =>
   node.nodeType === 1 &&
+  node.isConnected !== false &&
   (node.getAttribute('data-slot') === 'aui_message-group' ||
     (node.childElementCount !== 0 && Boolean(node.querySelector(GROUP_SLOT))))
 
@@ -1153,7 +1173,7 @@ const lastGroupIn = node => {
 }
 
 /** Content roots touched by this batch: targets already inside one, or added roots. */
-const contentRootsOf = records => {
+const contentRootsOf = (records, mounted = new Set()) => {
   const roots = new Set()
 
   for (const record of records) {
@@ -1169,18 +1189,20 @@ const contentRootsOf = records => {
     }
 
     for (const node of record?.addedNodes || []) {
-      if (!node || node.nodeType !== 1) {
+      if (!node || node.nodeType !== 1 || node.isConnected === false) {
         continue
       }
 
       if (typeof node.matches === 'function' && node.matches(CONTENT_SLOT)) {
         roots.add(node)
+        mounted.add(node)
         continue
       }
 
       if (node.childElementCount !== 0 && typeof node.querySelectorAll === 'function') {
         for (const inner of node.querySelectorAll(CONTENT_SLOT)) {
           roots.add(inner)
+          mounted.add(inner)
         }
       }
     }
@@ -1228,14 +1250,12 @@ const addedNewestIn = (root, records) => {
  * still-attached root decides the new newest.
  */
 function groupBatchEffect(records) {
-  let added = false
   let touched = false
 
   for (const record of records) {
     for (const node of record.addedNodes || []) {
       if (carriesGroup(node)) {
-        touched = true
-        added = true
+        return { touched: true, added: true }
       }
     }
 
@@ -1246,7 +1266,7 @@ function groupBatchEffect(records) {
     }
   }
 
-  return { touched, added }
+  return { touched, added: false }
 }
 
 // ── settings page ─────────────────────────────────────────────────────────
@@ -1507,16 +1527,31 @@ return {
               return
             }
 
-            for (const root of contentRootsOf(records)) {
+            const mounted = new Set()
+            for (const root of contentRootsOf(records, mounted)) {
+              if (root.isConnected === false) {
+                stamped.delete(root)
+                continue
+              }
+
               const previous = stamped.get(root) || null
 
               if (added) {
                 const candidate = addedNewestIn(root, records)
 
-                // An added group answers the newest directly (no full-transcript
-                // scan); a swapped/new root falls back to one scan of that root.
-                restamp(root, true, candidate || undefined)
-                continue
+                // Loading older history prepends groups. Keep the tail and its
+                // animation untouched while it still follows the added row.
+                if (candidate && previous && isElementIn(previous, root) &&
+                    (candidate.compareDocumentPosition?.(previous) & 4)) {
+                  continue
+                }
+
+                // An addition in another pane must not animate or rescan this
+                // one. A newly mounted root can be nested in a larger subtree.
+                if (candidate || mounted.has(root)) {
+                  restamp(root, true, candidate || undefined)
+                  continue
+                }
               }
 
               // Removal-only: never query removed subtrees. Keep the tracked
@@ -1529,7 +1564,7 @@ return {
             }
           },
           document.documentElement || document.body,
-          { childList: true, subtree: true }
+          { childList: true, subtree: true, elementsOnly: true }
         )
       } else if (typeof observer.observe === 'function') {
         observer.observe(document.documentElement || document.body, { childList: true, subtree: true })
@@ -3178,7 +3213,7 @@ return {
       typeof document === 'undefined'
         ? null
         : typeof ctx.observeMutations === 'function'
-          ? { disconnect: ctx.observeMutations(onMutations, { childList: true, subtree: true }) }
+          ? { disconnect: ctx.observeMutations(onMutations, { childList: true, subtree: true, elementsOnly: true }) }
           : typeof MutationObserver !== 'undefined'
             ? new MutationObserver(onMutations)
             : null
@@ -6754,6 +6789,9 @@ return {
         return
       }
 
+      // pushState does not fire a navigation event. Only poll the URL while
+      // waiting. The observer already reports pane, tab and toast changes.
+      let lastRoute = session.route
       const tick = () => {
         routeFrame = 0
 
@@ -6761,7 +6799,11 @@ return {
           return
         }
 
-        watch()
+        const current = locationKey()
+        if (current !== lastRoute || !observer || typeof MutationObserver !== 'function') {
+          lastRoute = current
+          watch()
+        }
 
         if (session && session.clicked) {
           routeFrame = requestAnimationFrame(tick)
@@ -7310,9 +7352,7 @@ return {
     }
 
     /** Once the real tab exists, it takes the selected look; the ghost steps aside. */
-    const ensureFront = () => {
-      const tab = landedTab()
-
+    const ensureFront = tab => {
       if (!tab || typeof tab.setAttribute !== 'function') {
         return
       }
@@ -7554,22 +7594,6 @@ return {
       }
     }
 
-    const tabLanded = () => {
-      if (!session || !session.seen) {
-        return false
-      }
-
-      for (const tab of columnTabNodes()) {
-        const id = String(tab.getAttribute('data-tree-tab') || '')
-
-        if (id.indexOf(SESSION_PREFIX) === 0 && !session.seen.has(id)) {
-          return true
-        }
-      }
-
-      return false
-    }
-
     /** A session-tile the click had not already seen: the new chat's own pane. */
     const isNewSessionPane = id =>
       Boolean(session && session.seen && id && id.indexOf(SESSION_PREFIX) === 0 && !session.seen.has(id))
@@ -7650,7 +7674,7 @@ return {
         return true
       }
 
-      return tabLanded()
+      return Boolean(landedTab())
     }
 
     const startClick = (btn, sel, event) => {
@@ -7906,8 +7930,9 @@ return {
       // The real tab can land in the strip before the pane fronts: it takes
       // the selected look, the ghost steps aside, and the cover stays until
       // the new chat is the visible surface.
-      if (tabLanded()) {
-        ensureFront()
+      const tab = landedTab()
+      if (tab) {
+        ensureFront(tab)
       } else {
         ensureGhost()
       }
@@ -7918,8 +7943,12 @@ return {
     const newchatWatch = {
       subtree: true,
       childList: true,
+      elementsOnly: true,
       attributes: true,
-      attributeFilter: ['data-shell', 'data-zone-pane', 'data-pane-hidden', 'data-session-anchor', 'data-session-switching', 'data-active', 'aria-selected']
+      attributeFilter: [
+        'data-shell', 'data-zone-pane', 'data-pane-hidden', 'data-session-anchor', 'data-session-switching',
+        'data-active', 'data-tree-tab', 'data-chat-unfocused', 'aria-selected', 'aria-current', 'role'
+      ]
     }
 
     if (typeof ctx.observeMutations === 'function') {
@@ -8508,6 +8537,7 @@ return {
     const tabsWatch = {
       subtree: true,
       childList: true,
+      elementsOnly: true,
       attributes: true,
       attributeFilter: ['data-active', 'data-state', 'role', 'class', 'aria-hidden', 'aria-selected']
     }
@@ -8524,6 +8554,7 @@ return {
       observer.observe(document.documentElement || document.body, tabsWatch)
     }
 
+    const offLocale = ctx.i18n?.onLocaleChange?.(paint)
     paint()
 
     if (typeof ctx.onDispose === 'function') {
@@ -8535,6 +8566,9 @@ return {
 
         observer?.disconnect()
         observer = null
+        if (typeof offLocale === 'function') {
+          offLocale()
+        }
 
         if (typeof document.querySelectorAll === 'function') {
           for (const btn of document.querySelectorAll(`[${BTN_ATTR}]`)) {
@@ -8872,7 +8906,7 @@ const MESSAGES = {
       done: '完成',
       untitled: '未命名',
       remove: '删除',
-      limit: n => `最多 ${n} 条`,
+      limit: n => `最多 ${n} 条，补齐默认只使用剩余名额`,
       droppedHint: '标签显示的就是这里填的名称，名称须唯一；点击后输入框里出现同名标签，发送时标签替换为该条提示词。保存时名称为空、提示词与技能都为空、名称重复的行会被丢弃；面板按颜色分组横排（色板顺序），同色内按下方顺序。',
       colors: {
         neutral: '默认（Agent，无色）',
@@ -8904,7 +8938,7 @@ const MESSAGES = {
       done: 'Done',
       untitled: 'Untitled',
       remove: 'Remove',
-      limit: n => `Up to ${n}`,
+      limit: n => `Up to ${n}. Missing defaults only fill available slots.`,
       droppedHint: 'The chip shows this name, so names must be unique; picking one drops a chip by that name into the input and the prompt replaces it on send. Rows with an empty name, no prompt and no skill, or a duplicate name are dropped when saving; the panel groups the list below by colour (palette order), keeping this order inside one colour.',
       colors: {
         neutral: 'Default (Agent, no tint)',
@@ -8998,7 +9032,7 @@ function normalizeCommand(raw) {
     return null
   }
 
-  const label = typeof raw.label === 'string' ? labelText(raw.label).slice(0, LABEL_MAX) : ''
+  const label = typeof raw.label === 'string' ? labelText(raw.label).slice(0, LABEL_MAX).trimEnd() : ''
   const prompt = typeof raw.prompt === 'string' ? raw.prompt.trim().slice(0, PROMPT_MAX) : ''
   const skill = skillText(raw.skill)
   const rawColor = typeof raw.color === 'string' ? raw.color : ''
@@ -9079,40 +9113,41 @@ function migrateBoundPrompts(commands) {
   })
 }
 
-/** One-shot migration: add every shipped default a saved record predates. A
- *  row with the same label stays as the user left it, in DEFAULT_COMMANDS
- *  order; the rows of the user's own follow at the end. */
+/** Reserve a slot for every existing, normalized row before adding defaults.
+ *  Truncating the final list instead would silently drop custom commands. */
 function migrateAddedDefaults(commands) {
-  // An empty list is a real value ("no commands") — never refilled.
-  if (!commands.length) {
-    return commands
-  }
-
   const kept = new Map(commands.map(command => [command.label, command]))
-  const shippedLabels = new Set(PREF_DEFAULTS.commands.map(command => command.label))
-  const merged = PREF_DEFAULTS.commands.map(command => kept.get(command.label) || { ...command })
+  const merged = []
+  let available = MAX_COMMANDS - kept.size
 
-  for (const command of commands) {
-    if (!shippedLabels.has(command.label)) {
-      merged.push(command)
+  for (const command of PREF_DEFAULTS.commands) {
+    if (kept.has(command.label)) {
+      merged.push(kept.get(command.label))
+      kept.delete(command.label)
+    } else if (available > 0) {
+      merged.push({ ...command })
+      available--
     }
   }
 
-  return merged.slice(0, MAX_COMMANDS)
-}
-
-function migrateRecord(commands) {
-  return migrateAddedDefaults(migrateBoundPrompts(commands))
+  return [...merged, ...kept.values()]
 }
 
 function readPrefsFrom(raw) {
   const source = raw && typeof raw === 'object' ? raw : {}
-  const commands = normalizeCommands(source.commands)
+  const version = Number.isInteger(source.promptDefaults) ? source.promptDefaults : 0
+  let commands = normalizeCommands(source.commands)
 
-  return {
-    commands: source.promptDefaults === PROMPT_DEFAULTS_VERSION ? commands : migrateRecord(commands),
-    promptDefaults: PROMPT_DEFAULTS_VERSION
+  // A version 2 user may have deliberately typed the old prompt back in.
+  if (version < 2) {
+    commands = migrateBoundPrompts(commands)
   }
+
+  if (version < 3 && commands.length) {
+    commands = migrateAddedDefaults(commands)
+  }
+
+  return { commands, promptDefaults: Math.max(version, PROMPT_DEFAULTS_VERSION) }
 }
 
 function readPrefs() {
@@ -9479,14 +9514,17 @@ function draftWithToken(current, token) {
   return `${base}${sep}${token} `
 }
 
-function pickCommand(command, fallbackTarget) {
+function pickCommand(command, panel) {
   if (moduleDisposed) {
     return
   }
 
   const live = livePanel()
-  const target = focusedSession() || (live && live.target) || fallbackTarget || 'new'
+  if (!live || live.panel !== panel) {
+    return
+  }
 
+  const target = live.target
   closePanel()
 
   const token = chipToken(command && command.label)
@@ -9575,7 +9613,7 @@ function chipTooltip(command) {
 
 /** Build one panel element from the current prefs (plain DOM; labels/prompts
  *  go in as text/attributes, never as markup). */
-function buildPanel(target) {
+function buildPanel() {
   const panel = nodeElement('div', { [PANEL_ATTR]: '', role: 'region', 'aria-label': translate('menuLabel') })
   const lane = nodeElement('div', { 'data-veneer-qc-lane': '' })
   const current = $prefs.get()
@@ -9607,7 +9645,7 @@ function buildPanel(target) {
           event.stopPropagation()
         }
 
-        pickCommand(command, target)
+        pickCommand(command, panel)
       })
       lane.appendChild(chip)
     }
@@ -9689,6 +9727,16 @@ function startDismissWatch() {
 
   listen('keydown', onKey)
   listen('pointerdown', onPointer)
+  // A keyboard switch can reuse the same dock without an outside click.
+  // The old panel must never send a command into another conversation.
+  const focused = host?.state?.focusedSessionId
+  if (typeof focused?.subscribe === 'function') {
+    dismissOffs.push(focused.subscribe(() => {
+      if (activePanel && activePanel.target !== (focusedSession() || 'new')) {
+        closePanel()
+      }
+    }))
+  }
 }
 
 function closePanel() {
@@ -9730,7 +9778,7 @@ function openPanelFor(button, dock) {
   // A skill may have been installed/uninstalled since the last panel opened.
   refreshSkills()
 
-  const panel = buildPanel(target)
+  const panel = buildPanel()
 
   if (typeof strip.insertBefore === 'function') {
     strip.insertBefore(panel, strip.firstChild || null)
@@ -9910,7 +9958,7 @@ function startObserver() {
 
   try {
     if (ctxRef && typeof ctxRef.observeMutations === 'function') {
-      observer = { disconnect: ctxRef.observeMutations(onMutations, { childList: true, subtree: true }) }
+      observer = { disconnect: ctxRef.observeMutations(onMutations, { childList: true, subtree: true, elementsOnly: true }) }
       return
     }
 
@@ -10167,7 +10215,7 @@ function SettingsPage() {
             size: 'sm',
             variant: 'secondary',
             onClick: () => {
-              setDraft(savePrefs({ ...draft, commands: migrateAddedDefaults(draft.commands) }))
+              setDraft(savePrefs({ ...draft, commands: migrateAddedDefaults(normalizeCommands(draft.commands)) }))
               setEditing(null)
             },
             children: t('button.fill')
@@ -10291,6 +10339,7 @@ return {
         scanQueued = null
         skillsInFlight = null
         skillsFetchedAt = 0
+        $skills.set({ loaded: false, items: [] })
 
         if (i18nOwner === ctx) {
           i18nOwner = null

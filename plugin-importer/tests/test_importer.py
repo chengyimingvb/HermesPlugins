@@ -196,6 +196,26 @@ def test_scan_classification():
         shutil.rmtree(base, ignore_errors=True)
 
 
+def test_malformed_manifests_never_select_an_install_target():
+    print("\n[manifest shape and name types]")
+    base, root, active, src, _ = sandbox()
+    try:
+        cases = {"empty": "", "array": "- test\n", "boolean": "name: true\n",
+                 "numeric": "name: 123\n", "nullname": "name: null\n", "blank": "name: ' '\n"}
+        for folder, manifest in cases.items():
+            write(add_plugin(src, folder, python=True) / "plugin.yaml", manifest)
+        write(add_plugin(src, "fallback") / "plugin.yaml", "version: 1.0\n")
+        data = api._import_directory(src, active, root)
+        check("invalid manifests are reported without deriving names from their values",
+              [err["dir"] for err in data["errors"]] == sorted(cases)
+              and [item["name"] for item in data["items"]] == ["fallback"], str(data))
+        check("only an omitted name uses the folder name; malformed packages leave no copies",
+              [p.name for p in (root / "desktop-plugins").iterdir()] == ["fallback"]
+              and not list((active / "plugins").iterdir()))
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
 # ── 4. app-managed marker: package desktop copy synced too ───────────────────
 def test_package_marker_sync():
     print("\n[package marker desktop sync]")
@@ -932,6 +952,8 @@ def test_sync_dir_keeps_backup_when_rollback_fails():
               len(backups) == 1
               and (backups[0] / "plugin.js").read_text(encoding="utf-8") == "OLD VERSION\n",
               str([p.name for p in target.parent.iterdir()]))
+        check("rollback error reports the recovery path to the caller",
+              bool(backups) and str(backups[0]) in str(raised), repr(raised))
         check("staging directory still cleaned up after failure",
               [p.name for p in target.parent.iterdir() if ".staging-" in p.name] == [],
               str([p.name for p in target.parent.iterdir()]))
@@ -944,20 +966,19 @@ def test_reparse_link_311_lstat_fallback():
     base, root, active, src, _ = sandbox()
     try:
         candidate = write(base / "plain.txt", "x\n")
-        saved = (api._HAS_PATH_IS_JUNCTION, api._HAS_OS_ISJUNCTION, api.os)
+        saved = api.os
 
         class ReparseStat:
             st_file_attributes = api._FILE_ATTRIBUTE_REPARSE_POINT
 
         class PlainStat:
             st_file_attributes = 0x20
+            st_mode = candidate.stat().st_mode
 
         def missing(_path):
             raise FileNotFoundError("gone")
 
         try:
-            api._HAS_PATH_IS_JUNCTION = False
-            api._HAS_OS_ISJUNCTION = False
             api.os = types.SimpleNamespace(name="nt", lstat=lambda _path: ReparseStat())
             check("simulated 3.11: reparse attribute detected via lstat fallback",
                   api._is_reparse_link(candidate) is True)
@@ -965,10 +986,10 @@ def test_reparse_link_311_lstat_fallback():
             check("simulated 3.11: ordinary file is not a reparse link",
                   api._is_reparse_link(candidate) is False)
             api.os = types.SimpleNamespace(name="nt", lstat=missing)
-            check("simulated 3.11: lstat OSError falls back to False",
+            check("simulated 3.11: missing path is not a link",
                   api._is_reparse_link(candidate) is False)
         finally:
-            api._HAS_PATH_IS_JUNCTION, api._HAS_OS_ISJUNCTION, api.os = saved
+            api.os = saved
         check("ordinary sandbox directory is not a reparse link",
               api._is_reparse_link(base) is False, str(base))
     finally:
@@ -1238,18 +1259,48 @@ def test_failed_target_does_not_enable_or_reserve_name():
         shutil.rmtree(base, ignore_errors=True)
 
 
-def test_frontend_notice_uses_reload_needed():
-    print("\n[frontend restart notice condition]")
-    source = (PLUGIN_ROOT / "desktop" / "plugin.js").read_text(encoding="utf-8")
-    check("restart notice condition keys off reload_needed with legacy fallback",
-          "enable && enable.reload_needed !== false && Array.isArray(enable.enabled)" in source
-          and "enable.changed !== false" not in source)
+def test_profile_ancestor_checks():
+    print("\n[profile path checks]")
+    base, root, active, src, outside = sandbox()
+    try:
+        add_plugin(src, "guard", python=True)
+        link = root / "linked-profiles"
+        old = write(outside / "bad" / "plugins" / "guard" / "helper.py", "untouched")
+        if os.name == "nt":
+            if not make_junction(link, outside):
+                print("  SKIP junction creation (unsupported on this filesystem)")
+                return
+        else:
+            link.symlink_to(outside, target_is_directory=True)
+        selected = [("bad", link / "bad"), ("ok", active)]
+        data = api._import_directory(src, active, root, selected)
+        bad, good = data["items"][0]["python"]["profiles"]
+        check("linked profile ancestor blocks only that target",
+              "链接" in bad.get("error", "") and old.read_text() == "untouched"
+              and good["copied"] and (active / "plugins" / "guard" / "helper.py").exists(), str(data))
+
+        previous = write(root / "desktop-plugins" / "guard" / "plugin.js", "keep")
+        lstat = api.os.lstat
+
+        def deny_marker(path, *args, **kwargs):
+            if Path(path) == previous.parent / api._MARKER:
+                raise PermissionError("marker denied")
+            return lstat(path, *args, **kwargs)
+
+        with patch.object(api.os, "lstat", deny_marker):
+            data = api._import_directory(src, active, root, [("ok", active)])
+        check("permission errors are never classified as an absent marker",
+              "marker denied" in data["items"][0].get("desktopError", "")
+              and previous.read_text() == "keep", str(data))
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
 
 
 def main() -> int:
     test_both_halves_and_overwrite()
     test_js_only_plugin()
     test_scan_classification()
+    test_malformed_manifests_never_select_an_install_target()
     test_package_marker_sync()
     test_root_package_mirrored()
     test_self_copy_guard()
@@ -1272,7 +1323,7 @@ def main() -> int:
     test_reserved_markers_and_destination_links()
     test_exact_reimport_and_incomplete_scan()
     test_failed_target_does_not_enable_or_reserve_name()
-    test_frontend_notice_uses_reload_needed()
+    test_profile_ancestor_checks()
     print(f"\n{'FAILED: ' + str(failures) if failures else 'ALL PASS'}")
     return 1 if failures else 0
 
