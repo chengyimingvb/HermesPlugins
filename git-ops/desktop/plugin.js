@@ -999,6 +999,20 @@ const CSS = `.gitops-search-body {
   pointer-events: auto;
   transform: none;
 }
+.gitops-actions {
+  position: absolute;
+  top: 50%;
+  right: 4px;
+  display: flex;
+  align-items: center;
+  transform: translateY(-50%);
+  pointer-events: none;
+}
+.gitops-row:hover .gitops-row-main,
+.gitops-row:focus-within .gitops-row-main {
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 54px), transparent calc(100% - 42px));
+  mask-image: linear-gradient(to right, #000 calc(100% - 54px), transparent calc(100% - 42px));
+}
 @media (prefers-reduced-motion: reduce) {
   .gitops-search-body,
   .gitops-search-body[data-open='true'],
@@ -1342,7 +1356,7 @@ const FileRow = memo(function FileRow({ f, checked, tip, onPick, onOpen, onOpenW
   const stStyle = stColor ? { color: stColor } : undefined
   return jsxs('div', {
     className: 'gitops-row flex items-center gap-2 rounded px-1 text-xs hover:bg-(--ui-row-hover-background)',
-    style: { height: ROW },
+    style: { height: ROW, position: 'relative' },
     children: [
       jsx('input', {
         type: 'checkbox',
@@ -1353,7 +1367,7 @@ const FileRow = memo(function FileRow({ f, checked, tip, onPick, onOpen, onOpenW
       }),
       jsx('button', {
         type: 'button',
-        className: 'flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left',
+        className: 'gitops-row-main flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left',
         title: `${f.path} · ${tip}`,
         onClick: () => void onOpen(f.path, f.code),
         children: [
@@ -1367,8 +1381,16 @@ const FileRow = memo(function FileRow({ f, checked, tip, onPick, onOpen, onOpenW
       // `.gitops-reveal`), so the row hover costs no render and the hit area turns clickable
       // in the same style pass. A deletion has nothing on disk to hand over, so its open
       // button is left out.
-      isDeletedCode(f.code) ? null : jsx(OpenPathButton, { path: f.path, onOpen: onOpenWith }),
-      jsx(CopyPathButton, { path: f.path })
+      // Laid over the row's right edge rather than in its flex flow: an in-flow pair reserves
+      // its width even while invisible, which cut a long name short of the right edge. The
+      // row is `position: relative`; the actions container takes no hit area until hover.
+      jsxs('span', {
+        className: 'gitops-actions',
+        children: [
+          isDeletedCode(f.code) ? null : jsx(OpenPathButton, { path: f.path, onOpen: onOpenWith }),
+          jsx(CopyPathButton, { path: f.path })
+        ]
+      })
     ]
   })
 })
@@ -1449,12 +1471,12 @@ const SearchRow = memo(function SearchRow({ item, isOpen, tip, toggle, onOpen, o
   const it = typeof item === 'string' ? { path: item, name: item, depth: 0, isDir: false } : item
   return jsxs('div', {
     className: 'gitops-row flex min-w-0 cursor-pointer items-center gap-2 rounded px-1 text-xs hover:bg-(--ui-row-hover-background)',
-    style: { height: ROW, paddingLeft: 4 + it.depth * 12 },
+    style: { height: ROW, paddingLeft: 4 + it.depth * 12, position: 'relative' },
     title: it.isDir ? it.path : `${it.path} · ${tip}`,
     children: [
       jsxs('button', {
         type: 'button',
-        className: 'flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left',
+        className: 'gitops-row-main flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left',
         'aria-expanded': it.isDir ? isOpen : undefined,
         onClick: () => (it.isDir ? toggle(it.path) : void onOpen(it.path)),
         children: [
@@ -1477,8 +1499,13 @@ const SearchRow = memo(function SearchRow({ item, isOpen, tip, toggle, onOpen, o
       // The row opens the file (or toggles the folder), so the OS default handler and the
       // repo-relative path copy each need their own door — directory rows included (a
       // directory hands to the file manager). Pure CSS reveal (see `.gitops-reveal`).
-      jsx(OpenPathButton, { path: it.path, isDir: it.isDir, onOpen: onOpenWith }),
-      jsx(CopyPathButton, { path: it.path })
+      jsxs('span', {
+        className: 'gitops-actions',
+        children: [
+          jsx(OpenPathButton, { path: it.path, isDir: it.isDir, onOpen: onOpenWith }),
+          jsx(CopyPathButton, { path: it.path })
+        ]
+      })
     ]
   })
 })
