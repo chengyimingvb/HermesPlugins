@@ -4,7 +4,7 @@
 
 | 插件 | 主要功能 | 使用入口 |
 | --- | --- | --- |
-| [Git Ops](./git-ops/README.md) | 多仓库状态、文件搜索、分支与远端、提交和推拉、冲突处理、按路径放弃修改，以及 10 个 Agent 工具 | 右侧 Git 面板、底部 Git 按钮或输入框上方的分支与变更计数 |
+| [Git Ops](./git-ops/README.md) | 多仓库状态、文件搜索、分支与远端、提交和推拉、冲突处理、按路径放弃修改、行末复制路径或名称，以及 10 个 Agent 工具 | 右侧 Git 面板、底部 Git 按钮或输入框上方的分支与变更计数 |
 | [Plugin importer](./plugin-importer/README.md) | 批量导入本地插件，共用桌面文件，按 Profile 复制并启用 Python 包，逐项显示结果 | Settings → Plugins → Plugin importer |
 | [Veneer](./veneer/README.md) | 对话气泡、过程状态、侧栏、切换动画、关闭其他标签、新建对话反馈、快捷指令，七项可独立开关 | Settings → Plugins → Veneer |
 

@@ -2005,15 +2005,19 @@ function gitopsCopyChecks() {
   const stateDriven = [...source.matchAll(/setHovered\(/g)].length
   const rowClasses = [...source.matchAll(/className: 'gitops-row /g)].length
   const sharedButtons = [...source.matchAll(/jsx\(CopyPathButton, \{ path: [a-z.]+ \}\)/g)].length
+  const nameButtons = [...source.matchAll(/jsx\(CopyNameButton, \{ path: [a-z.]+ \}\)/g)].length
 
   check('no list keeps hover state in React', stateDriven === 0, `found ${stateDriven}`)
   check('both rows carry the CSS hover scope class', rowClasses === 2, `found ${rowClasses}`)
   check('both lists render the shared copy button', sharedButtons === 2, `found ${sharedButtons}`)
+  check('both lists render the name-only copy button', nameButtons === 2, `found ${nameButtons}`)
   check('the copy reveal is pure CSS on row hover/focus',
     /\.gitops-row:hover \.gitops-reveal,\s*\n\.gitops-row:focus-within \.gitops-reveal,\s*\n\.gitops-reveal\[data-copied='true'\] \{[^}]*opacity: 1;[^}]*pointer-events: auto;/.test(css) &&
       /\.gitops-reveal \{[^}]*opacity: 0;[^}]*pointer-events: none;/.test(css))
   check('a click answers with a copied state that reverts',
-    source.includes('children: copied ? jsx(CheckIcon, {}) : jsx(CopyIcon, {})')
+    source.includes('children: copied ? jsx(CheckIcon, {}) : jsx(Icon, {})')
+      && source.includes("jsx(CopyButton, { icon: CopyIcon, text: path, tip: 'tip.copyPath' })")
+      && source.includes("jsx(CopyButton, { icon: NameIcon, text: baseName(path), tip: 'tip.copyName' })")
       && /const COPIED_MS = \d+/.test(source)
       && source.includes("'data-copied': copied ? 'true' : 'false'"))
   check(
@@ -2022,9 +2026,21 @@ function gitopsCopyChecks() {
     'a group-hover reveal is dead in the app'
   )
   check(
-    'copyPath still writes through the SDK clipboard helper',
-    /function copyPath\(path\)[\s\S]{0,300}writeClipboardText\(path\)/.test(source)
+    'copyText still writes through the SDK clipboard helper',
+    /function copyText\(text\)[\s\S]{0,300}writeClipboardText\(text\)/.test(source)
   )
+  {
+    const slice = extract(source, ['function baseName(path) {', '\n}\n'])
+    let fn = null
+    try { fn = slice ? new Function(`${slice}\n}\nreturn baseName`)() : null } catch { fn = null }
+    check('the name button copies the last path segment, no directory',
+      Boolean(fn) &&
+        fn('Packages/Foo/Bar.cs') === 'Bar.cs' &&
+        fn('Assets/Data/config.json') === 'config.json' &&
+        fn('vendor/') === 'vendor' &&
+        fn('README.md') === 'README.md' &&
+        fn('') === '')
+  }
 }
 
 // ── 2f-2. git-ops · the file-search expand/collapse animation (shipped source) ─

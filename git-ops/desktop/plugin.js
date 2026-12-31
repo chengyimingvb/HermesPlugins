@@ -522,6 +522,7 @@ const MESSAGES = {
       openWith: '打开（按后缀设置选软件，未配置用系统默认程序）',
       openDir: '在文件管理器中打开该目录',
       copyPath: '复制工程内路径',
+      copyName: '只复制名称和后缀',
       copied: '已复制',
       untracked: '新文件：放弃修改会将其删除'
     },
@@ -730,6 +731,7 @@ const MESSAGES = {
       openWith: 'Open (per-suffix editor if configured, else the system default app)',
       openDir: 'Open this folder in the file manager',
       copyPath: 'Copy the repo-relative path',
+      copyName: 'Copy the name and suffix only',
       copied: 'Copied',
       untracked: 'New file: discarding deletes it'
     },
@@ -1010,8 +1012,8 @@ const CSS = `.gitops-search-body {
 }
 .gitops-row:hover .gitops-row-main,
 .gitops-row:focus-within .gitops-row-main {
-  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 54px), transparent calc(100% - 42px));
-  mask-image: linear-gradient(to right, #000 calc(100% - 54px), transparent calc(100% - 42px));
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 79px), transparent calc(100% - 67px));
+  mask-image: linear-gradient(to right, #000 calc(100% - 79px), transparent calc(100% - 67px));
 }
 @media (prefers-reduced-motion: reduce) {
   .gitops-search-body,
@@ -1045,9 +1047,9 @@ function injectCss(ctx) {
 
 // The SDK helper owns the Electron IPC → Clipboard API → selection-copy ladder. Returns
 // whether the write landed so the button can flash its copied state instead of being silent.
-async function copyPath(path) {
+async function copyText(text) {
   try {
-    await writeClipboardText(path)
+    await writeClipboardText(text)
     return true
   } catch (err) {
     console.warn('[git-ops] copy', err && err.message)
@@ -1130,19 +1132,32 @@ function CheckIcon() {
   })
 }
 
+// The name door's glyph: text lines rather than the copy squares, so the two copy buttons
+// sitting side by side are told apart at a glance; same 13px slot.
+function NameIcon() {
+  return jsx('svg', {
+    className: 'shrink-0', viewBox: '0 0 16 16', width: 13, height: 13,
+    fill: 'none', 'aria-hidden': true, style: { color: 'var(--ui-text-tertiary)' },
+    children: jsx('path', {
+      d: 'M3.5 4.5h9M3.5 8h6.5M3.5 11.5h4',
+      stroke: 'currentColor', strokeWidth: 1.2, strokeLinecap: 'round'
+    })
+  })
+}
+
 const COPIED_MS = 1200
 
-// The row's copy door, shared by the changed-file rows and the search/tree rows (directories
-// included). Its reveal and hit area are pure CSS (`.gitops-reveal` / `.gitops-row:hover`), so
-// hovering a row costs no React render and the fade starts on the same frame as the pointer;
-// a click answers with a check for a moment (kept visible via `data-copied` if the pointer
-// leaves).
-function CopyPathButton({ path }) {
+// One clipboard behaviour, two payloads: the repo-relative path and the bare name. Shared by the
+// changed-file rows and the search/tree rows (directories included). Its reveal and hit area are
+// pure CSS (`.gitops-reveal` / `.gitops-row:hover`), so hovering a row costs no React render and
+// the fade starts on the same frame as the pointer; a click answers with a check for a moment
+// (kept visible via `data-copied` if the pointer leaves).
+function CopyButton({ icon: Icon, text, tip }) {
   const t = usePluginI18n(ID)
   const [copied, setCopied] = useState(false)
   const cancelRef = useRef(null)
   useEffect(() => () => { if (cancelRef.current) cancelRef.current() }, [])
-  const label = copied ? t('tip.copied') : t('tip.copyPath')
+  const label = copied ? t('tip.copied') : t(tip)
   return jsx('button', {
     type: 'button',
     className: 'gitops-reveal ml-1 shrink-0 cursor-pointer rounded px-1 py-0.5',
@@ -1151,7 +1166,7 @@ function CopyPathButton({ path }) {
     'aria-label': label,
     onClick: async (e) => {
       e.stopPropagation()
-      if (!(await copyPath(path))) return
+      if (!(await copyText(text))) return
       setCopied(true)
       if (cancelRef.current) cancelRef.current()
       cancelRef.current = scopedTimeout(() => {
@@ -1159,8 +1174,23 @@ function CopyPathButton({ path }) {
         setCopied(false)
       }, COPIED_MS)
     },
-    children: copied ? jsx(CheckIcon, {}) : jsx(CopyIcon, {})
+    children: copied ? jsx(CheckIcon, {}) : jsx(Icon, {})
   })
+}
+
+// The last path segment — name + suffix, no directory. A trailing slash (an untracked directory
+// git reports as `dir/`) is dropped first.
+function baseName(path) {
+  return String(path || '').replace(/\/+$/, '').split('/').pop() || ''
+}
+
+// Both doors sit side by side on every row: the whole repo-relative path, and the bare name.
+function CopyPathButton({ path }) {
+  return jsx(CopyButton, { icon: CopyIcon, text: path, tip: 'tip.copyPath' })
+}
+
+function CopyNameButton({ path }) {
+  return jsx(CopyButton, { icon: NameIcon, text: baseName(path), tip: 'tip.copyName' })
 }
 
 // A file/arrow-out glyph for the row's OS door — same 13px slot as the copy glyph, so the
@@ -1388,7 +1418,8 @@ const FileRow = memo(function FileRow({ f, checked, tip, onPick, onOpen, onOpenW
         className: 'gitops-actions',
         children: [
           isDeletedCode(f.code) ? null : jsx(OpenPathButton, { path: f.path, onOpen: onOpenWith }),
-          jsx(CopyPathButton, { path: f.path })
+          jsx(CopyPathButton, { path: f.path }),
+          jsx(CopyNameButton, { path: f.path })
         ]
       })
     ]
@@ -1503,7 +1534,8 @@ const SearchRow = memo(function SearchRow({ item, isOpen, tip, toggle, onOpen, o
         className: 'gitops-actions',
         children: [
           jsx(OpenPathButton, { path: it.path, isDir: it.isDir, onOpen: onOpenWith }),
-          jsx(CopyPathButton, { path: it.path })
+          jsx(CopyPathButton, { path: it.path }),
+          jsx(CopyNameButton, { path: it.path })
         ]
       })
     ]

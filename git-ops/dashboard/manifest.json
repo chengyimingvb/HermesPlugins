@@ -1,7 +1,7 @@
 {
   "name": "git-ops",
   "label": "Git Ops",
-  "description": "Git pane and ten agent tools: repo discovery, status, diff, commit, push, pull, discard, conflict recovery, branch switching and file open. Refreshes as soon as the agent finishes a work-tree-touching tool.",
-  "version": "0.35.2",
+  "description": "Git pane and ten agent tools: repo discovery, status, diff, commit, push, pull, discard, conflict recovery, branch switching and file open. Refreshes as soon as the agent finishes a work-tree-touching tool. Every file and folder row also copies its bare name (name + suffix) beside the repo-relative path.",
+  "version": "0.35.3",
   "api": "plugin_api.py"
 }
