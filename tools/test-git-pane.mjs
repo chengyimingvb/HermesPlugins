@@ -27,7 +27,11 @@ function useRef(initial) {
   return hooks[index++] ??= { current: initial }
 }
 function useState(initial) {
-  const ref = useRef(initial)
+  const ref = useRef()
+  if (!('initialized' in ref)) {
+    ref.current = typeof initial === 'function' ? initial() : initial
+    ref.initialized = true
+  }
   return [ref.current, (next) => { ref.current = typeof next === 'function' ? next(ref.current) : next }]
 }
 function useMemo(fn, deps) {
@@ -67,14 +71,18 @@ let info
 let fileRead
 const rest = async (url, options) => {
   const [route, query] = url.split('?')
-  const repo = new URLSearchParams(query).get('repo')
-  calls.push({ route, repo, body: options.body })
+  const params = new URLSearchParams(query)
+  const repo = params.get('repo')
+  calls.push({ route, repo, params, body: options.body })
   if (route === '/repos') return { ok: true, data: { repos: [
     { path: '/work', kind: 'main', pending: true }, { path: '/work/sub', kind: 'submodule', pending: true }
   ] } }
   if (route === '/status') {
     if (heldStatus) await heldStatus.promise
-    return { ok: true, data: { path: repo, branch: 'main', files, operation, sig: String(revision) } }
+    const sig = `${revision}|${operation}`
+    if (params.get('summary') === '1') return { ok: true, data: { path: repo, branch: 'main', dirty: files.length } }
+    if (params.get('known_sig') === sig) return { ok: true, data: { path: repo, sig, unchanged: true } }
+    return { ok: true, data: { path: repo, branch: 'main', files, operation, sig } }
   }
   if (route === '/projects') return { ok: true, data: { projects: [] } }
   if (route === '/files') return { ok: true, data: { files: await fileRead.promise } }
@@ -87,19 +95,21 @@ const rest = async (url, options) => {
   throw Error('Unexpected request ' + route)
 }
 
+const memoized = new Set()
 Object.assign(bindings, {
   useMemo, useEffect, useLayoutEffect: useEffect, useState, useRef, atom, host, jsx, jsxs: jsx,
   Date: class extends Date { static now() { return now } }, schedule,
   requestAnimationFrame: (fn) => { frames.set(++frameId, fn); return frameId },
   cancelAnimationFrame: (id) => frames.delete(id),
-  useCallback: (fn, deps) => useMemo(() => fn, deps), memo: (fn) => fn,
+  useCallback: (fn, deps) => useMemo(() => fn, deps), memo: (fn) => { memoized.add(fn.name); return fn },
   useValue: (state) => state.get(), usePluginI18n: () => t,
   document: dom, window: dom, FocusEvent: class {}, mockRest: rest
 })
 const plugin = new Function(...Object.keys(bindings), `${body}
   rest = mockRest
   ctxRef = { setTimeout: schedule }
-  return { GitPane, FileList, treeRows, cacheKey, fileCache, readFiles, invalidateFiles, $gitChange, useWindowScroll }
+  return { GitPane, FileList, FileRow, SearchList, SearchRow, DiffBody, treeRows, cacheKey, fileCache,
+    readFiles, invalidateFiles, $gitChange, useWindowScroll }
 `)(...Object.values(bindings))
 let nodes
 function render() {
@@ -142,6 +152,15 @@ await settle()
 assert.equal(count('/repos'), 1)
 assert.equal(count('/status'), 2, 'one status per repo, including the selected one')
 assert.equal(node('FileList').pickedSet.size, 2)
+const statuses = () => calls.filter((call) => call.route === '/status')
+assert.equal(statuses()[0].params.has('summary'), false)
+assert.equal(statuses()[1].params.get('summary'), '1')
+assert.match(row('/work/sub').children[1].props.children, /\*2$/)
+const initialSelection = node('FileList').pickedSet
+await poll()
+assert.equal(statuses().at(-1).params.get('known_sig'), '1|')
+assert.equal(node('FileList').pickedSet, initialSelection, 'a compact unchanged reply keeps the selection intact')
+console.log('  PASS background probes use counts, unchanged polls reuse the selected snapshot')
 heldStatus = deferred()
 row('/work/sub').onClick()
 render()
@@ -151,7 +170,8 @@ assert.equal(button('discard').disabled, true)
 heldStatus.resolve()
 heldStatus = null
 await settle()
-assert.equal(count('/status'), 3, 'the poll did not supersede the row click')
+assert.equal(count('/status'), 4, 'the poll did not supersede the row click')
+assert.equal(statuses().at(-1).params.has('known_sig'), false, 'a new selection always needs the full status')
 assert.equal(node('FileList').pickedSet.size, 2)
 const activeRow = row('/work/sub')
 assert.equal(activeRow['aria-current'], 'true')
@@ -323,8 +343,11 @@ console.log('  PASS log button opens TortoiseGit Show Log for the selected repo'
 
 fileRead = deferred()
 nodes.find((item) => item.props.title === 'search.expand').props.onClick()
+await settle()
+assert.equal(node('SearchList').loading, true, 'pending index is not shown as an empty repo')
 fileRead.resolve(['a.txt'])
 await settle()
+assert.equal(node('SearchList').loading, false)
 assert.deepEqual(node('SearchList').all, ['a.txt'])
 const listings = count('/files')
 await poll()
@@ -348,7 +371,35 @@ plugin.$gitChange.set({ seq: 10, kind: 'branch', repo: '/work/sub' })
 render()
 await settle()
 assert.equal(count('/files'), listings + 2, 'a sibling repo event leaves the current search alone')
+const previousIndex = node('SearchList').all
+revision += 1
+await poll()
+assert.equal(count('/files'), listings + 3)
+assert.equal(node('SearchList').all, previousIndex, 'unchanged filenames preserve the tree and lowercase index')
+invalidateFiles('/work')
+plugin.$gitChange.set({ seq: 11, kind: 'focus', repo: '/work' })
+render()
+await settle()
+assert.equal(count('/files'), listings + 4, 'invalidation bypasses the TTL despite an unchanged signature')
+assert.equal(node('SearchList').all, previousIndex, 'the fresh index reuses the same paths only after comparison')
 console.log('  PASS polls refresh changed file indexes, ignore stale reads and reuse unchanged listings')
+
+const searchInput = (name) => nodes.find((item) => item.props.placeholder === 'search.' + name).props
+searchInput('term').onChange({ target: { value: 'NeW' } })
+render()
+searchInput('suffix').onChange({ target: { value: '*.TXT' } })
+render()
+const debounce = [...timers].filter(({ ms }) => ms < 2000)
+assert.equal(debounce.length, 1)
+timers.delete(debounce[0])
+debounce[0].run()
+await settle()
+assert.deepEqual(node('SearchList').files, ['new.txt'])
+nodes.find((item) => item.props.title === 'search.clearTip').props.onClick()
+await settle()
+assert.equal(node('SearchList').files, previousIndex)
+assert.equal([...timers].filter(({ ms }) => ms < 2000).length, 0)
+console.log('  PASS search inputs share one debounce and clearing restores the tree immediately')
 
 // Run the shared scroll hook with just enough layout to model a scroll clamp.
 hooks.length = 0
@@ -389,5 +440,64 @@ hooks.length = 0
 index = 0
 const changedList = plugin.FileList({ files: [{ path: 'sub/inner/', code: '??' }], pickedSet: new Set(), browserSuffixes: [] })
 const changedRows = changedList.props.children.props.children.props.children
-assert.equal(changedRows[0].props.children[1].props.children[1].props.children, 'inner/')
+assert.equal(plugin.FileRow(changedRows[0].props).props.children[1].props.children[1].props.children, 'inner/')
 console.log('  PASS nested repositories show a folder name without phantom child files')
+
+// React.memo uses shallow prop comparison. A one-row scroll must keep every
+// overlapping row eligible for reuse, including filtered string results.
+const many = Array.from({ length: 5000 }, (_, i) => ({ path: `folder/${i}.txt`, code: '.M' }))
+const names = many.map((item) => item.path)
+hooks.length = 0
+index = 0
+const collapsed = plugin.SearchList({ all: names, files: names, filterActive: false, browserSuffixes: [] })
+assert.equal(collapsed.props.children.props.children.props.children.length, 1)
+assert.equal(collapsed.props['data-reserve'], 'false', 'one folded directory takes only a single row')
+index = 0
+const narrowed = plugin.SearchList({ all: names, files: [], filterActive: true, browserSuffixes: [] })
+assert.equal(narrowed.props['data-reserve'], 'true', 'the search viewport stays steady even with no matches')
+for (const [List, props] of [
+  [plugin.FileList, { files: many, pickedSet: new Set(), browserSuffixes: [] }],
+  [plugin.SearchList, { all: names, files: names, filterActive: true, browserSuffixes: [] }]
+]) {
+  hooks.length = 0
+  effects = []
+  const el = { clientHeight: 240, scrollTop: 240 }
+  const paint = () => {
+    index = 0
+    const list = List(props)
+    list.props.ref.current = el
+    for (const run of effects) run()
+    effects = []
+    return { rows: list.props.children.props.children.props.children, scroll: list.props.onScroll }
+  }
+  paint()
+  const before = paint()
+  el.scrollTop += 24
+  before.scroll({ currentTarget: el })
+  flushFrames()
+  const after = paint()
+  assert.equal(after.rows.length, 22)
+  assert.ok(memoized.has(after.rows[0].type))
+  for (const [i, item] of after.rows.slice(0, -1).entries()) {
+    const old = before.rows[i + 1]
+    assert.equal(old.key, item.key)
+    for (const key of Object.keys(item.props)) assert.equal(old.props[key], item.props[key], key)
+  }
+  if (List === plugin.FileList) {
+    props.pickedSet = new Set([after.rows[0].props.f.path])
+    const picked = paint().rows
+    assert.equal(picked[0].props.checked, true)
+    for (const key of Object.keys(picked[1].props)) assert.equal(picked[1].props[key], after.rows[1].props[key])
+  } else {
+    assert.equal(plugin.SearchRow(after.rows[0].props).props.children[0].props.children[2].props.children, 'folder/5.txt')
+  }
+}
+console.log('  PASS both virtual lists reuse overlapping row props during scrolling and picking')
+
+const diff = '--- a\n+++ b\n@@ -1 +1 @@\n-a\n' + '+新行\n'.repeat(5000) + '\n context\n'
+const blocks = plugin.DiffBody({ text: diff }).props.children
+assert.equal(blocks.length, 4)
+assert.equal(blocks[1].props.style.color, 'var(--ui-red)')
+assert.equal(blocks[2].props.style.color, 'var(--ui-green)')
+assert.equal(blocks.map((block) => block.props.children).join(''), diff)
+console.log('  PASS long diffs group color runs without losing blank lines or copied text')

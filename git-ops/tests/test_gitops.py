@@ -461,6 +461,40 @@ class GitOpsTests(unittest.TestCase):
         self.assertTrue(result["short"])
         self.assertEqual(sum(1 for c in calls if c.startswith("status")), 1, calls)
 
+    def test_status_poll_checks_markers_before_skipping_unchanged_files(self):
+        repo = self.fx.root / "status-poll"
+        run("init", "-b", "main", str(repo), env=self.fx.env)
+        self.fx.write(repo, "new.txt", "new")
+        original = gitops.status(".", str(repo))
+        sig = original["sig"]
+        with patch.object(gitops, "_parse_porcelain", side_effect=AssertionError("parsed twice")), \
+                patch.object(gitops, "_run", wraps=gitops._run) as calls:
+            self.assertTrue(gitops.status(".", str(repo), known_sig=sig)["unchanged"])
+            self.assertEqual([c.args[0][0] for c in calls.call_args_list], ["status"])
+        for marker, field in (("index.lock", "lock"), ("BISECT_LOG", "operation")):
+            path = repo / ".git" / marker
+            path.touch()
+            try:
+                changed = gitops.status(".", str(repo), known_sig=sig)
+                self.assertTrue(changed[field])
+                self.assertNotEqual(changed["sig"], sig)
+                self.assertEqual(changed["files"], original["files"])
+            finally:
+                path.unlink()
+
+    def test_status_summary_does_not_parse_a_rename_origin_as_a_record(self):
+        raw = ("# branch.head main\0"
+               "2 R. N... 100644 100644 100644 a b R100 renamed\0# branch.head fake\0"
+               "1 .M N... 100644 100644 100644 a a file\0"
+               "u UU N... 100644 100644 100644 100644 a b c conflict\0? new\0")
+        with patch.object(gitops, "_status_text", return_value=raw):
+            full = gitops.status(".", str(self.fx.work))
+            with patch.object(gitops, "_change", side_effect=AssertionError("decoded file list")):
+                row = gitops.status(".", str(self.fx.work), summary=True)
+        self.assertEqual(row["branch"], "main")
+        self.assertEqual(row["dirty"], len(full["files"]))
+        self.assertEqual(row["dirty"], 4)
+
     def test_status_sig_sees_what_head_and_count_cannot(self):
         """status 自带 sig：面板靠它跳过重画；改名不换文件数也不换 head，sig 必须变。"""
         work = str(self.fx.work)

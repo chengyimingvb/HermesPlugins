@@ -1007,13 +1007,9 @@ export default {
     }
 
     /** The focused thread's live turn pair + line anchor. */
-    const resolveLive = (thread = null) => {
-      if (typeof document === 'undefined') {
-        return null
-      }
-
-      const target = thread || focusedThread()
-
+    const resolveLive = target => {
+      // A null thread is the result of this paint's visibility check. Looking
+      // for it a second time during a switch only repeats the document scan.
       if (!target) {
         return null
       }
@@ -1551,7 +1547,10 @@ export default {
         return
       }
 
-      if (records.every(record => isOwnLineTarget(record.target))) {
+      // appendChild reports the host bubble as the target. Mounting our
+      // own line there should not schedule another scan 200ms later.
+      if (records.every(record => isOwnLineTarget(record.target) ||
+          (!record.removedNodes.length && record.addedNodes.length === 1 && isOwnLineTarget(record.addedNodes[0])))) {
         return
       }
 

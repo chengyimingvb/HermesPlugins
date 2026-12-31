@@ -86,6 +86,26 @@ def main() -> int:
         check("GET /status carries the sig the pane skips renders with",
               bool(r["ok"] and r["data"].get("sig")), r)
 
+        current = r["data"]
+        poll = {"repo": ".", "cwd": work, "known_sig": current["sig"]}
+        r = client.get(f"{BASE}/status", params=poll).json()
+        check("GET /status skips unchanged file lists",
+              r.get("ok") and r["data"] == {"path": current["path"], "sig": current["sig"],
+                                            "unchanged": True}, r)
+        extra = fx.write(fx.work, "status probe.tmp", "new")
+        try:
+            r = client.get(f"{BASE}/status", params=poll).json()
+            check("GET /status returns full changes for a stale signature",
+                  r.get("ok") and r["data"]["sig"] != current["sig"]
+                  and {"code": "??", "path": extra} in r["data"].get("files", []), r)
+            full = r["data"]
+            r = client.get(f"{BASE}/status", params={"cwd": work, "summary": 1}).json()
+            row = {key: full[key] for key in ("path", "branch", "upstream", "ahead", "behind")}
+            check("GET /status?summary=1 counts untracked files without sending them",
+                  r.get("ok") and r["data"] == {**row, "dirty": len(full["files"])}, r)
+        finally:
+            (fx.work / extra).unlink()
+
         # 状态栏分支菜单：列本地分支 + 切换，两条路由各一条断言。
         r = client.get(f"{BASE}/branches", params={"repo": ".", "cwd": work}).json()
         names = {b["name"] for b in r["data"]["branches"]} if r.get("ok") else set()

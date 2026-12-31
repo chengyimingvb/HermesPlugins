@@ -299,7 +299,7 @@ function gitopsReviewRedirectChecks() {
   check(
     'the flash targets the pane root marked data-gitops="pane"',
     source.includes("'data-gitops': 'pane',") &&
-      /return jsxs\('div', \{\s*className: 'flex h-full flex-col gap-2 overflow-hidden p-3 text-sm',[\s\S]{0,160}'data-gitops': 'pane',/.test(source)
+      /return jsxs\('div', \{\s*className: 'flex h-full flex-col gap-2 overflow-x-hidden overflow-y-auto p-3 text-sm',[\s\S]{0,160}'data-gitops': 'pane',/.test(source)
   )
   check('register() installs the review redirect', /\n    installReviewRedirect\(ctx\)\n/.test(source))
   check('the pane id line is readable for the harness', idLine.includes('GIT_PANE_ID') && idLine.includes('pane'))
@@ -357,7 +357,7 @@ function gitopsReviewRedirectChecks() {
     const countsText = node('span', 'ml-auto', counts)
     const outside = node('button', 'contents', node('div', 'other-row'))
 
-    panes.push(node('div', 'flex h-full flex-col gap-2 overflow-hidden p-3 text-sm'))
+    panes.push(node('div', 'flex h-full flex-col gap-2 overflow-x-hidden overflow-y-auto p-3 text-sm'))
 
     const doc = {
       addEventListener(type, fn, capture) { state.listeners.push({ type, fn, capture }) },
@@ -4164,6 +4164,7 @@ return { resolveLive }`
 
     const running = mkPair({ content: true, streaming: true })
     thread.pairs = [running]
+    check('an absent focused thread does not trigger a second document scan', api.resolveLive(null) === null)
     check('a running turn resolves to its own turn pair', api.resolveLive(thread).pair === running)
 
     const midRun = mkPair({ content: false, streaming: false })
@@ -4851,6 +4852,7 @@ return {
     const buildObserver = ({
       turn = false,
       line = null,
+      own = null,
       detached = false,
       anyLineDetached: anyDetached = null
     } = {}) => {
@@ -4875,7 +4877,7 @@ return {
         document,
         FakeMutationObserver,
         false,
-        () => false,
+        target => target === own,
         anyDetached || (() => detached),
         () => {
           calls.paint += 1
@@ -4913,6 +4915,15 @@ return {
     )
 
     const activeObserver = buildObserver({ turn: true })
+    const ownLine = { nodeType: 1, childElementCount: 4 }
+    const ownObserver = buildObserver({ turn: true, own: ownLine })
+    ownObserver.callback([{
+      target: { nodeType: 1, closest: () => ({}) },
+      addedNodes: [ownLine],
+      removedNodes: []
+    }])
+    check('mounting the activity line does not schedule another transcript pass',
+      ownObserver.calls.paint === 0 && ownObserver.calls.schedule === 0)
     const pairNode = {
       nodeType: 1,
       childElementCount: 0,
@@ -5847,7 +5858,7 @@ function sidebarToolkitChecks() {
   const motionBlock = extract(source, ['const PROJECT_MOTION_MS =', 'function unitRow('])
   const motionApi = motionBlock
     ? new Function(
-        `${motionBlock}\nreturn { PROJECT_MOTION_MS, PROJECT_MOTION_EASE, projectMotionFrames, startProjectMotion, projectCollapseTarget, projectExpandAnimates, projectMotions, knownProjectChats, projectOpenStates }`
+        `${motionBlock}\nreturn { PROJECT_MOTION_MS, PROJECT_MOTION_EASE, projectMotionFrames, startProjectMotion, toggleProjectMotion, projectCollapseTarget, projectExpandAnimates, projectMotions, knownProjectChats, projectOpenStates }`
       )()
     : null
 
@@ -5983,6 +5994,42 @@ function sidebarToolkitChecks() {
       )
     }
     {
+      const { chats, calls } = makeChats()
+      chats.style.overflow = 'clip'
+      const tween = motionApi.startProjectMotion(chats, 0, 120)
+      let reversals = 0
+      let replays = 0
+      Object.assign(tween, { playState: 'running', currentTime: 64, reverse() { reversals++ } })
+      const toggle = () => motionApi.toggleProjectMotion(chats, () => { replays++ })
+      const intercepted = toggle() && toggle()
+      tween.fire('finish')
+      check(
+        'rapid toggles reverse the same tween without measuring again or replaying an obsolete close',
+        intercepted && reversals === 2 && calls.length === 1 && !replays &&
+          chats.style.overflow === 'clip' && !motionApi.projectMotions.size
+      )
+
+      chats.getBoundingClientRect = () => ({ height: 120 })
+      toggle()
+      const closing = calls[1]
+      Object.assign(closing, { playState: 'running', currentTime: 90, reverse() { reversals++ } })
+      toggle()
+      toggle()
+      closing.fire('finish')
+      closing.fire('finish')
+      check(
+        'a collapse interrupted twice replays exactly once at its final endpoint',
+        reversals === 4 && replays === 1 && calls.length === 2 && !motionApi.projectMotions.size
+      )
+      toggle()
+      motionApi.projectMotions.get(chats).cancel()
+      calls[2].fire('finish')
+      check(
+        'cancelling during collapse immediately restores overflow and prevents a late replay',
+        replays === 1 && chats.style.overflow === 'clip' && !motionApi.projectMotions.size
+      )
+    }
+    {
       const chatsNode = { nodeType: 1 }
       const makeEvent = ({ expanded = 'true', inSidebar = true, hasChats = true } = {}) => {
         const group = { querySelector: sel => (hasChats && sel === '.portal-project-chats' ? chatsNode : null) }
@@ -6046,9 +6093,9 @@ function sidebarToolkitChecks() {
       strippedSidebar.includes('queueMicrotask(sync)')
   )
   check(
-    'dispose cancels in-flight project tweens and clears the collapse map',
-    source.includes('for (const entry of [...projectMotions])') &&
-      source.includes('collapsingProjects = new WeakMap()')
+    'dispose cancels in-flight project tweens and clears the motion map',
+    source.includes('for (const entry of projectMotions.values())') &&
+      source.includes('entry.cancel()') && source.includes('projectMotions.clear()')
   )
 
   // Sweep scheduler: the first mutation must sweep before paint, later ones coalesce.
@@ -11875,7 +11922,7 @@ async function pluginImporterChecks() {
   check('partial copies warn alongside activation and manifest errors without counting fully failed imports',
     summary.count === 2 && summary.failures === 5, JSON.stringify(summary))
 
-  const toggleBlock = extract(source, ['const toggleProfile = name =>', 'const pick = async'])
+  const toggleBlock = extract(source, ['const toggleProfile = name =>', 'const selected = new Set(picked)'])
   check('toggleProfile extracted from the shipped source', Boolean(toggleBlock))
   if (toggleBlock) {
     const runToggle = new Function('setPicked', 'name', `${toggleBlock}\nreturn toggleProfile(name)`)
@@ -11928,10 +11975,10 @@ async function pluginImporterChecks() {
     missingUsed.join(', ') || `${usedKeys.length} keys`
   )
 
-  const resultBlock = extract(source, ['function halfState', 'function SettingsPage'])
+  const resultBlock = extract(source, ['function halfState', 'async function notifyImport'])
   check('ResultView extracted from the shipped source', Boolean(resultBlock))
   if (resultBlock) {
-    const { ResultView } = new Function(
+    const { ResultView: renderResult } = new Function(
       'usePluginI18n',
       'ID',
       'host',
@@ -11942,6 +11989,7 @@ async function pluginImporterChecks() {
       'jsxs',
       `${resultBlock}\nreturn { ResultView }`
     )(() => key => key, 'plugin-importer', {}, {}, {}, {}, jsx, jsx)
+    const ResultView = ({ result }) => renderResult({ result, summary: importSummary(result) })
     const pendingTree = ResultView({
       result: {
         directory: '/in',
@@ -12036,15 +12084,24 @@ async function pluginImporterChecks() {
       slot.cleanup = run()
     }
   }
+  function useMemo(build, deps) {
+    const slot = useRef()
+    if (!slot.current || deps.some((value, i) => value !== slot.current[i])) {
+      slot.current = deps
+      slot.value = build()
+    }
+    return slot.value
+  }
   const mock = {
-    useState, useRef, useEffect, usePluginI18n: () => t, jsx, jsxs: jsx, ID: 'plugin-importer',
+    useState, useRef, useEffect, useMemo, usePluginI18n: () => t, jsx, jsxs: jsx, ID: 'plugin-importer',
     MONO: {}, MUTED: {}, ERROR_STYLE: {}, Button: 'Button', Checkbox: 'Checkbox', Input: 'Input',
     lastDirectory: () => '/plugins', rememberDirectory() {}, importSummary, ResultView: 'ResultView',
     host: { notify: async () => { throw Error('notification unavailable') } },
     restDoor: (route, options) => new Promise(resolve => calls.push({ route, ...options, resolve })),
     osDoor: { pickOpenPath: () => new Promise(resolve => calls.push({ route: 'pick', resolve })) }
   }
-  const settings = extract(source, ['function SettingsPage', 'export default'])
+  const settings = extract(source, ['const SETTINGS_CSS', 'const MESSAGES']) +
+    extract(source, ['async function notifyImport', 'export default'])
   const SettingsPage = new Function(...Object.keys(mock), settings + '\nreturn SettingsPage')(...Object.values(mock))
   function render() {
     cursor = 0
@@ -12079,6 +12136,13 @@ async function pluginImporterChecks() {
   await Promise.resolve()
   render()
   check('a successful retry selects all available profiles', checks().length === 2 && checks().every(node => node.props.checked))
+  const previousReport = nodes.find(node => node.type === 'ResultView')
+  const previousOption = checks()[0]
+  nodes.find(node => node.type === 'Input').props.onChange({ target: { value: '/edited' } })
+  render()
+  check('directory edits reuse the previous report and profile options',
+    nodes.includes(previousReport) && checks()[0] === previousOption &&
+    nodes.find(node => node.type === 'Input').props.value === '/edited')
   checks().forEach(node => node.props.onCheckedChange(false))
   render()
   await button('import').onClick()
@@ -12095,11 +12159,23 @@ async function pluginImporterChecks() {
   calls.shift().resolve('/new')
   await pick
   render()
+  let finishNotification
+  mock.host.notify = () => new Promise(resolve => { finishNotification = resolve })
   const importing = button('import').onClick()
   button('import').onClick()
   check('a double click posts only the checked profiles once', calls.length === 1 && calls[0].method === 'POST' &&
     calls[0].body.directory === '/new' && JSON.stringify(calls[0].body.profiles) === '["ops"]')
-  calls.shift().resolve({ ok: true, data: { items: [] } })
+  render()
+  check('a pending import exposes its busy state and locks the choices',
+    checks().every(node => node.props.disabled) && nodes.some(node => node.props['aria-busy'] === true))
+  calls.shift().resolve({ ok: true, data: { items: [{ name: 'x', desktop: {} }] } })
+  await Promise.resolve()
+  render()
+  const report = nodes.find(node => node.type === 'ResultView')
+  check('a slow notification does not block new actions or the new report',
+    Boolean(finishNotification) && button('import')?.disabled === false && report !== previousReport &&
+    report?.props.summary.count === 1 && checks().every(node => !node.props.disabled))
+  finishNotification?.()
   await importing
   for (const slot of hooks) slot.cleanup?.()
 }

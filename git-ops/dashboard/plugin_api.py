@@ -335,8 +335,10 @@ def repos(roots: str = Query("", description="Comma-separated roots"),
 
 
 @router.get("/status")
-def status(repo: str = Query("."), cwd: str = Query("")) -> dict[str, Any]:
-    return _reading("status", gitops.status, repo, _base(cwd))
+def status(repo: str = Query("."), cwd: str = Query(""),
+           known_sig: str = Query("", description="Omit files if this snapshot is still current"),
+           summary: bool = Query(False, description="Branch and dirty count only")) -> dict[str, Any]:
+    return _reading("status", gitops.status, repo, _base(cwd), known_sig=known_sig, summary=summary)
 
 
 @router.get("/files")

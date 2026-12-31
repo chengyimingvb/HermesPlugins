@@ -741,19 +741,11 @@ def _probe(top: str) -> dict:
     instead of being dropped, so the pane can say why it is not answering.
     """
     try:
-        state = _porcelain(top)
+        state = _light_state(top, untracked=True)
     except GitOpsError as exc:
         return {"path": top.replace("\\", "/"), **_kind(top), "branch": "", "upstream": "",
                 "ahead": None, "behind": None, "dirty": 0, "error": str(exc)}
-    return {
-        "path": top.replace("\\", "/"),
-        **_kind(top),
-        "branch": state["branch"] or "DETACHED",
-        "upstream": state["upstream"],
-        "ahead": state["ahead"],
-        "behind": state["behind"],
-        "dirty": len(state["files"]),
-    }
+    return {"path": top.replace("\\", "/"), **_kind(top), **state}
 
 
 def _canon(path: str) -> str:
@@ -882,14 +874,8 @@ def _repo_lock(top: str):
 
 # ── state ────────────────────────────────────────────────────────────────
 
-def _porcelain(top: str, untracked: bool = True) -> dict:
-    """branch / upstream / ahead / behind / files from one ``status --porcelain=v2 -z`` run.
-
-    Record shapes (NUL-terminated, so a path with spaces stays one path):
-      1 <XY> ... <path>              ordinary change
-      2 <XY> ... <path> NUL <origin> rename/copy: the original path is its own token
-      u <XY> ... <path>              unmerged
-      ? <path> / ! <path>            untracked / ignored
+def _status_text(top: str, untracked: bool = True) -> str:
+    """Read one ``status --porcelain=v2 -z`` snapshot.
 
     Untracked entries are always listed per FILE (``-uall``): git's normal walk collapses a
     new directory into one ``dir/`` entry, which no caller can act on — the pane drew it as a
@@ -897,14 +883,29 @@ def _porcelain(top: str, untracked: bool = True) -> dict:
     never matched them again, so the commit then refused its own selection. Enumerating costs
     ~15ms on a 20k-untracked-file tree, so every untracked read pays it.
     """
-    args = ["status", "--porcelain=v2", "--branch", "-z",
-            "-uall" if untracked else "-uno"]  # -uno: branch header only (push/pull)
-    proc = _run(args, cwd=top, timeout=GIT_TIMEOUT["status"])
-    if proc.returncode != 0:
-        raise GitOpsError(_failure(proc, "git status failed"))
-    out = {"sig": "", "oid": "", "branch": "", "upstream": "", "ahead": None,
-           "behind": None, "files": []}
-    tokens = proc.stdout.split("\0")
+    return _ok(top, "status", "--porcelain=v2", "--branch", "-z",
+               "-uall" if untracked else "-uno", timeout=GIT_TIMEOUT["status"])
+
+
+def _porcelain(top: str, untracked: bool = True) -> dict:
+    return _parse_porcelain(_status_text(top, untracked))
+
+
+def _parse_porcelain(text: str, *, summary: bool = False) -> dict:
+    """Read the branch headers and either count or decode the change records.
+
+    Record shapes (NUL-terminated, so a path with spaces stays one path):
+      1 <XY> ... <path>              ordinary change
+      2 <XY> ... <path> NUL <origin> rename/copy: the original path is its own token
+      u <XY> ... <path>              unmerged
+      ? <path> / ! <path>            untracked / ignored
+    """
+    out = {"oid": "", "branch": "", "upstream": "", "ahead": None, "behind": None}
+    if summary:
+        out["dirty"] = 0
+    else:
+        out["files"] = []
+    tokens = text.split("\0")
     i = 0
     while i < len(tokens):
         token = tokens[i]
@@ -926,6 +927,13 @@ def _porcelain(top: str, untracked: bool = True) -> dict:
                         out["ahead"] = int(part[1:] or 0)
                     elif part.startswith("-"):
                         out["behind"] = int(part[1:] or 0)
+        elif summary:
+            # Background repo rows need a count, not a dict for every path. Skip
+            # a rename's origin even if its name looks like a branch header.
+            if kind in ("1", "2", "u", "?", "!"):
+                out["dirty"] += 1
+            if kind == "2":
+                i += 1
         elif kind == "1":
             fields = token.split(" ", 8)
             if len(fields) > 8:
@@ -942,12 +950,6 @@ def _porcelain(top: str, untracked: bool = True) -> dict:
                 out["files"].append({"code": fields[1], "path": fields[10]})
         elif kind in ("?", "!"):
             out["files"].append({"code": "??" if kind == "?" else "!!", "path": token[2:]})
-    # The whole answer in one short string: the pane polls this every few seconds and can
-    # skip a re-render when nothing it would DRAW moved. Hashing the raw output (not the
-    # parsed entries) keeps it exact — a rename, a chmod or a moved upstream all change
-    # it — and costs ~0.3ms on a 20k-entry listing.
-    out["sig"] = hashlib.blake2b(proc.stdout.encode("utf-8", "replace"),
-                                 digest_size=8).hexdigest()
     return out
 
 
@@ -967,14 +969,14 @@ def _dirty(top: str) -> list[dict]:
     return _porcelain(top)["files"]
 
 
-def _light_state(top: str) -> dict:
-    state = _porcelain(top, untracked=False)
+def _light_state(top: str, *, untracked: bool = False) -> dict:
+    state = _parse_porcelain(_status_text(top, untracked), summary=True)
     return {
         "branch": state["branch"] or "DETACHED",
         "upstream": state["upstream"],
         "ahead": state["ahead"],
         "behind": state["behind"],
-        "dirty": len(state["files"]),
+        "dirty": state["dirty"],
     }
 
 
@@ -1108,19 +1110,25 @@ def git_operation(repo: str, action: str, cwd: str) -> dict:
                 "head": (after["oid"] or "")[:7]}
 
 
-def status(repo: str, cwd: str) -> dict:
+def status(repo: str, cwd: str, *, known_sig: str = "", summary: bool = False) -> dict:
     top = resolve_repo(repo, cwd)
-    state = _porcelain(top)
+    if summary:
+        return {"path": top, **_light_state(top, untracked=True)}
+    # Always ask Git. Matching the displayed snapshot before parsing avoids
+    # building and sending thousands of file records on an unchanged poll.
+    raw = _status_text(top)
+    digest = hashlib.blake2b(raw.encode("utf-8", "replace"), digest_size=8).hexdigest()
+    lock, in_flight = _lock(top), operation(top)
+    # Both markers can appear while the porcelain output is byte-identical.
+    sig = digest + f"|{in_flight}" + ("|lock" if lock else "")
+    if known_sig == sig:
+        return {"path": top, "sig": sig, "unchanged": True}
+    state = _parse_porcelain(raw)
     branch = state["branch"] or "DETACHED"
     # One process, not two: `status --porcelain=v2 --branch` prints branch.upstream but no
     # branch.ab line when the upstream ref is missing (verified against a deleted remote
     # branch), so "upstream set + ahead unknown" IS the gone signal — no for-each-ref needed.
     gone = "[gone]" if (state["upstream"] and state["ahead"] is None) else ""
-    lock, in_flight = _lock(top), operation(top)
-    # The signature covers everything this answer draws — the two filesystem-only fields
-    # included: an unfinished rebase or a held index.lock can appear while the porcelain
-    # output is byte-identical, and the pane must not skip that repaint.
-    sig = state["sig"] + f"|{in_flight}" + ("|lock" if lock else "")
     return {"path": top, "branch": branch, "upstream": state["upstream"],
             "ahead": state["ahead"], "behind": state["behind"], "gone": gone,
             "files": state["files"], "lock": lock,

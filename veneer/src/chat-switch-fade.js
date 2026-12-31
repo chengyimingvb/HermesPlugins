@@ -356,29 +356,21 @@ function onNewChatRoute() {
   return path === '/'
 }
 
-function syncSkipStamp(surface) {
+function syncSkipStamp(surface, draft) {
   if (!surface || surface.nodeType !== 1 || typeof surface.hasAttribute !== 'function') {
-    return
+    return false
   }
 
-  const switching = surface.hasAttribute('data-session-switching')
+  const switching = surface.isConnected !== false && surface.hasAttribute('data-session-switching')
   const stamped = surface.hasAttribute(SKIP_ATTR)
+  const skip = switching && (draft ?? onNewChatRoute())
 
-  if (!switching) {
-    if (stamped) {
-      surface.removeAttribute(SKIP_ATTR)
-    }
-
-    return
-  }
-
-  if (onNewChatRoute()) {
-    if (!stamped) {
-      surface.setAttribute(SKIP_ATTR, '')
-    }
-  } else if (stamped) {
+  if (skip && !stamped) {
+    surface.setAttribute(SKIP_ATTR, '')
+  } else if (!skip && stamped) {
     surface.removeAttribute(SKIP_ATTR)
   }
+  return switching
 }
 
 export default {
@@ -422,31 +414,46 @@ export default {
     let started = false
     const canQuery = typeof document.querySelectorAll === 'function'
     const canFrame = typeof requestAnimationFrame === 'function' && typeof cancelAnimationFrame === 'function'
+    // Keep only switching surfaces. Querying the entire transcript on every
+    // animation frame competes with the host restoring the scroll position.
+    const marked = new Set()
+    const track = surface => {
+      if (syncSkipStamp(surface)) {
+        marked.add(surface)
+      } else {
+        marked.delete(surface)
+      }
+    }
 
     const watchRoute = () => {
-      if (frame || !canQuery || !canFrame) {
+      if (frame || !marked.size || !canFrame) {
         return
       }
 
       const tick = () => {
         frame = 0
-
-        const marked = document.querySelectorAll('[data-chat-surface][data-session-switching]')
-
-        if (!marked.length) {
-          return
-        }
-
+        const draft = onNewChatRoute()
         for (const surface of marked) {
-          syncSkipStamp(surface)
+          if (!syncSkipStamp(surface, draft)) {
+            marked.delete(surface)
+          }
         }
 
-        frame = requestAnimationFrame(tick)
+        if (marked.size) {
+          frame = requestAnimationFrame(tick)
+        }
       }
 
       frame = requestAnimationFrame(tick)
     }
 
+    const fadeWatch = {
+      subtree: true,
+      childList: true,
+      elementsOnly: true,
+      attributes: true,
+      attributeFilter: ['data-session-switching']
+    }
     const startWatching = () => {
       if (watching) {
         return
@@ -458,21 +465,29 @@ export default {
         if (!observer) {
           const onMutations = records => {
             for (const record of records) {
+              // A pane can arrive with the marker already set. Look only in
+              // newly mounted subtrees outside existing chat surfaces.
+              if (record.type === 'childList') {
+                if (record.target?.closest?.('[data-chat-surface]')) continue
+                for (const node of record.addedNodes) {
+                  if (node.nodeType !== 1 || node.isConnected === false) continue
+                  if (node.matches?.('[data-chat-surface][data-session-switching]')) {
+                    track(node)
+                  } else if (node.childElementCount) {
+                    for (const surface of node.querySelectorAll('[data-chat-surface][data-session-switching]')) {
+                      track(surface)
+                    }
+                  }
+                }
+                continue
+              }
               if (record.attributeName !== 'data-session-switching') {
                 continue
               }
 
-              syncSkipStamp(record.target)
-
-              if (record.target.hasAttribute('data-session-switching')) {
-                watchRoute()
-              }
+              track(record.target)
             }
-          }
-          const fadeWatch = {
-            subtree: true,
-            attributes: true,
-            attributeFilter: ['data-session-switching']
+            watchRoute()
           }
 
           if (typeof ctx.observeMutations === 'function') {
@@ -482,11 +497,7 @@ export default {
             observer.observe(document.documentElement || document.body, fadeWatch)
           }
         } else if (typeof observer.observe === 'function') {
-          observer.observe(document.documentElement || document.body, {
-            subtree: true,
-            attributes: true,
-            attributeFilter: ['data-session-switching']
-          })
+          observer.observe(document.documentElement || document.body, fadeWatch)
         }
       }
 
@@ -494,7 +505,7 @@ export default {
 
       if (canQuery) {
         for (const surface of document.querySelectorAll('[data-chat-surface]')) {
-          syncSkipStamp(surface)
+          track(surface)
         }
       }
 
@@ -504,6 +515,7 @@ export default {
     const stopWatching = () => {
       watching = false
       observer?.disconnect()
+      marked.clear()
 
       // A native observer can be observed again; a hub handle cannot, so drop it.
       if (!observer || typeof observer.observe !== 'function') {

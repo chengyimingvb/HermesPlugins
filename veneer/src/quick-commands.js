@@ -251,6 +251,18 @@ const CSS = [
   '[data-veneer-qc-chip]:hover::after,',
   '[data-veneer-qc-chip]:focus-visible::after {',
   '  display: block;',
+  '}',
+  '@media (prefers-reduced-motion: no-preference) {',
+  '  [data-veneer-qc-btn], [data-veneer-qc-close], [data-veneer-qc-chip] {',
+  '    transition: background-color 110ms ease-out, color 110ms ease-out, scale 100ms ease-out;',
+  '  }',
+  '  [data-veneer-qc-btn]:active, [data-veneer-qc-close]:active, [data-veneer-qc-chip]:active {',
+  '    scale: 0.97;',
+  '  }',
+  '  @keyframes veneer-qc-tip-in { from { opacity: 0; translate: 0 2px; } }',
+  '  [data-veneer-qc-chip]:hover::after {',
+  '    animation: veneer-qc-tip-in 100ms ease-out 90ms backwards;',
+  '  }',
   '}'
 ].join('\n')
 

@@ -217,6 +217,67 @@ function deferred() {
 }
 
 {
+  const window = { location: { hash: '#/session/a' } }
+  const surface = () => ({
+    ...element(), nodeType: 1,
+    matches: selector => selector === '[data-chat-surface][data-session-switching]'
+  })
+  const left = surface()
+  const right = surface()
+  const switching = 'data-session-switching'
+  const skip = 'data-csf-skip'
+  let scans = 0
+  const document = {
+    head: element(), body: element(), createElement: element, getElementById: () => null,
+    querySelectorAll(selector) {
+      scans++
+      return selector === '[data-chat-surface]' ? [left] : []
+    }
+  }
+  let frame = null
+  let dispose
+  const { plugin } = load(atom, {}, document, Observer, {}, {
+    window,
+    requestAnimationFrame(fn) { assert.equal(frame, null); frame = fn; return 1 },
+    cancelAnimationFrame() { frame = null }
+  })
+  const advance = () => {
+    const fn = frame
+    frame = null
+    fn()
+  }
+  const switches = {
+    layout: false, process: false, sidebar: false, fade: true, newchat: false, tabs: false, commands: false
+  }
+  plugin.register({
+    storage: { get: key => key === 'switches' ? switches : undefined },
+    onDispose(fn) { dispose = fn }
+  })
+  assert.equal(frame, null, 'no frame loop until a surface starts switching')
+  const mark = { type: 'attributes', target: left, attributeName: switching }
+  left.setAttribute(switching, '')
+  Observer.current.deliver(mark)
+  const before = scans
+  for (let i = 0; i < 60; i++) advance()
+  assert.equal(scans, before, 'a long switch never re-queries the document per frame')
+  window.location.hash = '#/'
+  advance()
+  assert.ok(left.hasAttribute(skip))
+  right.setAttribute(switching, '')
+  Observer.current.deliver({ type: 'childList', target: document.body, addedNodes: [right], removedNodes: [] })
+  assert.ok(right.hasAttribute(skip), 'a newly mounted pane may already have its marker')
+  left.removeAttribute(switching)
+  Observer.current.deliver(mark)
+  assert.ok(!left.hasAttribute(skip) && right.hasAttribute(skip))
+  right.isConnected = false
+  advance()
+  assert.ok(!right.hasAttribute(skip))
+  assert.equal(frame, null, 'removing the last marked surface stops the frame loop')
+  dispose()
+  console.log('  PASS switching surfaces track silent navigation, mounts and removals without per-frame scans')
+}
+
+{
   // Drive the actual settings buttons so both automatic migration and explicit
   // fill are checked through the same storage contract as the shipped plugin.
   const save = (record, action, edited) => {
@@ -295,11 +356,13 @@ function deferred() {
     onDispose(fn) { dispose = fn }
   })
   assert.equal(sidebarScans, 1, 'immediate store subscriptions share a single initial sweep')
-  saveSwitches({ sidebar: false })
   let walks = 0
-  Observer.current.deliver({ type: 'childList', target: { nodeType: 1, closest() { walks++ } },
-    addedNodes: [{ nodeType: 3 }], removedNodes: [] })
-  assert.equal(walks, 0, 'text-only updates need no transcript ancestor search')
+  const timer = { type: 'childList', target: { nodeType: 1, closest() { walks++ } },
+    addedNodes: [{ nodeType: 3 }], removedNodes: [{ nodeType: 3 }] }
+  Observer.current.deliver(...Array(100).fill(timer))
+  assert.equal(walks, 0, 'text-only updates need no transcript or sidebar ancestor search')
+  assert.equal(sidebarScans, 1)
+  saveSwitches({ sidebar: false })
   const send = (type, session_id) => {
     for (const listener of events.get(type)) listener({ type, session_id })
   }

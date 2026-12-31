@@ -20,7 +20,7 @@
  * `react` and `react/jsx-runtime`.
  */
 
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 import { Button, Checkbox, host, Input, usePluginI18n } from '@hermes/plugin-sdk'
 
@@ -30,6 +30,34 @@ const PREF_KEY = 'lastDir'
 const MUTED = { color: 'var(--ui-text-tertiary)' }
 const ERROR_STYLE = { color: 'var(--ui-text-error, var(--ui-text-tertiary))' }
 const MONO = { fontFamily: 'var(--font-mono, ui-monospace)' }
+
+// Keep the actions steady when their labels change. Only the small status
+// indicator moves during a long import, even with hundreds of result rows.
+const SETTINGS_CSS = `
+.plugin-importer-browse { min-inline-size: 7.5em; }
+.plugin-importer-run { min-inline-size: 9em; }
+.plugin-importer-option {
+  border-radius: 5px;
+  padding: 2px 6px;
+}
+.plugin-importer-option[data-selected="true"] {
+  background-color: var(--ui-row-active-background);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .plugin-importer-option { transition: background-color 120ms ease-out; }
+  .plugin-importer-feedback { animation: plugin-importer-in 150ms ease-out; }
+  .plugin-importer-run[aria-busy="true"]::before {
+    content: "";
+    width: .85em;
+    height: .85em;
+    border: 1.5px solid currentColor;
+    border-right-color: transparent;
+    border-radius: 50%;
+    animation: plugin-importer-spin 800ms linear infinite;
+  }
+  @keyframes plugin-importer-spin { to { transform: rotate(1turn); } }
+  @keyframes plugin-importer-in { from { opacity: 0; transform: translateY(2px); } }
+}`
 
 const MESSAGES = {
   zh: {
@@ -190,7 +218,10 @@ function importSummary(result) {
 
   for (const item of result.items || []) {
     const profiles = item.python?.profiles || []
-    const failedProfiles = profiles.filter(profile => profile.error).length
+    let failedProfiles = 0
+    for (const profile of profiles) {
+      if (profile.error) failedProfiles++
+    }
 
     if (item.desktop || (item.python && (!profiles.length || failedProfiles < profiles.length))) {
       count++
@@ -213,7 +244,7 @@ function readDecisions() {
   return {}
 }
 
-function ResultView({ result }) {
+function ResultView({ result, summary }) {
   const t = usePluginI18n(ID)
   const items = Array.isArray(result.items) ? result.items : []
   const errors = Array.isArray(result.errors) ? result.errors : []
@@ -222,7 +253,7 @@ function ResultView({ result }) {
   const failed = enable && Array.isArray(enable.failed) ? enable.failed : []
   const needsReload = enable && (enable.reload_needed ?? (Array.isArray(enable.enabled) && enable.enabled.length > 0))
   const decisions = readDecisions()
-  const { count, failures } = importSummary(result)
+  const { count, failures } = summary
   const rows = items.map(item => {
     const notes = Array.isArray(item.notes) ? [...item.notes] : []
 
@@ -230,28 +261,29 @@ function ResultView({ result }) {
       notes.push(t('result.desktopDisabled'))
     }
 
-    return jsxs(
-      'div',
-      {
-        className: 'flex flex-col gap-1',
-        children: [
-          jsx('div', { className: 'text-xs font-medium', style: MONO, children: item.name }),
-          item.desktop
-            ? jsx('div', {
-                className: 'text-xs',
-                children: `${t('result.desktop')}: ${halfState(t, item.desktop)} — ${item.desktop.target}`
-              })
-            : null,
-          ...(item.python ? pythonRows(t, item.python) : []),
-          notes.length > 0 ? jsx('div', {
-            className: 'text-xs',
-            style: item.desktopError || item.python?.profiles?.some(row => row.error) ? ERROR_STYLE : MUTED,
-            children: notes.join('；')
-          }) : null
-        ]
-      },
-      item.dir || item.name
-    )
+    const lines = [jsx('div', { className: 'text-xs font-medium', style: MONO, children: item.name })]
+    if (item.desktop) {
+      lines.push(jsx('div', {
+        className: 'text-xs',
+        children: `${t('result.desktop')}: ${halfState(t, item.desktop)} — ${item.desktop.target}`
+      }))
+    }
+    if (item.python) lines.push(...pythonRows(t, item.python))
+    if (notes.length) {
+      lines.push(jsx('div', {
+        className: 'text-xs',
+        style: item.desktopError || item.python?.profiles?.some(row => row.error) ? ERROR_STYLE : MUTED,
+        children: notes.join('；')
+      }))
+    }
+
+    // Chromium can skip layout and paint for offscreen plugins. Estimate the
+    // height from the number of lines until the first real measurement.
+    return jsxs('div', {
+      className: 'flex flex-col gap-1',
+      style: { contentVisibility: 'auto', containIntrinsicBlockSize: `auto ${lines.length * 1.25}rem` },
+      children: lines
+    }, item.dir || item.name)
   })
 
   return jsxs('div', {
@@ -260,7 +292,7 @@ function ResultView({ result }) {
     children: [
       jsx('div', {
         role: 'status',
-        className: 'text-xs',
+        className: 'plugin-importer-feedback text-xs',
         style: failures ? ERROR_STYLE : MUTED,
         children: `${result.directory} — ${failures ? t('status.doneWithErrors', count, failures) : t('status.done', count)}`
       }),
@@ -296,12 +328,23 @@ function ResultView({ result }) {
   })
 }
 
+async function notifyImport(t, { count, failures }) {
+  try {
+    await host.notify?.({
+      kind: failures ? 'warning' : 'success',
+      message: failures ? t('status.doneWithErrors', count, failures) : t('status.done', count)
+    })
+  } catch {
+    // Notification delivery is independent of the completed import.
+  }
+}
+
 function SettingsPage() {
   const t = usePluginI18n(ID)
   const [dir, setDir] = useState(lastDirectory)
   const [busy, setBusy] = useState(false)
   const [picking, setPicking] = useState(false)
-  const [result, setResult] = useState(null)
+  const [report, setReport] = useState(null)
   const [error, setError] = useState('')
   const [profiles, setProfiles] = useState([])
   const [profilesLoaded, setProfilesLoaded] = useState(false)
@@ -366,7 +409,7 @@ function SettingsPage() {
 
   // 列表还没回来时不当作「后端不支持」：等它落地再决定带不带 profiles。
   const profilesPending = !profilesLoaded && !profilesError
-  const activeProfile = profiles.find(profile => profile.active)
+  const activeProfile = useMemo(() => profiles.find(profile => profile.active), [profiles])
   const needsProfile = profilesLoaded && !profilesError && picked.length === 0
 
   const retryProfiles = () => {
@@ -380,9 +423,41 @@ function SettingsPage() {
     setProfileAttempt(value => value + 1)
   }
 
-  const toggleProfile = name => {
-    setPicked(prev => (prev.includes(name) ? prev.filter(n => n !== name) : [...prev, name]))
-  }
+  // Directory edits should not rebuild the profile grid or the previous report.
+  const reportView = useMemo(() => report && jsx(ResultView, report), [report])
+  const currentLabel = t('settings.profileCurrent')
+  const profileGrid = useMemo(() => {
+    const toggleProfile = name => {
+      setPicked(prev => (prev.includes(name) ? prev.filter(n => n !== name) : [...prev, name]))
+    }
+    const selected = new Set(picked)
+    return jsx('div', {
+      className: 'flex flex-wrap gap-2',
+      children: profiles.map(p => {
+        const checked = selected.has(p.name)
+        const toggle = () => { if (!busy) toggleProfile(p.name) }
+        return jsxs('div', {
+          className: 'plugin-importer-option flex items-center gap-1',
+          'data-selected': checked,
+          children: [
+            jsx(Checkbox, {
+              'aria-label': p.name,
+              checked,
+              disabled: busy,
+              onCheckedChange: toggle
+            }),
+            jsx('span', {
+              className: 'text-xs',
+              style: { ...MONO, cursor: busy ? 'default' : 'pointer' },
+              onClick: toggle,
+              children: p.name
+            }),
+            p.active ? jsx('span', { className: 'text-xs', style: MUTED, children: currentLabel }) : null
+          ]
+        }, p.name)
+      })
+    })
+  }, [profiles, picked, busy, currentLabel])
 
   const pick = async () => {
     if (busy || picking || actionPending.current) {
@@ -450,7 +525,7 @@ function SettingsPage() {
     actionPending.current = true
     setBusy(true)
     setError('')
-    setResult(null)
+    setReport(null)
 
     try {
       if (!restDoor) {
@@ -474,19 +549,10 @@ function SettingsPage() {
       }
 
       const data = res.data || {}
-      const { count, failures } = importSummary(data)
-
-      setResult(data)
+      const summary = importSummary(data)
+      setReport({ result: data, summary })
       rememberDirectory(directory)
-
-      try {
-        await host.notify?.({
-          kind: failures ? 'warning' : 'success',
-          message: failures ? t('status.doneWithErrors', count, failures) : t('status.done', count)
-        })
-      } catch {
-        // The result is already visible and the import has completed.
-      }
+      void notifyImport(t, summary)
     } catch (e) {
       if (alive.current) {
         setError(`${t('error.failed')}: ${e && e.message ? e.message : e}`)
@@ -502,6 +568,7 @@ function SettingsPage() {
   return jsxs('div', {
     className: 'flex flex-col gap-3 text-sm',
     children: [
+      jsx('style', { children: SETTINGS_CSS }),
       jsx('div', { className: 'text-xs', style: MUTED, children: t('settings.intro') }),
       jsxs('label', {
         className: 'flex flex-col gap-1',
@@ -511,6 +578,7 @@ function SettingsPage() {
             className: 'flex gap-2',
             children: [
               jsx(Input, {
+                className: 'min-w-0 flex-1',
                 'aria-label': t('settings.dirLabel'),
                 value: dir,
                 placeholder: t('settings.dirPlaceholder'),
@@ -518,6 +586,7 @@ function SettingsPage() {
                 onChange: event => setDir(event.target.value)
               }),
               jsx(Button, {
+                className: 'plugin-importer-browse shrink-0',
                 size: 'sm',
                 variant: 'secondary',
                 disabled: busy || picking,
@@ -560,41 +629,10 @@ function SettingsPage() {
             ]
           }),
           profiles.length > 0
-            ? jsx('div', {
-                className: 'flex flex-wrap gap-2',
-                children: profiles.map(p =>
-                  jsxs(
-                    'div',
-                    {
-                      className: 'flex items-center gap-1',
-                      children: [
-                        jsx(Checkbox, {
-                          'aria-label': p.name,
-                          checked: picked.includes(p.name),
-                          disabled: busy,
-                          onCheckedChange: () => toggleProfile(p.name)
-                        }),
-                        jsx('span', {
-                          className: 'text-xs',
-                          style: { ...MONO, cursor: busy ? 'default' : 'pointer' },
-                          onClick: () => {
-                            if (!busy) {
-                              toggleProfile(p.name)
-                            }
-                          },
-                          children: p.name
-                        }),
-                        p.active
-                          ? jsx('span', { className: 'text-xs', style: MUTED, children: t('settings.profileCurrent') })
-                          : null
-                      ]
-                    },
-                    p.name
-                  )
-                )
-              })
+            ? profileGrid
             : jsx('span', {
-                className: 'text-xs',
+                role: 'status',
+                className: 'plugin-importer-feedback text-xs',
                 style: MUTED,
                 children: profilesError
                   ? `${t('settings.profilesFailed')}: ${profilesError} — ${t('settings.profilesFallback')}`
@@ -607,17 +645,20 @@ function SettingsPage() {
       }),
       jsx('div', {
         className: 'flex gap-2 pt-1',
+        'aria-live': 'polite',
         children: jsx(Button, {
           size: 'sm',
+          className: 'plugin-importer-run',
+          'aria-busy': busy,
           disabled: busy || picking || !dir.trim() || profilesPending || needsProfile,
           onClick: run,
           children: busy ? t('status.importing') : t('button.import')
         })
       }),
       error || (needsProfile && profiles.length > 0)
-        ? jsx('div', { role: 'alert', className: 'text-xs', style: ERROR_STYLE, children: error || t('error.noProfile') })
+        ? jsx('div', { role: 'alert', className: 'plugin-importer-feedback text-xs', style: ERROR_STYLE, children: error || t('error.noProfile') })
         : null,
-      result ? jsx(ResultView, { result }) : null
+      reportView
     ]
   })
 }

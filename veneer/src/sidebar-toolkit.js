@@ -472,7 +472,6 @@ function planProjectRows(units, limit) {
 
 const HIDDEN_ATTR = 'data-stk-hidden'
 const MORE_ATTR = 'data-stk-more'
-const PROJECT_ATTR = 'data-stk-project'
 const MORE_SELECTOR = `[${MORE_ATTR}]`
 const UNIT_SELECTOR = '.portal-session-item, .portal-session-cluster'
 const SWEEP_THROTTLE_MS = 150
@@ -674,10 +673,15 @@ function collectClipAnimations(sidebar) {
 }
 
 function retargetCollectedClips(motions, prefs) {
-  for (const { clip, effect } of motions) {
+  // Measure every opening clip before changing any effect. Closing clips
+  // already target zero and never need a layout read.
+  const updates = motions.map(({ clip, effect }) => {
     const frames = effect.getKeyframes()
-    const next = retargetHeightFrames(frames, clip.scrollHeight)
+    const next = clipAnimationDirection(frames) === 'expand' ? retargetHeightFrames(frames, clip.scrollHeight) : null
+    return { effect, frames, next }
+  })
 
+  for (const { effect, frames, next } of updates) {
     if (next) {
       effect.setKeyframes(next)
     }
@@ -711,10 +715,8 @@ const PROJECT_GROUP_SELECTOR = '[data-slot="portal-project-group"]'
 let knownProjectChats = new WeakSet()
 /** Last open state reported by each project row: key → `aria-expanded === true`. */
 const projectOpenStates = new Map()
-/** In-flight project tweens: `{ chats, animation }`, cancelled on dispose. */
-const projectMotions = new Set()
-/** Chats playing the collapse tween right now: chats → Animation. */
-let collapsingProjects = new WeakMap()
+/** One tween per list. Only a tween still heading down may replay a click. */
+const projectMotions = new Map()
 
 function reducedMotion() {
   return typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches
@@ -732,44 +734,67 @@ function projectMotionFrames(fromHeight, toHeight) {
  * while it runs and released right after; `finish` fires before the frame is
  * painted, so a caller's finish listener can replay the click with no flash.
  */
-function startProjectMotion(chats, fromHeight, toHeight) {
+function startProjectMotion(chats, fromHeight, toHeight, close = null) {
   if (typeof chats.animate !== 'function') {
     return null
   }
 
-  // One tween per list: a click mid-expand (or mid-collapse) replaces the
-  // running one instead of stacking two animations over the same property.
-  for (const active of [...projectMotions]) {
-    if (active.chats === chats) {
-      projectMotions.delete(active)
-      active.animation.cancel()
-    }
-  }
-
-  chats.style.overflow = 'hidden'
-
+  projectMotions.get(chats)?.cancel()
+  const overflow = chats.style.overflow
   const animation = chats.animate(projectMotionFrames(fromHeight, toHeight), {
     duration: PROJECT_MOTION_MS,
     easing: PROJECT_MOTION_EASE
   })
-  const entry = { chats, animation }
-  const settle = () => {
-    projectMotions.delete(entry)
-
-    if ([...projectMotions].some(other => other.chats === chats)) {
-      return
-    }
-
+  chats.style.overflow = 'hidden'
+  const settle = finished => {
+    if (projectMotions.get(chats) !== entry) return
+    projectMotions.delete(chats)
     if (chats.style.overflow === 'hidden') {
-      chats.style.overflow = ''
+      chats.style.overflow = overflow
+    }
+    if (finished) entry.close?.()
+  }
+  const entry = {
+    animation,
+    close,
+    cancel() {
+      settle(false)
+      animation.cancel()
     }
   }
 
-  projectMotions.add(entry)
-  animation.addEventListener('finish', settle)
-  animation.addEventListener('cancel', settle)
+  projectMotions.set(chats, entry)
+  animation.addEventListener('finish', () => settle(true))
+  animation.addEventListener('cancel', () => settle(false))
 
   return animation
+}
+
+/** Continue from the current height AND opacity on a rapid second click.
+ *  Reversing at time zero would seek to the far endpoint, so an unpainted
+ *  tween can simply be cancelled, leaving the original state in place. */
+function toggleProjectMotion(chats, close) {
+  const active = projectMotions.get(chats)
+  if (active) {
+    const { animation } = active
+    const closing = Boolean(active.close)
+    if (typeof animation.reverse === 'function' && animation.playState === 'running' &&
+        animation.currentTime > 0 && animation.currentTime < PROJECT_MOTION_MS) {
+      animation.reverse()
+      active.close = closing ? null : close
+      return true
+    }
+
+    const justStarted = animation.currentTime === 0 && animation.playbackRate > 0
+    active.cancel()
+    if (closing || justStarted) return closing
+  }
+
+  if (typeof chats.animate !== 'function' || typeof chats.getBoundingClientRect !== 'function') {
+    return false
+  }
+  const height = chats.getBoundingClientRect().height
+  return height > 0 && Boolean(startProjectMotion(chats, height, 0, close))
 }
 
 /**
@@ -1442,13 +1467,18 @@ function projectKey(chats) {
   return groupKey(chats.closest(PROJECT_GROUP_SELECTOR))
 }
 
-function searchActive(sidebar) {
-  const input = sidebar.querySelector('.portal-sidebar-search input, .portal-sidebar-search-row input')
+const SEARCH_INPUT = '.portal-sidebar-search input, .portal-sidebar-search-row input'
+const filteredSidebars = new WeakSet()
 
-  return Boolean(input && input.value && input.value.trim())
+function searchActive(sidebar) {
+  const input = sidebar.querySelector(SEARCH_INPUT)
+  const active = Boolean(input?.value?.trim())
+  if (active) filteredSidebars.add(sidebar)
+  else filteredSidebars.delete(sidebar)
+  return active
 }
 
-function syncMoreButton(chats, list, key, hiddenCount, expanded) {
+function syncMoreButton(chats, list, hiddenCount, expanded) {
   let box = null
 
   for (const child of chats.children) {
@@ -1480,10 +1510,6 @@ function syncMoreButton(chats, list, key, hiddenCount, expanded) {
   // Keep the fold row right below the list even after React inserts siblings.
   if (box.previousElementSibling !== list && list.parentElement === chats) {
     list.insertAdjacentElement('afterend', box)
-  }
-
-  if (box.getAttribute(PROJECT_ATTR) !== key) {
-    box.setAttribute(PROJECT_ATTR, key)
   }
 
   const button = box.firstElementChild
@@ -1553,7 +1579,7 @@ function sweepProject(chats, prefs, blocked, memo) {
     }
   })
 
-  syncMoreButton(chats, list, key, plan.hiddenCount, reveal)
+  syncMoreButton(chats, list, plan.hiddenCount, reveal)
 }
 
 function sweep() {
@@ -1822,8 +1848,6 @@ export default {
       document.head.appendChild(style)
     }
 
-    style.textContent = buildCss($prefs.get())
-
     // Chats already on screen must not replay their entrance tween on load or
     // hot reload; only nodes first seen by a later sweep animate. Seeded
     // before the prefs subscription, whose first call runs the sweep now.
@@ -1854,9 +1878,8 @@ export default {
     })
 
     const onMutations = records => {
-      // touchesSidebar first: a transcript mutation (streaming writes tens a second) is
-      // rejected by one ancestor check + a leaf guard, never reaching isForeignRecord's
-      // own closest walks and node-array spread. Both tests are pure, so the order is free.
+      // The shared observer already discarded text replacements, including
+      // timers in the sidebar. Only structural changes must flush before paint.
       let changed = false
       for (const record of records) {
         if (!touchesSidebar(record) || !isForeignRecord(record)) {
@@ -1884,8 +1907,9 @@ export default {
     const sidebarWatch = {
       subtree: true,
       childList: true,
+      elementsOnly: true,
       attributes: true,
-      attributeFilter: ['aria-current', 'data-state', 'data-working', 'data-provisional', 'data-open']
+      attributeFilter: ['aria-current', 'data-state', 'data-working', 'data-provisional', 'data-open', 'data-session-key']
     }
     const observer =
       typeof ctx.observeMutations === 'function'
@@ -1924,7 +1948,9 @@ export default {
       }
 
       const box = target.closest(MORE_SELECTOR)
-      const key = box ? box.getAttribute(PROJECT_ATTR) : ''
+      // A project name may have changed via a text-only update since the
+      // last structural sweep. Resolve it when the button is actually used.
+      const key = box ? projectKey(box) : ''
 
       if (!box || !key) {
         return
@@ -1933,13 +1959,13 @@ export default {
       event.preventDefault()
       event.stopPropagation()
 
-      if (expandedProjects.has(key)) {
+      if (target.getAttribute('aria-expanded') === 'true') {
         expandedProjects.delete(key)
       } else {
         expandedProjects.add(key)
       }
 
-      sweep()
+      sweeper.flush()
     }
 
     // Project collapse: core unmounts a project's chats on the row's click, so
@@ -1974,50 +2000,8 @@ export default {
       }
 
       const { row, chats } = hit
-      const running = collapsingProjects.get(chats)
-
-      if (running) {
-        // A second click while the exit tween runs keeps the project open.
-        event.preventDefault()
-        event.stopPropagation()
-        collapsingProjects.delete(chats)
-        running.cancel()
-
-        if (chats.style.overflow === 'hidden') {
-          chats.style.overflow = ''
-        }
-
-        return
-      }
-
-      if (typeof chats.animate !== 'function' || typeof chats.getBoundingClientRect !== 'function') {
-        return
-      }
-
-      const height = chats.getBoundingClientRect().height
-
-      if (!(height > 0)) {
-        return
-      }
-
-      event.preventDefault()
-      event.stopPropagation()
-
-      const animation = startProjectMotion(chats, height, 0)
-
-      if (!animation) {
-        return
-      }
-
-      collapsingProjects.set(chats, animation)
-      animation.addEventListener('finish', () => {
-        if (disposed || collapsingProjects.get(chats) !== animation) {
-          return
-        }
-
-        collapsingProjects.delete(chats)
-
-        if (row.isConnected && chats.isConnected && row.getAttribute('aria-expanded') === 'true') {
+      const close = () => {
+        if (!disposed && row.isConnected && chats.isConnected && row.getAttribute('aria-expanded') === 'true') {
           suppressProjectClick = true
 
           try {
@@ -2026,7 +2010,12 @@ export default {
             suppressProjectClick = false
           }
         }
-      })
+      }
+
+      if (toggleProjectMotion(chats, close)) {
+        event.preventDefault()
+        event.stopPropagation()
+      }
     }
 
     const listen = (target, type, listener, options) => {
@@ -2040,6 +2029,15 @@ export default {
     }
 
     const disposers = [
+      listen(document, 'input', event => {
+        // A filter can change without adding or removing any rows.
+        const input = event.target
+        if (!input?.matches?.(SEARCH_INPUT)) return
+        const sidebar = input.closest('.portal-sidebar')
+        if (sidebar && filteredSidebars.has(sidebar) !== Boolean(input.value.trim())) {
+          schedule()
+        }
+      }, true),
       listen(document, 'click', onClick),
       listen(document, 'click', onProjectClickCapture, true),
       observer,
@@ -2131,20 +2129,15 @@ export default {
         storedIdCache.clear()
         cancelIdleRecheck()
 
-        for (const entry of [...projectMotions]) {
+        for (const entry of projectMotions.values()) {
           try {
-            entry.animation.cancel()
+            entry.cancel()
           } catch (error) {
             // best-effort teardown
-          }
-
-          if (entry.chats.style.overflow === 'hidden') {
-            entry.chats.style.overflow = ''
           }
         }
 
         projectMotions.clear()
-        collapsingProjects = new WeakMap()
         knownProjectChats = new WeakSet()
         projectOpenStates.clear()
         expandedProjects.clear()

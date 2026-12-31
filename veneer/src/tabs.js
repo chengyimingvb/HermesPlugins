@@ -131,6 +131,12 @@ const CSS = [
   `:root[data-shell='portal'] [${BTN_ATTR}] > svg {`,
   '  width: var(--portal-chrome-glyph, 1.25rem);',
   '  height: var(--portal-chrome-glyph, 1.25rem);',
+  '}',
+  '@media (prefers-reduced-motion: no-preference) {',
+  `  [${BTN_ATTR}] {`,
+  '    transition: background-color 110ms ease-out, color 110ms ease-out, opacity 120ms ease-out, scale 100ms ease-out;',
+  '  }',
+  `  [${BTN_ATTR}]:active:enabled { scale: 0.94; }`,
   '}'
 ].join('\n')
 
