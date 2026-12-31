@@ -3250,14 +3250,6 @@ function GitPane() {
         t
       }),
       repoList,
-      jsx(BranchMenu, {
-        repo: repoReady ? repo : '',
-        cwd: base,
-        branch: status ? status.branch : '',
-        disabled,
-        onBusy: onBranchBusy,
-        onSwitched: afterBranchChange
-      }, repo),
       // Remote configuration belongs to a branch. Re-read it after switching
       // branches, even if the work tree itself stayed the same.
       jsx(RemoteMenu, {
@@ -3267,6 +3259,14 @@ function GitPane() {
         onBusy: onBranchBusy,
         onChanged: afterBranchChange
       }, `${repo}:remote-pick:${status?.branch}:${status?.upstream}`),
+      jsx(BranchMenu, {
+        repo: repoReady ? repo : '',
+        cwd: base,
+        branch: status ? status.branch : '',
+        disabled,
+        onBusy: onBranchBusy,
+        onSwitched: afterBranchChange
+      }, repo),
       jsx(RemoteBranchMenu, {
         repo: repoReady ? repo : '',
         cwd: base,
