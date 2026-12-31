@@ -213,6 +213,17 @@ const CSS = `.portal-sidebar [data-slot='agent-heading'] .portal-agent-outline {
   animation: none !important;
 }`
 
+/** Core's project paging row (sidebar.loadOlder) — shown by core under an expanded
+ *  project while its backend list has more chats. Hidden only while hideLoadOlder is on;
+ *  core's own rule sets display: flex with no !important. */
+const LOAD_OLDER_CSS = `.portal-sidebar [data-slot='portal-project-load-older'] {
+  display: none;
+}`
+
+function buildCss(prefs) {
+  return prefs && prefs.hideLoadOlder ? `${CSS}\n${LOAD_OLDER_CSS}` : CSS
+}
+
 // ── i18n ─────────────────────────────────────────────────────────────────
 
 const MESSAGES = {
@@ -222,6 +233,8 @@ const MESSAGES = {
       limitLabel: '最多显示（对话数）',
       limitHint: '每个项目按显示顺序直接显示前 N 个对话（默认 5）；排在其后的运行中、当前选中和未发送的对话仍会显示。',
       windowedHint: '加载超过 60 条对话的项目（虚拟列表）暂不折叠，保持原样显示。',
+      hideLoadOlderLabel: '隐藏「加载更早对话」',
+      hideLoadOlderHint: '在展开的项目对话列表下隐藏核心的分页按钮（仅全新界面）；关闭则恢复显示。',
       agentArcLabel: 'Agent 运行中流光',
       agentArcHint: 'Agent 下有对话正在运行时，在其卡片边缘叠加品牌色流光（保留展开时的描边）。',
       projectAnimLabel: '项目展开 / 收起动画',
@@ -243,6 +256,8 @@ const MESSAGES = {
       limitLabel: 'Show at most (chats)',
       limitHint: 'How many chats a project shows directly by display order; default 5. Running, selected and unsent chats past that position still show.',
       windowedHint: 'Projects with more than 60 loaded chats (windowed list) are left unfolded.',
+      hideLoadOlderLabel: 'Hide the Load older button',
+      hideLoadOlderHint: 'Hides core project paging row under an expanded project (Portal shell only); off restores it.',
       agentArcLabel: 'Running-agent arc',
       agentArcHint: 'While a chat under an Agent is running, overlays a brand-coloured travelling arc on the Agent card (the expanded outline stays).',
       projectAnimLabel: 'Project expand / collapse animation',
@@ -304,6 +319,7 @@ const PREF_DEFAULTS = {
   limit: 5,
   agentArc: true,
   projectAnim: true,
+  hideLoadOlder: true,
   // Core's own curves (portal-sidebar-motion.ts): expand cubic-bezier(.45,0,.55,1), collapse ease-in.
   agentExpandEase: 'cubic-bezier(0.45, 0, 0.55, 1)',
   agentCollapseEase: 'ease-in'
@@ -386,6 +402,7 @@ function readPrefsFrom(raw) {
     limit: clampLimit(source.limit),
     agentArc: typeof source.agentArc === 'boolean' ? source.agentArc : PREF_DEFAULTS.agentArc,
     projectAnim: typeof source.projectAnim === 'boolean' ? source.projectAnim : PREF_DEFAULTS.projectAnim,
+    hideLoadOlder: typeof source.hideLoadOlder === 'boolean' ? source.hideLoadOlder : PREF_DEFAULTS.hideLoadOlder,
     agentExpandEase: normalizeEasing(source.agentExpandEase, PREF_DEFAULTS.agentExpandEase),
     agentCollapseEase: normalizeEasing(source.agentCollapseEase, PREF_DEFAULTS.agentCollapseEase)
   }
@@ -1717,6 +1734,17 @@ function SettingsPage() {
         className: 'flex items-center gap-2',
         children: [
           jsx(Checkbox, {
+            checked: Boolean(draft.hideLoadOlder),
+            onCheckedChange: value => setDraft(previous => ({ ...previous, hideLoadOlder: value === true }))
+          }),
+          jsx('span', { className: 'text-xs font-medium', children: t('settings.hideLoadOlderLabel') })
+        ]
+      }),
+      jsx('div', { className: 'text-xs', style: MUTED, children: t('settings.hideLoadOlderHint') }),
+      jsxs('label', {
+        className: 'flex items-center gap-2',
+        children: [
+          jsx(Checkbox, {
             checked: Boolean(draft.agentArc),
             onCheckedChange: value => setDraft(previous => ({ ...previous, agentArc: value === true }))
           }),
@@ -1794,7 +1822,7 @@ export default {
       document.head.appendChild(style)
     }
 
-    style.textContent = CSS
+    style.textContent = buildCss($prefs.get())
 
     // Chats already on screen must not replay their entrance tween on load or
     // hot reload; only nodes first seen by a later sweep animate. Seeded
@@ -1818,6 +1846,8 @@ export default {
       }
     }
     const unsubscribe = $prefs.subscribe(() => {
+      style.textContent = buildCss($prefs.get())
+
       if (!initializing) {
         sweeper.flush()
       }

@@ -5026,7 +5026,7 @@ function sidebarToolkitChecks() {
 
   const api = new Function(
     'atom', 'useState', 'jsx', 'jsxs', 'Button', 'Input', 'host', 'usePluginI18n', 'useValue',
-    `${block}\nreturn { ID, STYLE_ID, CSS }`
+    `${block}\nreturn { ID, STYLE_ID, CSS, buildCss }`
   )(
     atomStub, v => [v, () => {}], () => null, () => null, () => null, () => null,
     { notify() {} }, () => key => key, v => v
@@ -5101,8 +5101,28 @@ function sidebarToolkitChecks() {
   )
   check('the style element is reused by id, not duplicated', source.includes('getElementById(STYLE_ID)'))
   check('the created style element carries the stable id', source.includes('style.id = STYLE_ID'))
-  check('register writes the shipped stylesheet', source.includes('style.textContent = CSS'))
+  check(
+    'register writes the built stylesheet and follows a pref change',
+    source.includes('style.textContent = buildCss($prefs.get())') &&
+      /const unsubscribe = \$prefs\.subscribe\(\(\) => \{\s*style\.textContent = buildCss\(\$prefs\.get\(\)\)/.test(source)
+  )
   check('dispose removes the style element', /style\.remove\(\)/.test(source))
+  check(
+    'hideLoadOlder gates core load-older row: off leaves base CSS, on appends the hide rule',
+    api.buildCss({ hideLoadOlder: false }) === css &&
+      api.buildCss({ hideLoadOlder: true }).includes(
+        ".portal-sidebar [data-slot='portal-project-load-older'] {\n  display: none;\n}"
+      ) &&
+      !css.includes('portal-project-load-older') &&
+      (api.buildCss({ hideLoadOlder: true }).match(/!important/g) || []).length === 1
+  )
+  check(
+    'hideLoadOlder reaches the consumer and the settings page (checkbox)',
+    source.includes('prefs.hideLoadOlder') &&
+      source.includes('checked: Boolean(draft.hideLoadOlder)') &&
+      source.includes("t('settings.hideLoadOlderLabel')") &&
+      source.includes("t('settings.hideLoadOlderHint')")
+  )
 
   // Prefs coercion: hand-edited storage must not poison the sweep.
   const prefsBlock = extract(source, ['const PREF_KEY =', 'function readPrefs()'])
@@ -5113,10 +5133,11 @@ function sidebarToolkitChecks() {
   check('prefs block extracted', Boolean(prefsApi))
   if (prefsApi) {
     check(
-      'defaults are 5 completed chats, the agent arc on, the project animation on, core curves and no time window',
+      'defaults are 5 completed chats, the agent arc on, the project animation on, hiding the load-older row, core curves and no time window',
       prefsApi.PREF_DEFAULTS.limit === 5 &&
         prefsApi.PREF_DEFAULTS.agentArc === true &&
         prefsApi.PREF_DEFAULTS.projectAnim === true &&
+        prefsApi.PREF_DEFAULTS.hideLoadOlder === true &&
         prefsApi.PREF_DEFAULTS.agentExpandEase === 'cubic-bezier(0.45, 0, 0.55, 1)' &&
         prefsApi.PREF_DEFAULTS.agentCollapseEase === 'ease-in' &&
         !('hours' in prefsApi.PREF_DEFAULTS)
@@ -5130,9 +5151,15 @@ function sidebarToolkitChecks() {
         prefsApi.clampLimit('') === 5
     )
     check(
-      'an hours-era record keeps its limit, drops hours and defaults the arc, animation and curves',
+      'an hours-era record keeps its limit, drops hours and defaults the arc, animation, load-older hide and curves',
       JSON.stringify(prefsApi.readPrefsFrom({ hours: 24, limit: 7 })) ===
-        '{"limit":7,"agentArc":true,"projectAnim":true,"agentExpandEase":"cubic-bezier(0.45, 0, 0.55, 1)","agentCollapseEase":"ease-in"}'
+        '{"limit":7,"agentArc":true,"projectAnim":true,"hideLoadOlder":true,"agentExpandEase":"cubic-bezier(0.45, 0, 0.55, 1)","agentCollapseEase":"ease-in"}'
+    )
+    check(
+      'hideLoadOlder coercion: saved false stays false, a non-boolean falls back to the default',
+      prefsApi.readPrefsFrom({ hideLoadOlder: false }).hideLoadOlder === false &&
+        prefsApi.readPrefsFrom({ hideLoadOlder: 'no' }).hideLoadOlder === true &&
+        prefsApi.readPrefsFrom({}).hideLoadOlder === true
     )
     check(
       'agentArc coercion: saved false stays false, a non-boolean falls back to the default',
